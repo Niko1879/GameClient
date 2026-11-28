@@ -140,20 +140,22 @@ class CommandActionTests(unittest.TestCase):
         # Production readiness is stored for the training mask, never an input.
         self.assertTrue(encoded['production_ready'][center, 1])
 
-    def test_a_set_rally_point_is_its_offset_from_the_building_mirrored_with_the_map(self):
+    def test_a_set_rally_point_is_its_map_position_mirrored_with_the_map(self):
         import copy
         obs = copy.deepcopy(self.obs)
         building = next(e for e in obs['own_entities'] if e['id'] == 20)
         x, y, z = building['position']
         building.update(has_rally=True, rally_point=[x+100, y-50, z])
         encoded = self.encode(obs)
+        center = encoded['ids'][20]
         low, high = np.asarray(self.terrain['extent_low'][:2]), np.asarray(self.terrain['extent_high'][:2])
         span = high-low
-        flag, dx, dy = encoded['extra_numeric'][encoded['ids'][20], 2:]
-        sign = -1 if encoded['rotated'] else 1  # A mirrored map reverses both offsets.
+        flag, rx, ry = encoded['extra_numeric'][center, 2:]
         self.assertEqual(flag, 1)
-        self.assertAlmostEqual(dx, sign*100/span[0])
-        self.assertAlmostEqual(dy, sign*-50/span[1])
+        # As the entities' own positions (numeric columns 0-1), mirrored on a rotated map.
+        sign = -1 if encoded['rotated'] else 1
+        self.assertAlmostEqual(rx, encoded['numeric'][center, 0]+sign*100/span[0])
+        self.assertAlmostEqual(ry, encoded['numeric'][center, 1]+sign*-50/span[1])
         # A unit without one stays zero.
         self.assertEqual(encoded['extra_numeric'][encoded['ids'][10], 2:].tolist(), [0, 0, 0])
 

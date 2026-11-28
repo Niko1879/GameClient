@@ -62,8 +62,8 @@ OWN_COLUMN, VISIBLE_COLUMN, ENEMY_COLUMN, COOLDOWN_COLUMN, UNDER_ATTACK_COLUMN =
 SUPPLY_COLUMN, FIRING_COLUMN, CAPTURABLE_COLUMN = 20, 21, 22
 # Own (and garrisonable) entities: inside a container, and a container's fill. Menus, buttons and charging are the
 # type embedding's and the button inputs' (user review, 26 Nov). Then a production building's rally point (28 Nov):
-# set, and its offset from the building (map fractions, mirrored with the map, clipped to +-1). Without it a set
-# rally is invisible, so the model re-issued them (~10% of orders vs ~5% for the 70M) and had no anchor for new ones.
+# set, and its map position (fractions, mirrored with the map, as entity positions; user: a position, not an
+# offset). Without it a set rally is invisible, so the model re-issued them (~10% of orders vs ~5% for the 70M).
 EXTRA_ENTITY_FEATURES = 5
 ENTITY_UPGRADE_SLOTS = 4
 # Upgrade/ability buttons per owned entity: (available, ready fraction) each. Vanilla
@@ -719,10 +719,10 @@ class Encoder:
             rally = [0., 0., 0.]
             if e.get('has_rally'):
                 point = np.asarray(e['rally_point'][:2], dtype=float)
-                if rotated:  # The entity's own position is already mirrored (rotate above).
+                if rotated:  # Mirrored as the entities' own positions are (rotate above).
                     point = low+high-point
-                offset = np.clip((point-np.asarray(e['position'][:2], dtype=float))/span, -1, 1)
-                rally = [1., float(offset[0]), float(offset[1])]
+                position = np.clip((point-low)/span, 0, 1)
+                rally = [1., float(position[0]), float(position[1])]
             extra_index.append(index)
             extra_rows.append([float(bool(e.get('container_id', 0))), e.get('occupants', 0)/max(capacity, 1), *rally])
             names = e.get('upgrades')
