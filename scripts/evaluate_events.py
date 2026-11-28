@@ -46,18 +46,27 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
             args.map = str(destination/source_map.name)
         os.environ[PROFILE_ENV] = str(profile.resolve())
     # AlphaGenerals or, until its adoption, a memory-free checkpoint through the _old modules.
-    from policy_checkpoints import actor_class, live_policy, load_policy
-    policy, _, checkpoint = load_policy(args.checkpoint, optimizer=False)
-    policy.rating_input = args.rating_input
+    from policy_checkpoints import actor_class, live_policy, load_policy, read_document
     device = getattr(args, 'device', None) or ('cuda' if args.headed else None)
 
-    def live(reference):
+    def load(path, rating_input, server):
+        """The playing policy: on the inference server (batched, no weights here), or loaded in this process."""
+        if server:
+            from inference_server import remote_policy
+            host, port = server.rsplit(':', 1)
+            policy = remote_policy((host, int(port)), path)
+        else:
+            policy, _, _ = load_policy(path, optimizer=False)
+        policy.rating_input = rating_input
+        if server:
+            return policy
         # Without a device, headless games use the NumPy reference policy (the comparison network has none).
-        if device is None and not reference.config.get('network'):
-            return reference
-        return live_policy(reference, device=device or 'cpu')
+        if device is None and not policy.config.get('network'):
+            return policy
+        return live_policy(policy, device=device or 'cpu')
 
-    policy = live(policy)
+    checkpoint = read_document(args.checkpoint)
+    policy = load(args.checkpoint, args.rating_input, getattr(args, 'inference_server', None))
     with GeneralsEnv(args.exe, log_path=output/'engine.log', headed=args.headed) as env:
         engine_sha256 = _digest(args.exe)
         deployment = checkpoint['metadata']['deployment']
@@ -72,9 +81,9 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
         actors[0].configure_ratings(*rating_view(args.rating, args.opponent_rating, args.rating_view))
         configure_timing(actors[0], args.apm, args.look_ms)
         if args.opponent_kind == 'policy':
-            other, _, _ = load_policy(args.opponent or args.checkpoint, optimizer=False)
-            other.rating_input = args.opponent_rating_input if args.opponent else args.rating_input
-            other = live(other)
+            other = load(args.opponent or args.checkpoint,
+                         args.opponent_rating_input if args.opponent else args.rating_input,
+                         getattr(args, 'opponent_inference_server', None) or getattr(args, 'inference_server', None))
             other.constant_pace = args.opponent_constant_pace
             actors.append(actor_class(other)(other, args.seed+1, deterministic=args.deterministic,
                                              science=science(args.opponent_policy_faction)))
@@ -142,6 +151,11 @@ def make_parser():
     parser.add_argument('--device', help='Torch inference device (cuda = the ROCm/CUDA GPU, cpu); default: headless '
                         'games use the NumPy policy, headed games cuda')
     parser.add_argument('--keep-window', action='store_true', help='Keep a headed game open after victory or defeat')
+    parser.add_argument('--inference-server', metavar='HOST:PORT',
+                        help='Decide on inference_server.py (batched across games; key in GENERALS_INFERENCE_KEY): this '
+                             'process only encodes, and loads no weights or torch')
+    parser.add_argument('--opponent-inference-server', metavar='HOST:PORT',
+                        help='The --opponent side\'s server (default: --inference-server), so each model batches alone')
     parser.add_argument('--no-trajectory', action='store_true',
                         help='Write no episode.jsonl (~0.5 GB per 2 game minutes); summary.json still has the side stats')
     parser.add_argument('--opponent-kind', choices=('policy', 'hard_ai', 'human'), default='hard_ai')

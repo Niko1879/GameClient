@@ -30,6 +30,13 @@ def policy_modules(path):
     return NeuralPolicy, TorchLivePolicy
 
 
+def read_document(path):
+    """A checkpoint's metadata document alone (no weights are read)."""
+    import json
+    with np.load(path, allow_pickle=False) as archive:
+        return json.loads(str(archive['metadata']))
+
+
 def load_policy(path, *, optimizer=True):
     """(policy, optimizer, document) as NeuralPolicy.load returns them, from the checkpoint's own modules;
     optimizer=False (play) skips the Adam moments."""
@@ -38,7 +45,7 @@ def load_policy(path, *, optimizer=True):
 
 def actor_class(policy):
     """The deployed actor for a loaded or live policy: the memory-free policies schedule by their delay head."""
-    if type(policy).__module__ in ('generals_policy_old', 'torch_live_policy_old'):
+    if type(policy).__module__ in ('generals_policy_old', 'torch_live_policy_old') or getattr(policy, 'old_policy', False):
         from event_policy_old import DelayActor
         return DelayActor
     from event_policy import EventActor

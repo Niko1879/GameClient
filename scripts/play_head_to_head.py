@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import time
 
@@ -75,6 +76,42 @@ def finish(game, output, label):
                 scheduling=summary.get('event_scheduling'), labels=label)
 
 
+def start_inference_servers(args, output, frozen):
+    """One inference_server.py per checkpoint, serving every game: {'a': (process, log, address), 'b': ...}.
+    A GPU body pass costs about the same for 1 look as for 32 (28 Nov, RX 6750 XT: ~30-50 ms per pass), so
+    each model's looks from all games batch together, and the two models run in parallel."""
+    import secrets
+    from inference_server import KEY_ENV
+    os.environ[KEY_ENV] = secrets.token_hex(16)  # inherited by the servers and every game
+    return {key: start_inference_server(args, output, [frozen[key]], key) for key in ('a', 'b')}
+
+
+def start_inference_server(args, output, checkpoints, index):
+    """One inference_server.py for these checkpoints: (process, log, address)."""
+    ready = output/f'inference-ready-{index}.json'
+    ready.unlink(missing_ok=True)
+    # The GPU needs the ROCm torch build; the CPU server uses this interpreter.
+    python = ROOT/'.venv-torch-rocm/Scripts/python.exe' if args.inference_device == 'cuda' else Path(sys.executable)
+    log = (output/'logs'/f'inference-server-{index}.log').open('w', encoding='utf-8')
+    command = [str(python), '-B', str(ROOT/'scripts/inference_server.py'), '--device', args.inference_device,
+               '--ready', str(ready)]
+    for checkpoint in checkpoints:
+        command += ['--checkpoint', str(checkpoint)]
+    process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+    disable_power_throttling(int(process._handle))
+    deadline = time.monotonic()+300
+    while not (ready.exists() and ready.stat().st_size):
+        if process.poll() is not None or time.monotonic() > deadline:
+            process.kill()
+            raise SystemExit(f'Inference server did not start; see {log.name}')
+        time.sleep(1)
+    port = json.loads(ready.read_text(encoding='utf-8'))['port']
+    print(json.dumps({'event': 'inference_server', 'index': index, 'device': args.inference_device, 'port': port}),
+          flush=True)
+    return process, log, f'127.0.0.1:{port}'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--a', required=True)
@@ -106,8 +143,12 @@ def main():
     parser.add_argument('--engine', help='Engine exe in replay-runtime/game (default: the pinned runner.ENGINE)')
     parser.add_argument('--device', help='Torch inference device passed to evaluate_events (cuda needs the ROCm '
                         'venv); default: the NumPy policy on the CPU')
-    parser.add_argument('--record-replays', action='store_true',
-                        help='Keep a viewable games/<name>/episode.rep per game (evaluate_events --record-replay)')
+    parser.add_argument('--no-replays', dest='record_replays', action='store_false',
+                        help='Skip the viewable games/<name>/episode.rep (~30 KB) each game keeps by default '
+                             '(evaluate_events --record-replay); a replay can be watched or re-exported later')
+    parser.add_argument('--inference-device', choices=('cpu', 'cuda'),
+                        help='One batched inference server (inference_server.py) for every game, on this device (cuda = '
+                             'the ROCm GPU): games load no weights or torch, so more fit; --device is then unused')
     parser.add_argument('--trajectories', action='store_true',
                         help='Keep each game\'s full trajectory (games/<name>/episode.jsonl.gz, ~0.5 GB per 2 game minutes '
                              'before compression); by default the side stats are gathered during play and none is written')
@@ -170,6 +211,7 @@ def main():
     failures = {}  # game name -> failed attempts; a failed game is retried later, not fatal for the others
     running = {}  # slot -> (game, process, family, log, start)
     frames = str(round(args.minutes*60*FPS))
+    servers = start_inference_servers(args, output, frozen) if args.inference_device and todo else {}
     try:
         while todo or running:
             available = tree().get('available_ram_bytes', 0)
@@ -217,6 +259,8 @@ def main():
                     command += ['--record-replay']
                 if not args.trajectories:
                     command += ['--no-trajectory']
+                if servers:
+                    command += ['--inference-server', servers['a'][2], '--opponent-inference-server', servers['b'][2]]
                 if args.device:
                     command += ['--device', args.device]
                 if args.a_rating_input:
@@ -228,7 +272,8 @@ def main():
                 process, family = runner.spawn_owned_python(command, log)
                 running[slot] = (game, process, family, log, time.monotonic())
                 print(json.dumps({'event': 'started', 'game': game['name'], 'slot': slot}), flush=True)
-                time.sleep(args.stagger)  # the next start sees this one's load peak in available RAM
+                # The next start sees this one's load peak in available RAM; with the server, games load no models.
+                time.sleep(2 if servers else args.stagger)
             for slot, (game, process, family, log, start) in list(running.items()):
                 if process.poll() is None:
                     continue
@@ -261,6 +306,8 @@ def main():
             if process.poll() is None:
                 process.kill()
             log.close()
+        for process, log, _ in servers.values():
+            process.kill(); process.wait(); log.close()
     tally = {}
     for r in results.values():
         tally[r['outcome']] = tally.get(r['outcome'], 0)+1
