@@ -23,6 +23,7 @@
 #include "GameLogic/Module/ProductionUpdate.h"
 #include "GameLogic/Module/SpecialAbilityUpdate.h"
 #include "GameLogic/Module/SpecialPowerModule.h"
+#include "GameLogic/Module/UpdateModule.h"
 #include <stdio.h>
 #include <string.h>
 #include <algorithm>
@@ -429,6 +430,7 @@ void objectCommands(Object *object, const CommandSet *set, const Candidates &can
 	result.available.clear(); result.charging.clear(); result.targets.clear();
 	result.enterTargets.clear(); result.upgrades.clear(); result.repairTargets.clear(); result.repairDepots.clear();
 	result.occupants = result.capacity = result.containerID = 0;
+	result.hasRally = false; result.rallyX = result.rallyY = result.rallyZ = 0;
 	result.canGuard = canGuard(object);
 	static Buttons buttons;
 	objectButtons(object, set, buttons);
@@ -482,6 +484,13 @@ void objectCommands(Object *object, const CommandSet *set, const Candidates &can
 	const Object *container = object->getContainedBy();
 	if (container && visibleTarget(object->getControllingPlayer()->getPlayerIndex(), const_cast<Object *>(container)))
 		result.containerID = static_cast<unsigned>(container->getID());
+	// A production building's current rally point (feature review, 28 Nov), as the main exporter.
+	ExitInterface *exit = object->getObjectExitInterface();
+	const Coord3D *rally = exit ? exit->getRallyPoint() : NULL;
+	if (rally) {
+		result.hasRally = true;
+		result.rallyX = rally->x; result.rallyY = rally->y; result.rallyZ = rally->z;
+	}
 }
 
 void playerCommands(Player *player, PlayerCommands &result)

@@ -27,10 +27,13 @@ struct ObjectCommands {
 	std::vector<const char *> upgrades;                       // completed object upgrades
 	unsigned occupants, capacity;                             // as a container
 	unsigned containerID;                                     // 0 = not inside a retained container
+	bool hasRally;                                            // a production exit's rally point is set (28 Nov)
+	float rallyX, rallyY, rallyZ;                             // that rally point, world coordinates
 	bool canGuard;                                            // dispatchable guard orders (any mode)
 	std::vector<unsigned> repairTargets;                      // structures this dozer may repair now
 	std::vector<unsigned> repairDepots;                       // facilities that may repair this object now
-	ObjectCommands() : occupants(0), capacity(0), containerID(0), canGuard(false) {}
+	ObjectCommands() : occupants(0), capacity(0), containerID(0), hasRally(false), rallyX(0), rallyY(0), rallyZ(0),
+		canGuard(false) {}
 };
 
 // The owned and currently visible objects of one observation (the only legal

@@ -1122,9 +1122,9 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 		"can_attack", "has_atk_move_cmd", "can_attack_move", "dock_targets", "resume_targets",
 		"construction_percent", "ai_state", "production_queue", "buildable_templates", "trainable_templates",
 		"commands", "command_cooldowns", "command_targets", "enter_targets", "container_id", "occupants", "capacity",
-		"upgrades", "can_guard", "repair_targets", "repair_depots", "builder_id", "builder_id"};
-	names[47] = hasProducer ? "producer_id" : "builder_id";
-	const size_t count = 47 + (hasProducer ? 1 : 0) + (hasBuilder ? 1 : 0);
+		"upgrades", "can_guard", "repair_targets", "repair_depots", "has_rally", "rally_point", "builder_id", "builder_id"};
+	names[49] = hasProducer ? "producer_id" : "builder_id";
+	const size_t count = 49 + (hasProducer ? 1 : 0) + (hasBuilder ? 1 : 0);
 	DirectCursor fields = out.writer.object(out.buffer, parent.next(), names, count);
 	out.put(fields, static_cast<unsigned>(object->getID())); out.put(fields, object->getTemplate()->getName().str());
 	out.put(fields, owner ? static_cast<int>(owner->getPlayerIndex()) : -1);
@@ -1226,6 +1226,11 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 	out.put(fields, state.canGuard);
 	out.ids(fields, state.repairTargets);
 	out.ids(fields, state.repairDepots);
+	// A production building's current rally point (zeros when none is set), as the main exporter.
+	out.put(fields, state.hasRally);
+	Coord3D rally;
+	rally.x = state.rallyX; rally.y = state.rallyY; rally.z = state.rallyZ;
+	out.point(fields, &rally);
 	if (hasProducer) out.put(fields, static_cast<unsigned>(producer->getID()));
 	if (hasBuilder) out.put(fields, static_cast<unsigned>(builder->getID()));
 	fields.finish();
