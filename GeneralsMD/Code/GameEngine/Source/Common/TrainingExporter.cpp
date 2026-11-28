@@ -1139,6 +1139,9 @@ Json entity(Object *object, bool own, unsigned frame, ObservationLookups &lookup
         j["can_guard"] = state.canGuard;
         j["repair_targets"] = state.repairTargets;
         j["repair_depots"] = state.repairDepots;
+        // A production building's current rally point (zeros when none is set).
+        j["has_rally"] = state.hasRally;
+        j["rally_point"] = Json::array({state.rallyX, state.rallyY, state.rallyZ});
     }
     return j;
 }

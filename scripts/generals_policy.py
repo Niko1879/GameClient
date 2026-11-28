@@ -61,8 +61,10 @@ HEALTH_COLUMN, CONSTRUCTED_COLUMN = 3, 8
 OWN_COLUMN, VISIBLE_COLUMN, ENEMY_COLUMN, COOLDOWN_COLUMN, UNDER_ATTACK_COLUMN = 5, 6, 7, 13, 14
 SUPPLY_COLUMN, FIRING_COLUMN, CAPTURABLE_COLUMN = 20, 21, 22
 # Own (and garrisonable) entities: inside a container, and a container's fill. Menus, buttons and charging are the
-# type embedding's and the button inputs' (user review, 26 Nov).
-EXTRA_ENTITY_FEATURES = 2
+# type embedding's and the button inputs' (user review, 26 Nov). Then a production building's rally point (28 Nov):
+# set, and its offset from the building (map fractions, mirrored with the map, clipped to +-1). Without it a set
+# rally is invisible, so the model re-issued them (~10% of orders vs ~5% for the 70M) and had no anchor for new ones.
+EXTRA_ENTITY_FEATURES = 5
 ENTITY_UPGRADE_SLOTS = 4
 # Upgrade/ability buttons per owned entity: (available, ready fraction) each. Vanilla
 # China's command center has the most (its menu plus the faction shortcuts, 14).
@@ -697,7 +699,7 @@ class Encoder:
                 # A seen container's garrison, where the observation carries it; otherwise zero.
                 if e.get('occupants') and e.get('capacity'):
                     extra_index.append(index)
-                    extra_rows.append([0., min(e['occupants']/e['capacity'], 1.)])
+                    extra_rows.append([0., min(e['occupants']/e['capacity'], 1.), 0., 0., 0.])
                 continue
             production_ready[index] = bool(e.get('buildable_templates')), bool(e.get('trainable_templates'))
             commands = e.get('commands', [])
@@ -714,8 +716,15 @@ class Encoder:
             if slots:
                 entity_commands[index, :len(slots)] = [slot[0] for slot in slots]
                 command_states[index, :len(slots)] = [slot[1:] for slot in slots]
+            rally = [0., 0., 0.]
+            if e.get('has_rally'):
+                point = np.asarray(e['rally_point'][:2], dtype=float)
+                if rotated:  # The entity's own position is already mirrored (rotate above).
+                    point = low+high-point
+                offset = np.clip((point-np.asarray(e['position'][:2], dtype=float))/span, -1, 1)
+                rally = [1., float(offset[0]), float(offset[1])]
             extra_index.append(index)
-            extra_rows.append([float(bool(e.get('container_id', 0))), e.get('occupants', 0)/max(capacity, 1)])
+            extra_rows.append([float(bool(e.get('container_id', 0))), e.get('occupants', 0)/max(capacity, 1), *rally])
             names = e.get('upgrades')
             if names:
                 known = [upgrade_ids[name] for name in names if name in upgrade_ids]

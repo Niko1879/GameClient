@@ -71,7 +71,7 @@ PRIVATE_FIELDS = frozenset(("production_queue", "ai_state", "construction_percen
                             "has_atk_move_cmd", "can_attack_move", "dock_targets", "resume_targets",
                             "commands", "command_cooldowns", "command_targets", "enter_targets", "container_id",
                             "occupants", "capacity", "upgrades", "can_guard", "repair_targets", "repair_depots",
-                            "weapon_cooldown_ticks", "ticks_since_damage"))
+                            "weapon_cooldown_ticks", "ticks_since_damage", "has_rally", "rally_point"))
 # Canonical actions the engine resolves at dispatch (upgrades, abilities, garrison, promotions).
 RESOLVED_KINDS = frozenset(("upgrade", "science", "ability", "enter", "exit", "evacuate",
                             "guard", "guard_air", "cancel_production", "cancel_construction", "scatter",
