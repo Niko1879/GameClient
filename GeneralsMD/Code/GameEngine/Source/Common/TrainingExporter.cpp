@@ -197,6 +197,7 @@ Json reservedObject(size_t fields)
 }
 
 Json templateCatalog();
+Json templateInfo();
 Json observationPolicy();
 
 size_t templateCount()
@@ -1288,7 +1289,10 @@ void mapRecord()
         if (present) factions += (factions.empty() ? "" : ",") + std::string(faction);
     }
     if (!factions.empty()) pendingHeader["controlled_faction"] = factions;
-    if (allPlayersExport) pendingHeader["controlled_faction"] = "all";
+    if (allPlayersExport) {
+        pendingHeader["controlled_faction"] = "all";
+        pendingHeader["template_info"] = templateInfo();  // after map.ini overrides
+    }
     write(pendingHeader);
     pendingHeader = Json();
     write(mapFeatures());
@@ -1712,6 +1716,23 @@ Json templateCatalog()
     for (const ThingTemplate *t = TheThingFactory->firstTemplate(); t; t = t->friend_getNextTemplate())
         catalog[std::to_string(t->getTemplateID())] = t->getName().str();
     return catalog;
+}
+
+// Belief labels only (-trainingAllPlayers): each template's KindOf names and base build cost, for unit/structure
+// categories, production classes and army value. Header metadata, outside the observation contract.
+Json templateInfo()
+{
+    Json info = reservedObject(templateCount());
+    for (const ThingTemplate *t = TheThingFactory->firstTemplate(); t; t = t->friend_getNextTemplate()) {
+        Json kinds = Json::array();
+        for (Int bit = 0; bit < KINDOF_COUNT; ++bit)
+            if (t->isKindOf(static_cast<KindOfType>(bit))) kinds.push_back(KindOfMaskType::getNameFromSingleBit(bit));
+        Json entry = Json::object();
+        entry["kindof"] = std::move(kinds);
+        entry["cost"] = t->friend_getBuildCost();
+        info[t->getName().str()] = std::move(entry);
+    }
+    return info;
 }
 
 } // namespace
