@@ -779,10 +779,11 @@ Json templateCatalog()
 	return catalog;
 }
 
-// The China factions whose players are exported (13 Nov 2026: vanilla, Tank and Nuke; Infantry is
-// too different to share one policy). Players of any other faction are only observed. Same list and
-// order as the Generals Online exporter.
-static const char *const EXPORTED_FACTIONS[] = {"FactionChina", "FactionChinaTankGeneral", "FactionChinaNukeGeneral"};
+// The China factions whose players are exported (13 Nov 2026: vanilla, Tank and Nuke; 29 Nov: the Infantry
+// General too, user). Players of any other faction are only observed. Same list and order as the Generals
+// Online exporter; Infantry is last, so replays without one keep their faction string.
+static const char *const EXPORTED_FACTIONS[] = {"FactionChina", "FactionChinaTankGeneral", "FactionChinaNukeGeneral",
+	"FactionChinaInfantryGeneral"};
 static const int EXPORTED_FACTION_COUNT = sizeof(EXPORTED_FACTIONS)/sizeof(EXPORTED_FACTIONS[0]);
 
 static Bool exportedFaction(Player *p)
