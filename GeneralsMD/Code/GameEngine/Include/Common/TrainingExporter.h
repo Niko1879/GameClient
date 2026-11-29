@@ -12,6 +12,7 @@ void TrainingExporterSetInterval(Int milliseconds);
 void TrainingExporterSetPlacementMode(Bool fullMask);
 void TrainingExporterSetBinaryFormat(Bool binary);
 void TrainingExporterSetScheduledQuietCapture(Bool scheduled);
+void TrainingExporterSetAllPlayers(Bool all);
 void TrainingExporterBuildResult(const GameMessage *message, const Object *building);
 Bool TrainingExporterIsEnabled();
 Bool TrainingExporterBegin(const AsciiString &replay);

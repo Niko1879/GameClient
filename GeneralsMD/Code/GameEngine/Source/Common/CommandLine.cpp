@@ -481,6 +481,12 @@ Int parseTrainingQuietCapture(char *args[], int num)
     return 2;
 }
 
+Int parseTrainingAllPlayers(char *args[], int num)
+{
+    TrainingExporterSetAllPlayers(TRUE);
+    return 1;
+}
+
 Int parseSelfPlay(char *args[], int num)
 {
     SelfPlayConfigure();
@@ -1254,6 +1260,7 @@ static CommandLineParam paramsForStartup[] =
     { "-trainingPlacement", parseTrainingPlacement },
     { "-trainingFormat", parseTrainingFormat },
     { "-trainingQuietCapture", parseTrainingQuietCapture },
+    { "-trainingAllPlayers", parseTrainingAllPlayers },
     { "-trainingInterval", parseTrainingInterval },
     { "-selfPlay", parseSelfPlay },
 

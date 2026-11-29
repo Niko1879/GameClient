@@ -119,6 +119,10 @@ bool active = false, failed = false, mapWritten = false;
 // keep their metadata and sighting-memory updates but omit the observation.
 // Command rows and each player's first row always carry an observation.
 bool scheduledQuietCapture = false;
+// -trainingAllPlayers: export every playable player, not only the China factions. For the belief network's
+// labels (29 Nov 2026): each player's own observation is the ground truth of what the opponent cannot see.
+// The header's controlled_faction is then "all", which the policy pipeline's China checks reject.
+bool allPlayersExport = false;
 bool replayServer = false;
 struct QuietDirective {
     bool current = false;            // until a command row, or the last of `frames` has passed
@@ -1261,6 +1265,7 @@ static Bool exportedFaction(Player *p)
 {
     if (!p || !p->getPlayerTemplate()) return FALSE;
     const char *name = p->getPlayerTemplate()->getName().str();
+    if (allPlayersExport) return p->isPlayableSide() && strcmp(name, "FactionObserver") != 0;
     for (const char *faction : EXPORTED_FACTIONS)
         if (!strcmp(name, faction)) return TRUE;
     return FALSE;
@@ -1283,6 +1288,7 @@ void mapRecord()
         if (present) factions += (factions.empty() ? "" : ",") + std::string(faction);
     }
     if (!factions.empty()) pendingHeader["controlled_faction"] = factions;
+    if (allPlayersExport) pendingHeader["controlled_faction"] = "all";
     write(pendingHeader);
     pendingHeader = Json();
     write(mapFeatures());
@@ -1807,6 +1813,7 @@ void TrainingExporterSetInterval(Int milliseconds) { intervalMilliseconds = mill
 void TrainingExporterSetPlacementMode(Bool fullMask) { fullPlacementMask = fullMask; }
 void TrainingExporterSetBinaryFormat(Bool binary) { binaryFormat = binary; }
 void TrainingExporterSetScheduledQuietCapture(Bool scheduled) { scheduledQuietCapture = scheduled; }
+void TrainingExporterSetAllPlayers(Bool all) { allPlayersExport = all; }
 void TrainingExporterBuildResult(const GameMessage *message, const Object *building)
 {
     if (!active || failed) return;
@@ -1939,6 +1946,9 @@ void TrainingExporterCapturePreCommands()
             sample["player_index"] = i;
             sample["delta_ticks"] = lastSample[i].has_value() ? frame - *lastSample[i] : 0;
             sample["time_seconds"] = static_cast<double>(frame) / static_cast<int>(LOGICFRAMES_PER_SECOND);
+            // Belief labels only: cumulative income (supply, derricks, hackers, crates, bounty; never sells).
+            // Record metadata, outside the observation contract.
+            if (allPlayersExport) sample["money_earned"] = p->getScoreKeeper()->getTotalMoneyEarned();
             if (binaryFormat) sample.erase("observation");
             else sample["observation"] = observation(p, frame, std::move(sample["observation"]));
             const bool waiting = actions.empty();
