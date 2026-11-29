@@ -74,11 +74,13 @@ class ProductionScopeTests(unittest.TestCase):
                        dict(kind='rally',producer=30,position=[400,500,0])):
             self.assertEqual(self.policy.target(self.encoded,[action])['kind'],action['kind'])
 
-    def test_tank_and_nuke_production_is_learned_and_played_as_vanilla_twins(self):
+    def test_generals_production_is_learned_and_played_as_vanilla_twins(self):
         from generals_identity import production_twin
         self.assertEqual(production_twin(self.config,'Nuke_ChinaVehicleDozer'),'ChinaVehicleDozer')
         self.assertEqual(production_twin(self.config,'Tank_ChinaTankEmperor'),'ChinaTankOverlord')
-        self.assertEqual(production_twin(self.config,'Infa_ChinaVehicleDozer'),'Infa_ChinaVehicleDozer')
+        # The Infantry General (29 Nov): its own units by prefix, its Minigunner as the Red Guard it replaces.
+        self.assertEqual(production_twin(self.config,'Infa_ChinaVehicleDozer'),'ChinaVehicleDozer')
+        self.assertEqual(production_twin(self.config,'Infa_ChinaInfantryMiniGunner'),'ChinaInfantryRedguard')
         self.assertEqual(production_twin(self.config,'GLATankScorpion'),'GLATankScorpion')
         self.assertEqual(production_twin(self.wide,'Nuke_ChinaVehicleDozer'),'Nuke_ChinaVehicleDozer')
         obs=copy.deepcopy(self.obs)

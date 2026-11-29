@@ -167,7 +167,10 @@ def recover(db,pipeline):
 # Crawler archives and the prefix that makes their file paths relative to RAW (13 Nov 2026: China Tank and
 # Nuke matches without a vanilla China player are crawled into replays/china-generals; their match IDs never
 # overlap the vanilla archive's, which already holds every match with a vanilla China player).
-ARCHIVES=((RAW/'harvest.sqlite3',''),(RAW.parent/'china-generals'/'harvest.sqlite3','../china-generals/'))
+# 29 Nov 2026: replays/strata-1500 holds API-listed 1500+ matches the crawler never collected (mostly Infantry
+# General games without vanilla China), fetched by match ID with scripts/strata_fetch.py; IDs never overlap.
+ARCHIVES=((RAW/'harvest.sqlite3',''),(RAW.parent/'china-generals'/'harvest.sqlite3','../china-generals/'),
+          (RAW.parent/'strata-1500'/'harvest.sqlite3','../strata-1500/'))
 
 
 def refresh_collection(db,archive=None,prefix=''):

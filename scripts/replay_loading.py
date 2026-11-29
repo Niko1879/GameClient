@@ -43,8 +43,9 @@ def load_replays(paths, *, use_metadata_cache=True):
         for key, values in metadata['menus'].items():
             menus.setdefault(key, set()).update(values)
         rate = header['ticks_per_second']
-        if rate not in (30, 60) or not set(header['controlled_faction'].split(',')) <= {'FactionChina', 'FactionChinaTankGeneral', 'FactionChinaNukeGeneral'}:
-            raise ValueError('Expected a vanilla China 30 or 60 Hz export')
+        from generals_identity import CHINA_PLAYER_FACTIONS
+        if rate not in (30, 60) or not set(header['controlled_faction'].split(',')) <= set(CHINA_PLAYER_FACTIONS):
+            raise ValueError('Expected a China (vanilla or general) 30 or 60 Hz export')
         types.update(header['template_catalog'].values())
         for player, length in dict(metadata['players']).items():
             games.append({'path': str(Path(path).resolve()), 'player': player, 'map': terrain,

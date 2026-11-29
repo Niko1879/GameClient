@@ -1251,9 +1251,11 @@ Json mapFeatures()
     return result;
 }
 
-// The China factions whose players are exported (13 Nov 2026: vanilla, Tank and Nuke; Infantry is
-// too different to share one policy). Players of any other faction are only observed.
-static const char *const EXPORTED_FACTIONS[] = {"FactionChina", "FactionChinaTankGeneral", "FactionChinaNukeGeneral"};
+// The China factions whose players are exported (13 Nov 2026: vanilla, Tank and Nuke; 29 Nov: the Infantry
+// General too, user, learned through its vanilla twins). Players of any other faction are only observed.
+// Infantry is last, so replays without one keep their faction string.
+static const char *const EXPORTED_FACTIONS[] = {"FactionChina", "FactionChinaTankGeneral", "FactionChinaNukeGeneral",
+                                                "FactionChinaInfantryGeneral"};
 
 static Bool exportedFaction(Player *p)
 {

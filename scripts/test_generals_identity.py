@@ -104,7 +104,10 @@ class IdentityHierarchyTests(unittest.TestCase):
         encoded = self.policy.encoder.encode(observation, self.terrain, 6)
         self.assertEqual(encoded['player_identity'], (BASE_FACTIONS.index('China'), GENERALS.index('nuke')))
         observation['player']['faction'] = 'FactionChinaInfantryGeneral'
-        with self.assertRaisesRegex(ValueError, 'vanilla, Tank and Nuke China'):
+        encoded = self.policy.encoder.encode(observation, self.terrain, 6)
+        self.assertEqual(encoded['player_identity'], (BASE_FACTIONS.index('China'), GENERALS.index('infantry')))
+        observation['player']['faction'] = 'FactionAmerica'
+        with self.assertRaisesRegex(ValueError, 'Policy is for China'):
             self.policy.encoder.encode(observation, self.terrain, 6)
 
     def test_shared_production_features_keep_exact_legality_and_dispatch(self):

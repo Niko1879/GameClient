@@ -321,8 +321,9 @@ def derived_inputs(numeric):
 
 
 # The factions the policy plays and learns from (13 Nov 2026: vanilla China plus the Tank and Nuke
-# generals, which share its buildings and economy; "my general" is the player_identity input).
-CHINA_FACTIONS = ('FactionChina', 'FactionChinaTankGeneral', 'FactionChinaNukeGeneral')
+# generals; 29 Nov: the Infantry General too. They share its buildings and economy; "my general" is the
+# player_identity input).
+from generals_identity import CHINA_PLAYER_FACTIONS as CHINA_FACTIONS  # noqa: E402
 
 
 def count_channels(numeric, count):
@@ -586,7 +587,7 @@ class Encoder:
         if observation.get('observation_policy_version') != OBSERVATION_VERSION:
             raise ValueError('Policy requires observation version %d' % OBSERVATION_VERSION)
         if observation['player']['faction'] not in CHINA_FACTIONS:
-            raise ValueError('Policy is for vanilla, Tank and Nuke China')
+            raise ValueError('Policy is for China: vanilla, Tank, Infantry and Nuke')
         low, high, span = self._bounds(terrain)
         # Canonical coordinates: every player starts in the same half of the map.
         home_position = home_position if home_position is not None else initial_home(observation)

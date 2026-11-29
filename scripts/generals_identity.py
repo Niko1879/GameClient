@@ -66,11 +66,16 @@ def _vanilla_china(name):
     return template_identity(name)[1:] == ('China', 'vanilla')
 
 
-# Three-faction China (user, 14 Nov 2026): Tank and Nuke generals' production is
-# learned and played as its vanilla twin, so the output vocabulary stays vanilla
-# China's. The general stays visible through entity types and the player identity.
-TWIN_PREFIXES = ('Tank_', 'Nuke_')
-TWIN_OVERRIDES = {'Tank_ChinaTankEmperor': 'ChinaTankOverlord'}
+# Four-faction China (user, 14 Nov 2026; Infantry General added 29 Nov): Tank, Infantry and Nuke generals'
+# production is learned and played as its vanilla twin, so the output vocabulary stays vanilla China's. The general
+# stays visible through entity types and the player identity. Each general's unique unit maps to the vanilla unit it
+# replaces: the Emperor is the Overlord, the Infantry General's Minigunner its Red Guard.
+TWIN_PREFIXES = ('Tank_', 'Infa_', 'Nuke_')
+TWIN_OVERRIDES = {'Tank_ChinaTankEmperor': 'ChinaTankOverlord',
+                  'Infa_ChinaInfantryMiniGunner': 'ChinaInfantryRedguard'}
+# The China player factions a policy plays (vanilla and the three generals).
+CHINA_PLAYER_FACTIONS = ('FactionChina', 'FactionChinaTankGeneral', 'FactionChinaInfantryGeneral',
+                         'FactionChinaNukeGeneral')
 
 
 @lru_cache(maxsize=None)
@@ -114,12 +119,12 @@ def vanilla_china_production(config):
         raise ValueError('Vanilla-China production needs a nonempty native production menu')
     # Canonical command names may come from another faction's identical button,
     # so command scope follows in-scope menus and China's shortcut bar, not names.
-    # Tank and Nuke generals' buttons (their upgrades, abilities and powers) are learned under their
+    # The generals' buttons (their upgrades, abilities and powers) are learned under their
     # own names: a producer counts by its vanilla twin (user, 15 Nov 2026: support their upgrades
     # and abilities fully), and so do the generals' shortcut bars and science trees.
     offered = {name for owner, names in result['command_menus'].items()
                if in_production_scope(result, production_twin(result, owner)) for name in names}
-    sides = ('FactionChina', 'FactionChinaTankGeneral', 'FactionChinaNukeGeneral')
+    sides = CHINA_PLAYER_FACTIONS
     for side in sides:
         offered.update(result['command_shortcuts'].get(side, []))
     result['commands'] = sorted(set(result['commands']) & offered)

@@ -17,7 +17,7 @@ OBSERVATION_VERSION = 11
 # Observation v11 per-entity state visible only now (TrainingExporter: false on fog ghosts).
 CURRENT_FIELDS = ('firing', 'poisoned', 'burning')
 # Factions whose players are exported and learned from (generals_policy.CHINA_FACTIONS; this module stays stdlib-only).
-CHINA_FACTIONS = {"FactionChina", "FactionChinaTankGeneral", "FactionChinaNukeGeneral"}
+CHINA_FACTIONS = {"FactionChina", "FactionChinaTankGeneral", "FactionChinaInfantryGeneral", "FactionChinaNukeGeneral"}
 
 
 def _finite_float(token):

@@ -97,7 +97,7 @@ class ScienceBuyer:
 
 def science_buyer(faction):
     """The science buyer for a China general's own faction: science-orders.json holds vanilla China's
-    trees, so Tank/Nuke sides buy no sciences (user, 15 Nov 2026)."""
+    trees, so Tank/Infantry/Nuke sides buy no sciences (user, 15 Nov 2026)."""
     if faction == 'FactionChina':
         return ScienceBuyer()
     buyer = ScienceBuyer()

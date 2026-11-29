@@ -344,7 +344,7 @@ class TrainingAuditTests(unittest.TestCase):
 
     def test_observation_faction_and_shape_rejected(self):
         rows = fixture()
-        rows[2]["observation"]["player"]["faction"] = "FactionChinaInfantryGeneral"
+        rows[2]["observation"]["player"]["faction"] = "FactionAmerica"
         self.write(rows)
         with self.assertRaisesRegex(ValueError, "Non-China"):
             audit(self.path)

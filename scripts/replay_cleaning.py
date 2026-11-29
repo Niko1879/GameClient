@@ -380,8 +380,8 @@ def scan(args):
 # --- thresholds -----------------------------------------------------------
 
 # Listing names of the sides the policy learns from (13 Nov 2026: vanilla China plus the Tank and Nuke
-# generals; generals_policy.CHINA_FACTIONS). Cleaning checks and match ratings cover all three.
-CHINA_SIDES = ('China', 'China Tank', 'China Nuke')
+# generals; 29 Nov: the Infantry General; generals_policy.CHINA_FACTIONS). Cleaning checks and match ratings cover all.
+CHINA_SIDES = ('China', 'China Tank', 'China Infantry', 'China Nuke')
 
 
 def is_china(player):

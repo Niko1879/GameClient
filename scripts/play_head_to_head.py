@@ -137,7 +137,7 @@ def main():
     parser.add_argument('--a-rating-input', action='store_true',
                         help='A was trained with the rating input (its run directory holds RATING_INPUT)')
     parser.add_argument('--b-rating-input', action='store_true', help='B was trained with the rating input')
-    chinas = ('FactionChina', 'FactionChinaTankGeneral', 'FactionChinaNukeGeneral')
+    from generals_identity import CHINA_PLAYER_FACTIONS as chinas
     parser.add_argument('--a-faction', choices=chinas, default='FactionChina', help='China general of A')
     parser.add_argument('--b-faction', choices=chinas, default='FactionChina', help='China general of B')
     parser.add_argument('--engine', help='Engine exe in replay-runtime/game (default: the pinned runner.ENGINE)')
