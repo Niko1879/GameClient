@@ -13,6 +13,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+import oracle_inputs
+
 from generals_policy import (ARCHITECTURE, ATTENTION_LAYERS, GROUPS, LOCATION_BLOCKS, LOGIT_CAP, LSTM_LAYERS,
                              MAP_POOL, MAP_RESIDUAL_BLOCKS, MAP_STAGES, SCATTER_SCALE, SCATTER_VOLUME, SELECTED_UNIT_DIVISOR,
                              UNDER_ATTACK_COLUMN, UNIT_GROUPS, group_sources, location_order, location_stages, token_groups,
@@ -228,6 +230,13 @@ class TorchPolicyV3(nn.Module):
         image = image.reshape(batch, side, side, -1).permute(0, 3, 1, 2)
         if effects is not None:
             image = image+effects.to(image.dtype)
+        if oracle_inputs.mode(config):
+            # Belief pilot (oracle_inputs.py): its 16 x 16 planes, each cell spread over its pixels, projected
+            # 1x1 into the map input beside map_project (zero planes add only oracle_map's bias).
+            oracle = inputs['oracle_planes'].reshape(batch, -1, oracle_inputs.SIDE, oracle_inputs.SIDE)
+            scale = side//oracle_inputs.SIDE
+            oracle = oracle.repeat_interleave(scale, dim=2).repeat_interleave(scale, dim=3)
+            image = image+F.conv2d(oracle.to(image.dtype), p['oracle_map'].to(image.dtype), p['oracle_map_b'].flatten().to(image.dtype))
         # The same planes as generals_policy.map_planes, built here from compact inputs.
         static = inputs['map_statics'][inputs['map_static_index']].permute(0, 2, 1)
         visibility = inputs['map_visibility']
@@ -262,6 +271,10 @@ class TorchPolicyV3(nn.Module):
                 1, inputs['types'], members.to(self.dtype)).sqrt()
         parts = [inputs['scalars'], identity, enemy, inputs['ratings'], inputs['apm'], inputs['player_flags'],
                  counts(inputs['pool_own']), counts(inputs['pool_visible']), inputs['available_actions']]
+        if oracle_inputs.mode(self.config):  # Belief pilot (oracle_inputs.py; scalar_input_slices 'oracle').
+            if 'oracle_scalars' not in inputs:
+                raise ValueError('oracle inputs are a training-only pilot: an oracle model cannot play')
+            parts.append(inputs['oracle_scalars'])
         x = F.relu(torch.cat([part.to(identity.dtype) for part in parts], dim=1) @ p['scalar_in_w']+p['scalar_in_b'])
         return F.relu(x @ p['scalar_hidden_w']+p['scalar_hidden_b'])
 

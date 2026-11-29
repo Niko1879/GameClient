@@ -15,6 +15,7 @@ import zipfile
 import numpy as np
 
 from event_store import SCHEMA
+import oracle_inputs
 from generals_policy import ARCHITECTURE, UNRATED, apm_inputs, paced_network, rating_inputs
 from prepared_io import COMMON_FIELDS, _digest, _json_bytes
 from tensor_replay_store import ARRAY_FIELDS, LIST_FIELDS, MASK_FIELDS, decode_columns
@@ -165,6 +166,8 @@ class EventDataset:
         self.noop_share = self.snapshot_rate/stored
         if paced_network(self.config):  # Order rows only: no-op is never trained there.
             self.noop_share = 0.
+        # Belief pilot (oracle_inputs.py): the opponent's true state per row, read lazily in each reader.
+        self.oracle = None
         seen, keys = set(), set()
         for entry in self.document['entries']:
             if hashlib.sha256(_json_bytes(entry['index'])).hexdigest() != entry['index_sha256']:
@@ -266,6 +269,12 @@ class EventDataset:
             row['rating'] = rating['rating'] if isinstance(rating, dict) else rating
             # Reporting only: names the match of an extreme-loss decision (train_events outliers).
             row['match_key'] = entry['match_key']
+        if oracle_inputs.mode(self.config):
+            if self.oracle is None:
+                self.oracle = oracle_inputs.OracleSource(self.config)
+            for row in rows:
+                row['encoded']['oracle_scalars'], row['encoded']['oracle_planes'] = self.oracle.inputs(
+                    entry['match_key'], row['player'], row['frame'])
         return rows
 
     def windows(self, split, *, seed, epoch, buffer_bytes=64*1024*1024):

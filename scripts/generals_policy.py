@@ -23,6 +23,7 @@ import numpy as np
 from event_schedule import grid_ticks
 from generals_identity import IdentityHierarchy, in_production_scope, production_twin, validate_production_scope
 from nn_numpy import Adam, Tensor, categorical, concatenate, conv2d, conv_transpose2d, scatter_sum, tensor
+import oracle_inputs
 
 # v6 (re-export, Nov 2026): logit caps on every head (exact shift gradient), weapon/armour inputs,
 # full production queue, no science action, visible-only enemies (observation v10). Older models
@@ -216,6 +217,8 @@ def scalar_input_slices(config):
     widths = [('scalars', SCALAR_FEATURES), ('player_identity', e), ('enemy_identity', e), ('ratings', RATING_FEATURES),
               ('apm', APM_FEATURES), ('player_flags', len(config['upgrades'])+2*len(config['sciences'])),
               ('own_counts', len(config['types'])), ('enemy_counts', len(config['types'])), ('available_actions', len(KINDS))]
+    if oracle_inputs.mode(config):  # Belief pilot: the opponent's true state (oracle_inputs.py), training only.
+        widths.append(('oracle', oracle_inputs.scalar_width(config)))
     slices, start = {}, 0
     for name, width in widths:
         slices[name] = slice(start, start+width)
@@ -235,7 +238,7 @@ def unit_counts(encoded):
 
 def scalar_input_size(config):
     """Width of the scalar input concatenation (NeuralPolicy._scalars)."""
-    return scalar_input_slices(config)['available_actions'].stop
+    return max(part.stop for part in scalar_input_slices(config).values())
 
 
 def selection_limit(config, kind):
@@ -886,6 +889,8 @@ class NeuralPolicy:
             c(f'map_res{block}_b', m, m, 3)
         c('map_out', W['map_out'], m, 1)
         w('map_fc_w', (n*n*W['map_out'], W['map_embedding']), math.sqrt(2)); b('map_fc_b', W['map_embedding'])
+        if oracle_inputs.mode(config):  # Belief pilot: oracle planes into the map input beside map_project.
+            c('oracle_map', scatter, oracle_inputs.ORACLE_PLANES, 1)
         # Scalars (plan Â§1e): every scalar input concatenated, FC-ReLU, FC-ReLU. The task validation
         # receipt starts with no effect, as its entity counterpart (task_w's validation columns).
         w('scalar_in_w', (scalar_input_size(config), W['scalar']), math.sqrt(2)); b('scalar_in_b', W['scalar'])
@@ -1494,6 +1499,8 @@ class NeuralPolicy:
     def _scalars(self, encoded):
         """Every scalar input, concatenated in scalar_input_size's order, through FC-ReLU, FC-ReLU."""
         p = self.parameters
+        if oracle_inputs.mode(self.config):
+            raise NotImplementedError('oracle inputs are a training-only pilot (torch only); they never play')
         faction, general = encoded['player_identity']
         identity = p['base_faction_embedding'][faction]+p['general_embedding'][general]
         # Known from the lobby in fair play. (0, 0) is the unknown row.
