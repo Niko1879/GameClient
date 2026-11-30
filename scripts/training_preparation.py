@@ -169,9 +169,6 @@ def encode_values(spec, encoded):
         'ratings': (np.stack([np.asarray(row.get('ratings', UNRATED) if rated else UNRATED, dtype=spec.float_dtype) for row in encoded]), 'float'),
         # The player's own pace (generals_policy.apm_inputs), set per row by event_dataset; absent means unknown.
         'apm': (np.stack([np.asarray(row.get('apm', UNKNOWN_APM), dtype=spec.float_dtype) for row in encoded]), 'float')}
-    if 'oracle_scalars' in encoded[0]:  # Belief pilot (oracle_inputs.py), set per row by event_dataset.
-        values['oracle_scalars'] = np.stack([row['oracle_scalars'] for row in encoded]).astype(spec.float_dtype), 'float'
-        values['oracle_planes'] = np.stack([row['oracle_planes'] for row in encoded]).astype(spec.float_dtype), 'float'
     # v11 effect and sound-cue tokens (generals_policy.Encoder._effects), padded per chunk; padding is never a key.
     effects = max(len(row['effect_numeric']) for row in encoded)
     effect_numeric = np.zeros((batch, effects, EFFECT_FEATURES), dtype=spec.float_dtype)
