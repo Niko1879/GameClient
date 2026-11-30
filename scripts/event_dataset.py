@@ -6,7 +6,7 @@ the corpus.
 """
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 import hashlib
 import json
 from pathlib import Path
@@ -14,6 +14,7 @@ import zipfile
 
 import numpy as np
 
+import order_cleaning
 from event_store import SCHEMA
 from generals_policy import ARCHITECTURE, UNRATED, apm_inputs, paced_network, rating_inputs
 from prepared_io import COMMON_FIELDS, _digest, _json_bytes
@@ -147,7 +148,7 @@ SHARED_GAMES = 1024
 
 
 class EventDataset:
-    def __init__(self, manifest):
+    def __init__(self, manifest, *, annotating=False):
         self.path = Path(manifest).resolve()
         self.digest = _digest(self.path)
         self.document = json.loads(self.path.read_text())
@@ -165,6 +166,9 @@ class EventDataset:
         self.noop_share = self.snapshot_rate/stored
         if paced_network(self.config):  # Order rows only: no-op is never trained there.
             self.noop_share = 0.
+        # Repeat-order cleaning (order_cleaning.py): chunk sizes come from the manifest's annotation, which
+        # order_cleaning.py annotate writes (annotating=True is that pass: it reads without the counts).
+        self.cleaning, self.annotating, self.cleaning_counts = order_cleaning.enabled(self.config), annotating, Counter()
         seen, keys = set(), set()
         for entry in self.document['entries']:
             if hashlib.sha256(_json_bytes(entry['index'])).hexdigest() != entry['index_sha256']:
@@ -206,7 +210,18 @@ class EventDataset:
         episode = next(item for item in entry['index']['episodes'] if item['shared'] == shared)
         return thinned_rows(entry['match_key'], episode['player'], descriptor, self.noop_share)
 
-    def read(self, reference):
+    def chunk_size(self, reference):
+        """Rows read() returns for this chunk, known before decoding it."""
+        if self.cleaning:
+            if self.document.get('order_cleaning') != order_cleaning.VERSION:
+                raise ValueError(f'Order cleaning needs a manifest annotated with {order_cleaning.VERSION} '
+                                 '(python scripts/order_cleaning.py annotate MANIFEST)')
+            return self.entries[reference[0]]['cleaned_rows'][reference[2]['member']]
+        kept = self.kept_rows(reference)
+        return reference[2]['rows'] if kept is None else int(kept.sum())
+
+    def read(self, reference, cleaning_counts=None, raw=False):
+        """raw: without order cleaning (the annotation pass cleans whole episodes itself)."""
         source, shared, descriptor = reference
         entry = self.entries[source]
         path = self.shard_path(entry)
@@ -241,11 +256,18 @@ class EventDataset:
         if len(metadata) != descriptor['rows']:
             raise ValueError('Event column row count mismatch')
         rows = chunk_rows(columns, metadata, self.shared[identity], self.key)
-        if paced_network(self.config):
-            delay_targets(rows)
         kept = self.kept_rows(reference)
         if kept is not None:
             rows = [row for row, keep in zip(rows, kept.tolist()) if keep]
+        if self.cleaning and not raw:
+            drops = {index: rule for index, rule in entry.get('cleaned_drops', {}).get(descriptor['member'], ())}
+            rows = order_cleaning.clean(rows, self.config, self.cleaning_counts if cleaning_counts is None else cleaning_counts,
+                                        drops)
+            if not self.annotating and len(rows) != self.chunk_size(reference):
+                raise ValueError('Order cleaning disagrees with the manifest annotation')
+        # After thinning (it drops no-op rows only) and cleaning: the delay runs to the next kept order.
+        if paced_network(self.config):
+            delay_targets(rows)
         episode = next(item for item in entry['index']['episodes'] if item['shared'] == shared)
         # The acting player's own pace: the true value for reporting, the input unless blanked.
         pace = episode_apm(episode)
@@ -339,8 +361,7 @@ class EventDataset:
                     if str(episode['player']) in excluded:
                         continue
                     chunks = [(source, episode['shared'], descriptor) for descriptor in episode['chunks']]
-                    sizes = [reference[2]['rows'] if (kept := self.kept_rows(reference)) is None else int(kept.sum())
-                             for reference in chunks]
+                    sizes = [self.chunk_size(reference) for reference in chunks]
                     if sum(sizes):
                         cached.append((chunks, sum(sizes)))
                         counts.append(sizes)

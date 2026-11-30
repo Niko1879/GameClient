@@ -171,12 +171,16 @@ def main():
     (output/'data').mkdir(parents=True); (output/'code').mkdir()
     started = time.time()
     doc, key = experiment.selection(args)
-    doc['config'] = {**doc['config'], **widths}
+    # Repeat-order cleaning is the default (user, 30 Nov: clean 22-12 over plain at 10k); '{"order_cleaning": false}' opts out.
+    doc['config'] = {'order_cleaning': True, **doc['config'], **widths}
     from generals_policy import NeuralPolicy
     parameters = sum(value.data.size for value in NeuralPolicy(doc['config'], args.seed).parameters.values())
     experiment.save(output/'data/dataset.json', doc)
     EventDataset(output/'data/dataset.json')  # The manifest's own checks.
     shard_bytes = check_shards(doc['entries'], experiment.DATA, lambda item: print(json.dumps(item), flush=True))
+    import order_cleaning
+    if order_cleaning.enabled(doc['config']):  # chunk sizes for the lanes: annotated once, here
+        order_cleaning.annotate(output/'data/dataset.json', 8, str(experiment.DATA))
     for script in sorted((ROOT/'scripts').glob('*.py')):
         shutil.copy2(script, output/'code'/script.name)
     # event_policy.SCIENCE_ORDERS resolves next to code/: the scripted science buyer every EventActor loads.

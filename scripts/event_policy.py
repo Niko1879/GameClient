@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+import order_cleaning
 from event_schedule import canonical_frame, native_deadline
 from generals_identity import vanilla_china_production
 from generals_policy import (ARCHITECTURE, OBSERVATION_VERSION, PLAY_APM, PLAY_RATING, UNRATED, apm_inputs, initial_home,
@@ -112,6 +113,8 @@ LOOK_TICKS = 12
 MIN_ORDER_TICKS = 6
 # A file each actor appends one line per look to (play_headed --decisions); unset: no log.
 DECISION_LOG_ENV = 'GENERALS_DECISION_LOG'
+# Opt-in (order_cleaning.dozer_disarm): a dozers-only move is sent as Disarm Mines at the same point.
+DOZER_DISARM_ENV = 'GENERALS_DOZER_DISARM'
 
 
 def decision_line(frame, actions, trace):
@@ -163,6 +166,9 @@ class EventActor:
         self.decision_log = open(log, 'a', encoding='utf-8', buffering=1) if log else None
         if log:
             policy.explain = True  # decide adds the top orders to the trace (decision_line)
+        # A model trained on cleaned orders (order_cleaning) has its live guard; dozer disarm is opt-in.
+        self.cleaning = order_cleaning.enabled(policy.config)
+        self.dozer_disarm = os.environ.get(DOZER_DISARM_ENV) == '1'
         self.reset()
 
     def reset(self):
@@ -174,6 +180,7 @@ class EventActor:
         self.enemy_identity = (0, 0)
         self.counters = Counter()
         self.last = {}
+        self.sent = []  # the last order_cleaning.LIVE_HISTORY sent orders, for the live guard
         # The policy's core LSTM state at this player's last committed row (None: game start).
         self.memory = None
 
@@ -226,6 +233,16 @@ class EventActor:
         with no_grad():
             actions, trace, memory, value, logp, entropy = self.policy.decide(
                 encoded, self.memory, rng=self.rng, deterministic=self.deterministic, snapshots=expected)
+        if actions and self.cleaning:
+            row = {'frame': frame, 'target': trace, 'encoded': encoded}
+            rule = order_cleaning.redundant(self.policy.config, self.sent, row)
+            if rule is not None:  # never trained on, so never sent: this look waits
+                self.counters['suppressed:'+rule] += 1
+                actions, trace = [], {**trace, 'suppressed': rule}
+            else:
+                self.sent = [*self.sent, row][-order_cleaning.LIVE_HISTORY:]
+        if self.dozer_disarm:
+            actions = [order_cleaning.dozer_disarm(self.policy.config, encoded, action) for action in actions]
         self.last_look = frame
         self.next_decision_frame = frame + (max(self.look_ticks, MIN_ORDER_TICKS) if actions else self.look_ticks)
         if actions or self.rng.random() < expected:
