@@ -53,7 +53,8 @@ WIDTHS = {'core': 3840}
 
 def variant_widths(config):
     """Widths a comparison network sets over generals_policy.WIDTHS: the wide core, or the deep network's narrow one."""
-    return {'core': DEEP_CORE} if config.get('network') == DEEP else WIDTHS
+    # Config 'core_width' (model-only, unlike 'widths', which is in the feature key) sizes the deep core.
+    return {'core': config.get('core_width', DEEP_CORE)} if config.get('network') == DEEP else WIDTHS
 ACTION_BLOCKS, ACTION_WIDTH = 16, 256
 SKIP = 32
 # Pace: the hidden width of its own small network.

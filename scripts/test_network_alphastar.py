@@ -226,7 +226,28 @@ class DeepNetworkTests(PacedNetworkTests):
         from generals_policy import widths
         from network_alphastar import DEEP_CORE
         self.assertEqual(widths({'network': 'deep'})['core'], DEEP_CORE)
+        self.assertEqual(widths({'network': 'deep', 'core_width': 1024})['core'], 1024)
         self.assertEqual(widths({'network': 'paced'})['core'], 3840)
+
+
+class DeepHeadHiddenTests(DeepNetworkTests):
+    """head_hidden (user, 30 Nov): one ReLU layer in each action head; every deep test applies."""
+    extra = {'effects': 'map', 'head_hidden': 16}
+
+    def test_parameters_replace_the_lstm_and_linear_action_layer(self):
+        p = self.policy.parameters
+        for head in ('action', 'unit', 'target', 'slot', 'angle', 'position'):
+            self.assertEqual(p[head+'_head_w'].data.shape[1], 16)
+        self.assertEqual(p['action_w'].data.shape[0], 16)
+        self.assertEqual(p['location_query_w'].data.shape[0], 16)
+        self.assertEqual(p['action_head_w'].data.shape[0], self.config['widths']['core'])
+
+    def test_model_only_settings_keep_the_feature_key(self):
+        from event_store import feature_identity
+        plain = NeuralPolicy(variant_config('deep', effects='map')[0], parameters=False)
+        wider = NeuralPolicy({**self.config, 'core_width': 64}, parameters=False)
+        self.assertEqual(feature_identity(self.policy), feature_identity(plain))
+        self.assertEqual(feature_identity(wider), feature_identity(plain))
 
 class MovementNetworkTests(AlphaStarNetworkTests):
     """network='movement': the location head sees the selected units and every entity relative to them."""

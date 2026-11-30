@@ -907,25 +907,34 @@ class NeuralPolicy:
             norm(f'core_lstm{layer}_cell', core)
         # Heads (plan Â§1f): every head reads the core output; the selected action is one flat softmax,
         # and each argument head has its own embedding of that action.
+        hidden = config.get('head_hidden', 0)
+
+        def head_in(head, size):
+            """A head's input width. Config 'head_hidden' (model-only; user, 30 Nov): one ReLU layer of that width
+            between the head's input [core, action embedding, summary] and its first layer (head_input)."""
+            if not hidden:
+                return size
+            w(head+'_head_w', (size, hidden), math.sqrt(2)); b(head+'_head_b', hidden)
+            return hidden
         if config.get('network') != 'alphastar':  # It has its own (network_alphastar).
-            w('action_w', (core, actions), .1); b('action_b', actions)
+            w('action_w', (head_in('action', core), actions), .1); b('action_b', actions)
         for head in ARGUMENT_HEADS:
             w(head+'_action_embedding', (actions, a), 1)
         # Selected units: a pointer network; the query LSTM steps once per chosen unit (end token last).
         uq = W['unit_query']
-        w('unit_in_w', (core+a, a)); b('unit_in_b', a)
+        w('unit_in_w', (head_in('unit', core+a), a)); b('unit_in_b', a)
         w('unit_ar_w', (key, a), .5); b('unit_ar_b', a)
         w('unit_query_w', (a, uq), .5); b('unit_query_b', uq)
         w('unit_lstm_input_w', (uq, 4*uq), .5); w('unit_lstm_hidden_w', (uq, 4*uq), .5); b('unit_lstm_b', 4*uq)
         w('unit_score_q_w', (uq, a)); w('unit_score_k_w', (key, a)); b('unit_score_b', a)
         self.parameters['unit_end_key'] = Tensor(rng.normal(0, 1/math.sqrt(key), key), requires_grad=True)
         summary = 2*d
-        w('target_in_w', (core+a+summary, a)); b('target_in_b', a)
+        w('target_in_w', (head_in('target', core+a+summary), a)); b('target_in_b', a)
         w('target_score_k_w', (key, a))
-        w('slot_w', (core+a+summary, QUEUE_SLOTS), .1); b('slot_b', QUEUE_SLOTS)
-        w('angle_w', (core+a, config['angle_bins']), .1); b('angle_b', config['angle_bins'])
+        w('slot_w', (head_in('slot', core+a+summary), QUEUE_SLOTS), .1); b('slot_b', QUEUE_SLOTS)
+        w('angle_w', (head_in('angle', core+a), config['angle_bins']), .1); b('angle_b', config['angle_bins'])
         # Target position: a query reshaped to 4 n x n planes beside the 1x1 map, FiLM blocks, upsampling.
-        w('location_query_w', (core+a+summary, 4*n*n), .5); b('location_query_b', 4*n*n)
+        w('location_query_w', (head_in('position', core+a+summary), 4*n*n), .5); b('location_query_b', 4*n*n)
         w('location_film_w', (4*n*n, 2*LOCATION_BLOCKS*m), .1); b('location_film_b', 2*LOCATION_BLOCKS*m)
         c('location_input', m, W['map_out']+4, 1)
         for block in range(LOCATION_BLOCKS):
@@ -1566,7 +1575,14 @@ class NeuralPolicy:
     def _with_action(self, trunk, head, action, summary=None):
         """[core output â€– this head's embedding of the selected action â€– selected units' mean, max]."""
         parts = [trunk['core'], self.parameters[head+'_action_embedding'][action]]
-        return concatenate(parts+([summary] if summary is not None else []))
+        return self._head_input(concatenate(parts+([summary] if summary is not None else [])), head)
+
+    def _head_input(self, x, head):
+        """The optional per-head ReLU layer (config 'head_hidden')."""
+        if not self.config.get('head_hidden'):
+            return x
+        p = self.parameters
+        return (x @ p[head+'_head_w']+p[head+'_head_b']).relu()
 
     def _pace(self, trunk):
         """log(order rate / own mean) for networks with a pace head (paced_network), else None."""
@@ -1574,7 +1590,7 @@ class NeuralPolicy:
 
     def _action_logits(self, trunk):
         p = self.parameters
-        return trunk['core'] @ p['action_w']+p['action_b']
+        return self._head_input(trunk['core'], 'action') @ p['action_w']+p['action_b']
 
     def _lstm_step(self, query, state):
         """One step of torch's LSTM equations; state is (hidden, cell)."""

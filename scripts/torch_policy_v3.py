@@ -357,10 +357,16 @@ class TorchPolicyV3(nn.Module):
 
     def with_action(self, core, head, actions, summary=None):
         parts = [core, F.embedding(actions, self.weights[head+'_action_embedding']).to(core.dtype)]
-        return torch.cat(parts+([summary.to(core.dtype)] if summary is not None else []), dim=-1)
+        return self.head_input(torch.cat(parts+([summary.to(core.dtype)] if summary is not None else []), dim=-1), head)
+
+    def head_input(self, x, head):
+        """The optional per-head ReLU layer (config 'head_hidden'; NeuralPolicy._head_input)."""
+        if not self.config.get('head_hidden'):
+            return x
+        return F.relu(x @ self.weights[head+'_head_w']+self.weights[head+'_head_b'])
 
     def action_logits(self, core):
-        return core @ self.weights['action_w']+self.weights['action_b']
+        return self.head_input(core, 'action') @ self.weights['action_w']+self.weights['action_b']
 
     def slot_logits(self, core, actions, summary):
         return self.with_action(core, 'slot', actions, summary) @ self.weights['slot_w']+self.weights['slot_b']

@@ -20,7 +20,7 @@ starts over), invalid.tsv and summary.json. Exit status 1 if any shard fails.
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 import hashlib
 import json
 import multiprocessing
@@ -283,8 +283,10 @@ def check_shard(job):
     # The trainer's own reader, over a one-entry dataset (EventDataset.__init__ needs a manifest file).
     dataset = object.__new__(EventDataset)
     dataset.path = DATA/'.shard-validation.json'
-    dataset.entries, dataset.key, dataset.verified, dataset.shared = [entry], _KEY, {}, {}
-    dataset.noop_share = 1.0
+    # Every attribute read() uses (EventDataset.__init__): raw rows, no order cleaning, no-op rows kept.
+    dataset.entries, dataset.key, dataset.verified, dataset.shared = [entry], _KEY, {}, OrderedDict()
+    dataset.config, dataset.noop_share = {}, 1.0
+    dataset.cleaning, dataset.annotating, dataset.cleaning_counts = False, False, Counter()
     try:
         factions = match_factions(index['source']['original_replay'])
         entry['faction_identities'] = ([list(_SPEC.reference.encoder.identity.player_identity(f)) for f in factions]

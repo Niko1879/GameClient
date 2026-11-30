@@ -217,6 +217,26 @@ def selection(args):
                    if r['match_key'] not in protected and r['replay_sha256'] not in protected_shas
                    and r['match_key'] not in taken and r['replay_sha256'] not in taken]
         doc=document(db,selected,policy,model)
+        if getattr(args,'player_floor',None) is not None:
+            # User, 30 Nov 2026: no China player under the floor is trained on or validated, in any match; in a mirror
+            # only the players at or above it count. Ratings from every source (match_ratings, the selection's own
+            # rules); a special folder's expert on their own recordings stays whatever their rating (user, 23 Nov).
+            # Only China players are exported, so every episode here is a China player.
+            from match_ratings import player_ratings
+            _,experts=player_ratings()
+            floor=dict(player_floor=args.player_floor,excluded_players=0,unrated_kept=0,matches_all_below=[])
+            for e in doc['entries']:
+                players=[str(ep['player']) for ep in e['index']['episodes']]
+                low=[p for p in players if (r:=e['ratings'].get(p)) is not None and r['rating'] is not None
+                     and r['rating']<args.player_floor and (e['match_key'],p) not in experts]
+                floor['unrated_kept']+=sum(e['ratings'].get(p) is None or e['ratings'][p]['rating'] is None for p in players)
+                if len(low)==len(players):floor['matches_all_below'].append(e['match_key']);continue
+                if low:e['excluded_players']=low;floor['excluded_players']+=len(low)
+            # Every episode below the floor is the known header-slot vs engine-player mismatch (ratings join the wrong
+            # player): kept, as the --min-rating rule does; more than 1% would mean the two rules drifted apart.
+            if len(floor['matches_all_below'])>0.01*len(doc['entries']):
+                raise ValueError(f"{len(floor['matches_all_below'])} matches have every exported player below --player-floor")
+            doc['player_floor']=floor
         if rung:
             # The bundle's own per-shard rule (subset_manifest.match_rating) must agree with the cut.
             # A shard's player indices are the engine's; the ratings are keyed by the replay header's slot order.
@@ -295,9 +315,9 @@ def document(db,selected,policy,model):
     from replay_catalog import document_bytes
     from enemy_side import match_factions
     entries=[];profile_cache={};deployment=None
-    # Model rating inputs (generals_policy.rating_inputs), joined per match from the raw-replay scan.
-    from replay_cleaning import player_ratings
-    ratings=player_ratings()
+    # Model rating inputs (generals_policy.rating_inputs), joined per match from every source (match_ratings).
+    from match_ratings import player_ratings
+    ratings,_=player_ratings()
     for row in selected:
         if STOP.exists():raise InterruptedError('Experiment stop requested')
         if row['profile_id'] not in profile_cache:
@@ -515,6 +535,8 @@ def add_archive_arguments(parser):
         '(estimates count) is at least this, for training and validation. Shares of ALL replays (12 Nov): top 10%% = 1574, top 20%% = 1356')
     parser.add_argument('--vanilla-from',help="Matches with a vanilla China player only from this dataset manifest's matches "
         "(Tank/Nuke-only matches unrestricted): a faction-mix arm then gains no vanilla games its baseline lacked")
+    parser.add_argument('--player-floor',type=float,help='Skip the episodes of China players rated below this in '
+        'every selected match, training and validation (match_ratings; special experts exempt)')
     parser.add_argument('--matches',help="Only these matches: a JSON list of match keys, or a top_matches.py ranking "
         "({'matches': [{'match_key': ...}, ...]})")
 
