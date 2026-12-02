@@ -64,12 +64,43 @@ class UnitTaskTests(unittest.TestCase):
         obs['own_entities'][0]['task'] = task('attack', target={'status': 'current', 'id': 99},
             combat_target={'status': 'current', 'id': 99})
         encoded = self.encode(obs)
-        # What a unit is attacking; no builder, producer or last-order links (user review, 26 Nov).
-        self.assertEqual(RELATIONS, ('target', 'combat_target'))
+        # What a unit is attacking and the container it is in; no builder, producer or last-order links (user
+        # review, 26 Nov; container, 2 Dec).
+        self.assertEqual(RELATIONS, ('target', 'combat_target', 'container'))
         for actor, role, target in ((10, 'target', 99), (10, 'combat_target', 99)):
             row, column = encoded['ids'][actor], RELATIONS.index(role)
             self.assertTrue(encoded['task_relation_valid'][row, column])
             self.assertEqual(encoded['task_relations'][row, column], encoded['ids'][target])
+
+    def test_boarding_unloading_and_helicopter_phases_are_their_own_tasks(self):
+        # v12: the dozer walking to board the command center links to it, and the destination is the container.
+        obs = copy.deepcopy(self.obs)
+        obs['own_entities'][0]['task'] = task('enter', target={'status': 'current', 'id': 20},
+                                              destination=obs['own_entities'][1]['position'])
+        encoded = self.encode(obs)
+        row, column = encoded['ids'][10], RELATIONS.index('target')
+        self.assertEqual(encoded['task_numeric'][row, TASKS.index('enter')], 1)
+        self.assertTrue(encoded['task_relation_valid'][row, column])
+        self.assertEqual(encoded['task_relations'][row, column], encoded['ids'][20])
+        values = set()
+        for kind in ('exit', 'evacuate', 'landing', 'landed', 'take_off', 'other'):
+            obs['own_entities'][0]['task'] = task(kind)
+            vector = self.encode(obs)['task_numeric'][row]
+            self.assertEqual(vector[TASKS.index(kind)], 1)
+            values.add(vector.tobytes())
+        self.assertEqual(len(values), 6)
+
+    def test_a_passenger_links_to_its_container(self):
+        obs = copy.deepcopy(self.obs)
+        obs['own_entities'][0]['container_id'] = 20
+        encoded = self.encode(obs)
+        column = RELATIONS.index('container')
+        passenger, container = encoded['ids'][10], encoded['ids'][20]
+        self.assertTrue(encoded['task_relation_valid'][passenger, column])
+        self.assertEqual(encoded['task_relations'][passenger, column], container)
+        # Outside anything: status none, no link.
+        self.assertFalse(encoded['task_relation_valid'][container, column])
+        np.testing.assert_array_equal(encoded['task_relation_features'][container, column, :3], [1, 0, 0])
 
     def test_id_renaming_and_input_order_do_not_change_neural_features(self):
         original = self.encode()
@@ -78,8 +109,8 @@ class UnitTaskTests(unittest.TestCase):
         for key in ('own_entities', 'known_nonowned_entities'):
             for entity in obs[key]:
                 entity['id'] = rename[entity['id']]
-                for field in ('builder_id', 'producer_id'):
-                    if field in entity:
+                for field in ('builder_id', 'producer_id', 'container_id'):
+                    if entity.get(field):
                         entity[field] = rename[entity[field]]
             obs[key].reverse()
         obs['last_submission']['actors'] = [rename[i] for i in obs['last_submission']['actors']]

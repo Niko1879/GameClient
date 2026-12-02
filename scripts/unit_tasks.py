@@ -8,10 +8,15 @@ from __future__ import annotations
 import math
 import numpy as np
 
+# Observation v12 (user, 2 Dec 2026): boarding (enter, the container its target), leaving (exit), unloading at a point
+# (evacuate), and a transport helicopter's landing/landed/take-off phase were all 'other'. A Helix took off on a move
+# order while its infantry were still walking to it, and the model could not see the pickup under way.
 TASKS = ('unknown', 'idle', 'move', 'attack_move', 'attack', 'construct',
-         'collect', 'return_supplies', 'dock', 'produce', 'guard', 'repair', 'ability', 'other')
-# What the unit is attacking: its ordered target, and the victim it is engaging now.
-RELATIONS = ('target', 'combat_target')
+         'collect', 'return_supplies', 'dock', 'produce', 'guard', 'repair', 'ability',
+         'enter', 'exit', 'evacuate', 'landing', 'landed', 'take_off', 'other')
+# What the unit is attacking: its ordered target, and the victim it is engaging now. Then the container it is
+# inside (v12): passenger -> transport or garrison; the container's fill is its own input, and attention links back.
+RELATIONS = ('target', 'combat_target', 'container')
 STATUS = ('none', 'current', 'unavailable')
 # Task one-hot, available, disabled; destination present, its point, the offset to it and its squared length;
 # supply interface, cargo fill, ferrying.
@@ -110,7 +115,11 @@ def encode(config, observation, encoded, *, rotated):
                      float(supply_interface and capacity > 0), boxes/max(capacity, 1), float(bool(cargo.get('ferrying', False)))])
         row_index.append(i)
         for index, role in enumerate(RELATIONS):
-            ref = task.get(role, NO_TARGET)
+            if role == 'container':
+                inside = entity.get('container_id', 0)
+                ref = {'status': 'current', 'id': inside} if inside else NO_TARGET
+            else:
+                ref = task.get(role, NO_TARGET)
             status = ref.get('status', 'unavailable')
             if status == 'none':
                 flagged[0].append(i); flagged[1].append(index); flagged[2].append(STATUS_NONE)

@@ -28,7 +28,7 @@ from nn_numpy import Adam, Tensor, categorical, concatenate, conv2d, conv_transp
 # play from their own code snapshot (their run's sources.zip), never through compatibility branches.
 # The name is the stored data's contract (config architecture, part of the feature key).
 ARCHITECTURE = 'generals-relational-v6-event'
-OBSERVATION_VERSION = 11
+OBSERVATION_VERSION = 12
 KINDS = ('wait', 'move', 'attack_move', 'attack', 'stop', 'sell', 'build', 'train', 'rally', 'dock',
          'resume_construction', 'upgrade', 'ability', 'enter', 'exit', 'evacuate',
          'guard', 'guard_air', 'cancel_production', 'cancel_construction', 'scatter', 'add_waypoint',

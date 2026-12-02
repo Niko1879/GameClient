@@ -13,7 +13,7 @@ from collections import Counter
 from replay_storage import open_trajectory, manifest_path
 
 # Mirrors generals_policy.OBSERVATION_VERSION; this module stays importable without NumPy.
-OBSERVATION_VERSION = 11
+OBSERVATION_VERSION = 12
 # Observation v11 per-entity state visible only now (TrainingExporter: false on fog ghosts).
 CURRENT_FIELDS = ('firing', 'poisoned', 'burning')
 # Factions whose players are exported and learned from (generals_policy.CHINA_FACTIONS; this module stays stdlib-only).

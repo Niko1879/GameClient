@@ -1216,6 +1216,26 @@ UpdateSleepTime ChinookAIUpdate::update()
 }
 
 //-------------------------------------------------------------------------------------------------
+// Training export (read only): moving to unload, landing to unload, unloading; else the flight phase.
+const char *ChinookAIUpdate::trainingTaskKind() const
+{
+	switch (static_cast<Int>(getAIStateType()))
+	{
+		case MOVE_TO_AND_EVAC: case LAND_AND_EVAC: case EVAC_AND_TAKEOFF:
+		case MOVE_TO_AND_EVAC_AND_EXIT_INIT: case MOVE_TO_AND_EVAC_AND_EXIT: case LAND_AND_EVAC_AND_EXIT: case EVAC_AND_EXIT:
+			return "evacuate";
+		default: break;
+	}
+	switch (m_flightStatus)
+	{
+		case CHINOOK_LANDING: return "landing";
+		case CHINOOK_LANDED: return "landed";
+		case CHINOOK_TAKING_OFF: return "take_off";
+		default: return nullptr;
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
 void ChinookAIUpdate::setMyState( StateID cmd, Object* target, const Coord3D* pos, CommandSourceType cmdSource )
 {
 	getStateMachine()->clear();

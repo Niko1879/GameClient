@@ -780,7 +780,16 @@ Json unitTask(Object *object, Json j = Json())
         case AI_ATTACK_POSITION: setString(j["kind"], "attack"); point = true; break;
         case AI_DOCK: setString(j["kind"], "dock"); targetTask = true; break;
         case AI_GUARD: case AI_GUARD_TUNNEL_NETWORK: case AI_GUARD_RETALIATE: setString(j["kind"], "guard"); break;
+        // Boarding a transport or garrison, and leaving it: the container is the target (user, 2 Dec 2026).
+        case AI_ENTER: setString(j["kind"], "enter"); targetTask = true; break;
+        case AI_EXIT: case AI_EXIT_INSTANTLY: setString(j["kind"], "exit"); targetTask = true; break;
+        case AI_MOVE_AND_EVACUATE: case AI_MOVE_AND_EVACUATE_AND_EXIT: setString(j["kind"], "evacuate"); point = true; break;
         default: setString(j["kind"], "other"); break;
+        }
+        // A transport helicopter: unloading always; its flight phase where the state says no more.
+        if (const char *transport = ai->trainingTaskKind()) {
+            if (!strcmp(transport, "evacuate")) { setString(j["kind"], transport); point = true; }
+            else if (j["kind"] == "idle" || j["kind"] == "other") setString(j["kind"], transport);
         }
         if (usingAbility(object, ai)) setString(j["kind"], "ability");
         ObjectID goal = targetTask ? ai->getGoalObjectID() : INVALID_ID;
@@ -1426,7 +1435,7 @@ Json observation(Player *player, unsigned frame, Json result = Json())
     result["own_entities"] = std::move(own);
     result["known_nonowned_entities"] = std::move(known);
     result["visibility_grid"] = std::move(visibility);
-    result["observation_policy_version"] = 11;
+    result["observation_policy_version"] = 12;
     {
         Json effects = Json::array();
         for (Object *o = TheGameLogic->getFirstObject(); o; o = o->getNextObject()) {
@@ -1811,7 +1820,7 @@ Json observationPolicy()
     for (int i = 0; i < ThePlayerList->getPlayerCount(); ++i)
         if (ThePlayerList->getNthPlayer(i)->isPlayableSide()) playable.push_back(i);
     Json result = reservedObject(8);
-    result["version"] = 11;
+    result["version"] = 12;
     result["excluded_templates"] = std::move(excluded);
     // v11: excluded entity templates that appear, visible-now only, in the observation's effects list.
     result["effect_templates"] = std::move(effects);

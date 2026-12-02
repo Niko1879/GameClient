@@ -84,7 +84,14 @@ void directTask(DirectOutput &out, DirectCursor &parent, Object *object)
         case AI_ATTACK_POSITION: kind = "attack"; point = true; break;
         case AI_DOCK: kind = "dock"; targetTask = true; break;
         case AI_GUARD: case AI_GUARD_TUNNEL_NETWORK: case AI_GUARD_RETALIATE: kind = "guard"; break;
+        case AI_ENTER: kind = "enter"; targetTask = true; break;
+        case AI_EXIT: case AI_EXIT_INSTANTLY: kind = "exit"; targetTask = true; break;
+        case AI_MOVE_AND_EVACUATE: case AI_MOVE_AND_EVACUATE_AND_EXIT: kind = "evacuate"; point = true; break;
         default: kind = "other"; break;
+        }
+        if (const char *transport = ai->trainingTaskKind()) {
+            if (!strcmp(transport, "evacuate")) { kind = transport; point = true; }
+            else if (!strcmp(kind, "idle") || !strcmp(kind, "other")) kind = transport;
         }
         if (usingAbility(object, ai)) kind = "ability";
         ObjectID goal = targetTask ? ai->getGoalObjectID() : INVALID_ID;
@@ -476,7 +483,7 @@ void directObservation(Player *player, unsigned frame, const Json &actions, Dire
     }
     for (const auto &cell : cells)
         out.put(visibility, static_cast<int>(ThePartitionManager->getShroudStatusForPlayer(index, cell.first, cell.second)));
-    out.put(root, 11);
+    out.put(root, 12);
     directContext(out, root, submissions, player, frame);
     directContext(out, root, validations, player, frame);
     // After every entity this observation wrote: their template ids are now in the catalogue.
