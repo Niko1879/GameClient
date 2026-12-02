@@ -134,7 +134,7 @@ def evaluate(args):
                             stream.write(json.dumps({
                                 'checkpoint': name, 'split': args.split, 'match': row['match_key'],
                                 'player': row['player'], 'general': row['general'], 'rating': row['rating'],
-                                'minute': row['frame']/row['source_ticks_per_second']/60,
+                                'minute': row['frame']/3600,  # frames are canonical 60 Hz ticks, retail (30 Hz) included
                                 'kind': row['target']['kind'], 'action': actions[int(target[i])],
                                 'p_wait': float(p_wait[i]), 'correct': bool(best[i] == target[i]),
                                 'order_correct': (not wait) and bool(best_order[i] == target[i]),
