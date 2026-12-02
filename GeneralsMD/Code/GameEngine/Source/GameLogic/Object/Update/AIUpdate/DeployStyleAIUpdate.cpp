@@ -64,6 +64,21 @@ DeployStyleAIUpdate::~DeployStyleAIUpdate()
 }
 
 //-------------------------------------------------------------------------------------------------
+// Training export (read only): unpacking, packing (turrets aligning first), or set up to fire.
+const char *DeployStyleAIUpdate::trainingTaskKind() const
+{
+	if (const char *kind = AIUpdateInterface::trainingTaskKind())
+		return kind;
+	switch (m_state)
+	{
+		case DEPLOY: return "deploying";
+		case UNDEPLOY: case ALIGNING_TURRETS: return "packing";
+		case READY_TO_ATTACK: return "deployed";
+		default: return nullptr;
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
 Bool DeployStyleAIUpdate::isIdle() const
 {
 	return AIUpdateInterface::isIdle();

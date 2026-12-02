@@ -83,6 +83,29 @@ enum JetAIStateType CPP_11(: Int)
 
 
 //-------------------------------------------------------------------------------------------------
+// Training export (read only): an aircraft's airfield cycle. Parked and in the air on an order read as their
+// ordinary AI states.
+const char *JetAIUpdate::trainingTaskKind() const
+{
+	if (const char *kind = AIUpdateInterface::trainingTaskKind())
+		return kind;
+	switch (static_cast<Int>(getAIStateType()))
+	{
+		case TAXI_FROM_HANGAR: case TAKING_OFF_AWAIT_CLEARANCE: case TAXI_TO_TAKEOFF: case PAUSE_BEFORE_TAKEOFF:
+		case TAKING_OFF:
+			return "take_off";
+		case RETURNING_FOR_LANDING: case RETURN_TO_DEAD_AIRFIELD: case CIRCLING_DEAD_AIRFIELD:
+			return "returning";
+		case LANDING_AWAIT_CLEARANCE: case LANDING: case TAXI_FROM_LANDING: case ORIENT_FOR_PARKING_PLACE:
+			return "landing";
+		case RELOAD_AMMO:
+			return "rearming";
+		default:
+			return nullptr;
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
 Bool JetAIUpdate::getFlag( FlagType f ) const
 {
 	return (m_flags & (1<<f)) != 0;

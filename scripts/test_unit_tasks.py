@@ -83,12 +83,14 @@ class UnitTaskTests(unittest.TestCase):
         self.assertTrue(encoded['task_relation_valid'][row, column])
         self.assertEqual(encoded['task_relations'][row, column], encoded['ids'][20])
         values = set()
-        for kind in ('exit', 'evacuate', 'landing', 'landed', 'take_off', 'other'):
+        kinds = ('exit', 'evacuate', 'landing', 'landed', 'take_off', 'make_way', 'deploying', 'packing', 'deployed',
+                 'returning', 'rearming', 'other')
+        for kind in kinds:
             obs['own_entities'][0]['task'] = task(kind)
             vector = self.encode(obs)['task_numeric'][row]
             self.assertEqual(vector[TASKS.index(kind)], 1)
             values.add(vector.tobytes())
-        self.assertEqual(len(values), 6)
+        self.assertEqual(len(values), len(kinds))
 
     def test_a_passenger_links_to_its_container(self):
         obs = copy.deepcopy(self.obs)
@@ -101,6 +103,18 @@ class UnitTaskTests(unittest.TestCase):
         # Outside anything: status none, no link.
         self.assertFalse(encoded['task_relation_valid'][container, column])
         np.testing.assert_array_equal(encoded['task_relation_features'][container, column, :3], [1, 0, 0])
+
+    def test_clip_ammo_is_an_own_unit_input(self):
+        # v12: has a clip, fraction left, shots left / CLIP_SCALE; no clip reads as zeros.
+        from generals_policy import CLIP_SCALE
+        obs = copy.deepcopy(self.obs)
+        obs['own_entities'][0].update(clip_size=2, ammo=1)
+        encoded = self.encode(obs)
+        np.testing.assert_allclose(encoded['extra_numeric'][encoded['ids'][10], -3:], [1, .5, 1/CLIP_SCALE])
+        np.testing.assert_array_equal(encoded['extra_numeric'][encoded['ids'][20], -3:], [0, 0, 0])
+        obs['own_entities'][0].update(clip_size=2, ammo=3)
+        with self.assertRaises(ValueError):
+            self.encode(obs)
 
     def test_id_renaming_and_input_order_do_not_change_neural_features(self):
         original = self.encode()

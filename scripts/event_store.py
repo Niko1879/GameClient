@@ -37,7 +37,7 @@ FEATURE_CODE = (generals_policy.entity_key, generals_policy.initial_home, genera
                 NeuralPolicy.target_mask, NeuralPolicy.selection_mask, NeuralPolicy.verb_mask, NeuralPolicy.target)
 FEATURE_CONSTANTS = ('OBSERVATION_VERSION', 'KINDS', 'TARGET_KINDS', 'BUILDER_KINDS', 'GROUP_KINDS', 'SPATIAL_KINDS',
                      'COMMAND_KINDS', 'GUARD_KINDS', 'QUEUE_SLOTS', 'PAIR_FIELDS', 'ENTITY_FEATURES', 'EXTRA_ENTITY_FEATURES', 'ENTITY_UPGRADE_SLOTS',
-                     'ENTITY_COMMAND_SLOTS', 'SUPPLY_BOX_SCALE',
+                     'ENTITY_COMMAND_SLOTS', 'SUPPLY_BOX_SCALE', 'CLIP_SCALE',
                      'SCALAR_FEATURES', 'MAP_CHANNELS')
 # The config entries that shape stored rows: vocabularies, the observation version, clocks, target grids and the
 # legality masks. Every other entry (widths, losses, the network, live settings such as snapshot_rate) is model-only

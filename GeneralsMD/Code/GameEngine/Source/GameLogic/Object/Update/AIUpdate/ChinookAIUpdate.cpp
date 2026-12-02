@@ -1219,6 +1219,8 @@ UpdateSleepTime ChinookAIUpdate::update()
 // Training export (read only): moving to unload, landing to unload, unloading; else the flight phase.
 const char *ChinookAIUpdate::trainingTaskKind() const
 {
+	if (const char *kind = AIUpdateInterface::trainingTaskKind())
+		return kind;
 	switch (static_cast<Int>(getAIStateType()))
 	{
 		case MOVE_TO_AND_EVAC: case LAND_AND_EVAC: case EVAC_AND_TAKEOFF:

@@ -3178,6 +3178,13 @@ void AIUpdateInterface::privateTightenToPosition( const Coord3D *pos, CommandSou
 	getStateMachine()->setState( AI_MOVE_AND_TIGHTEN );
 }
 //----------------------------------------------------------------------------------------
+// Training export (read only).
+const char *AIUpdateInterface::trainingTaskKind() const
+{
+	return getStateMachine()->getTemporaryState() == AI_MOVE_OUT_OF_THE_WAY ? "make_way" : nullptr;
+}
+
+//----------------------------------------------------------------------------------------
 /**
  * Is this moving out of the way of another unit.
  */

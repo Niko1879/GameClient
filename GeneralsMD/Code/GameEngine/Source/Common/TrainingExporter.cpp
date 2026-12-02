@@ -786,10 +786,12 @@ Json unitTask(Object *object, Json j = Json())
         case AI_MOVE_AND_EVACUATE: case AI_MOVE_AND_EVACUATE_AND_EXIT: setString(j["kind"], "evacuate"); point = true; break;
         default: setString(j["kind"], "other"); break;
         }
-        // A transport helicopter: unloading always; its flight phase where the state says no more.
-        if (const char *transport = ai->trainingTaskKind()) {
-            if (!strcmp(transport, "evacuate")) { setString(j["kind"], transport); point = true; }
-            else if (j["kind"] == "idle" || j["kind"] == "other") setString(j["kind"], transport);
+        // Kinds the state type does not tell (trainingTaskKind): a phase only refines idle/other, the rest replace.
+        if (const char *special = ai->trainingTaskKind()) {
+            if (!(!strcmp(special, "landing") || !strcmp(special, "landed") || !strcmp(special, "take_off") || !strcmp(special, "deployed"))) {
+                setString(j["kind"], special);
+                if (!strcmp(special, "evacuate")) point = true;
+            } else if (j["kind"] == "idle" || j["kind"] == "other") setString(j["kind"], special);
         }
         if (usingAbility(object, ai)) setString(j["kind"], "ability");
         ObjectID goal = targetTask ? ai->getGoalObjectID() : INVALID_ID;
@@ -899,6 +901,19 @@ unsigned weaponCooldownTicks(const Object *object, unsigned frame)
     const Weapon *weapon = object->getCurrentWeapon();
     const UnsignedInt next = weapon ? weapon->getPossibleNextShotFrame() : 0;
     return next > frame ? next-frame : 0;
+}
+
+// The current weapon's clip size (0: no clip) and shots left in it (observation v12). A MiG out of rockets must
+// return to its airfield to rearm, and its cooldown alone reads as ready (user, 2 Dec 2026).
+int clipSize(const Object *object)
+{
+    const Weapon *weapon = object->getCurrentWeapon();
+    return weapon && weapon->getClipSize() > 0 ? weapon->getClipSize() : 0;
+}
+
+int clipAmmo(const Object *object)
+{
+    return clipSize(object) ? static_cast<int>(object->getCurrentWeapon()->getRemainingAmmo()) : 0;
 }
 
 // Frames since this object last took damage; -1 if it never has.
@@ -1054,6 +1069,8 @@ Json entity(Object *object, bool own, unsigned frame, ObservationLookups &lookup
         // garrisons and disabled/deploying weapons need more than a type name.
         j["has_weapon"] = static_cast<bool>(object->hasAnyWeapon());
         j["weapon_cooldown_ticks"] = weaponCooldownTicks(object, frame);
+        j["ammo"] = clipAmmo(object);
+        j["clip_size"] = clipSize(object);
         j["ticks_since_damage"] = ticksSinceDamage(body, frame);
         j["can_attack"] = static_cast<bool>(TrainingCanAttack(object));
         j["has_atk_move_cmd"] = hasAttackMoveCommand(set);

@@ -56,7 +56,7 @@ def audit_rollout(path):
                                                                  'resume_targets', 'commands', 'command_cooldowns', 'command_targets',
                                                                  'enter_targets', 'container_id', 'occupants', 'capacity', 'upgrades',
                                                                  'can_guard', 'repair_targets', 'repair_depots',
-                                                                 'weapon_cooldown_ticks', 'ticks_since_damage'))
+                                                                 'weapon_cooldown_ticks', 'ammo', 'clip_size', 'ticks_since_damage'))
                                 for e in observation['known_nonowned_entities']), 'Private enemy state leaked')
             for feedback in record['action_feedback']:
                 require(feedback['player'] in header['controlled_players'], 'Command issued to a built-in AI player')

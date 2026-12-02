@@ -10,10 +10,13 @@ import numpy as np
 
 # Observation v12 (user, 2 Dec 2026): boarding (enter, the container its target), leaving (exit), unloading at a point
 # (evacuate), and a transport helicopter's landing/landed/take-off phase were all 'other'. A Helix took off on a move
-# order while its infantry were still walking to it, and the model could not see the pickup under way.
+# order while its infantry were still walking to it, and the model could not see the pickup under way. Also the
+# pathfinder's temporary step out of another unit's way (make_way), a Nuke Cannon's deploying/packing/deployed, and
+# an aircraft's airfield cycle (take_off, returning, landing, rearming; MiGs were most of what was left in 'other').
 TASKS = ('unknown', 'idle', 'move', 'attack_move', 'attack', 'construct',
          'collect', 'return_supplies', 'dock', 'produce', 'guard', 'repair', 'ability',
-         'enter', 'exit', 'evacuate', 'landing', 'landed', 'take_off', 'other')
+         'enter', 'exit', 'evacuate', 'landing', 'landed', 'take_off', 'make_way', 'deploying', 'packing', 'deployed',
+         'returning', 'rearming', 'other')
 # What the unit is attacking: its ordered target, and the victim it is engaging now. Then the container it is
 # inside (v12): passenger -> transport or garrison; the container's fill is its own input, and attention links back.
 RELATIONS = ('target', 'combat_target', 'container')

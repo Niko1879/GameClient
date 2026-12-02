@@ -97,6 +97,7 @@ public:
 
  	virtual void aiDoCommand(const AICommandParms* parms) override;
 	virtual Bool isIdle() const override;
+	virtual const char *trainingTaskKind() const override;
 	virtual UpdateSleepTime update() override;
 
 #if defined(GENERALS_ONLINE) && defined(GENERALS_ONLINE_HIGH_FPS_SERVER)

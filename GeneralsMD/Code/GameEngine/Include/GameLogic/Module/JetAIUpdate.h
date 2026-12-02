@@ -93,6 +93,7 @@ public:
 	virtual Bool isIdle() const override;
 	virtual Bool isTaxiingToParking() const override; //only applies to jets interacting with runways.
 	virtual Bool isReloading() const;
+	virtual const char *trainingTaskKind() const override;
 
 	virtual Bool isAllowedToMoveAwayFromUnit() const override;
 	virtual Bool getSneakyTargetingOffset(Coord3D* offset) const override;

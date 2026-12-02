@@ -135,8 +135,9 @@ class CommandActionTests(unittest.TestCase):
                          [self.config['upgrades'].index('Upgrade_InfantryCaptureBuilding')+1])
         self.assertEqual(encoded['player_flags'].tolist(), [1, 0, 0, 0, 1, 1])
         # Own extras: inside a container, a container's fill (user review, 26 Nov), then the rally point (28 Nov).
-        self.assertEqual(encoded['extra_numeric'].shape[1], 5)
-        self.assertEqual(encoded['extra_numeric'][center, 2:].tolist(), [0, 0, 0])  # none set
+        from generals_policy import EXTRA_ENTITY_FEATURES
+        self.assertEqual(encoded['extra_numeric'].shape[1], EXTRA_ENTITY_FEATURES)
+        self.assertEqual(encoded['extra_numeric'][center, 2:5].tolist(), [0, 0, 0])  # none set
         # Production readiness is stored for the training mask, never an input.
         self.assertTrue(encoded['production_ready'][center, 1])
 
@@ -150,14 +151,14 @@ class CommandActionTests(unittest.TestCase):
         center = encoded['ids'][20]
         low, high = np.asarray(self.terrain['extent_low'][:2]), np.asarray(self.terrain['extent_high'][:2])
         span = high-low
-        flag, rx, ry = encoded['extra_numeric'][center, 2:]
+        flag, rx, ry = encoded['extra_numeric'][center, 2:5]
         self.assertEqual(flag, 1)
         # As the entities' own positions (numeric columns 0-1), mirrored on a rotated map.
         sign = -1 if encoded['rotated'] else 1
         self.assertAlmostEqual(rx, encoded['numeric'][center, 0]+sign*100/span[0])
         self.assertAlmostEqual(ry, encoded['numeric'][center, 1]+sign*-50/span[1])
         # A unit without one stays zero.
-        self.assertEqual(encoded['extra_numeric'][encoded['ids'][10], 2:].tolist(), [0, 0, 0])
+        self.assertEqual(encoded['extra_numeric'][encoded['ids'][10], 2:5].tolist(), [0, 0, 0])
 
     def test_replay_adapter_uses_engine_resolution_and_masks_unresolved_commands(self):
         resolved = command('MSG_DO_SPECIAL_POWER_AT_OBJECT', 5, 2, 0, 0)

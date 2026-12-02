@@ -61,7 +61,11 @@ SUPPLY_COLUMN, FIRING_COLUMN, CAPTURABLE_COLUMN = 20, 21, 22
 # type embedding's and the button inputs' (user review, 26 Nov). Then a production building's rally point (28 Nov):
 # set, and its map position (fractions, mirrored with the map, as entity positions; user: a position, not an
 # offset). Without it a set rally is invisible, so the model re-issued them (~10% of orders vs ~5% for the 70M).
-EXTRA_ENTITY_FEATURES = 5
+# Then (v12) the current weapon's clip: has one, the fraction of shots left, and shots left / CLIP_SCALE (a MiG out of
+# rockets must rearm at its airfield; its cooldown alone reads as ready). Any faction's clips, none hard-coded; the
+# largest is 12 (upgraded Rocket Buggy). Own units only: an enemy's clip is hidden (a buggy reloads unseen).
+EXTRA_ENTITY_FEATURES = 8
+CLIP_SCALE = 12
 ENTITY_UPGRADE_SLOTS = 4
 # Upgrade/ability buttons per owned entity: (available, ready fraction) each. Vanilla
 # China's command center has the most (its menu plus the faction shortcuts, 14).
@@ -697,7 +701,7 @@ class Encoder:
                 # A seen container's garrison, where the observation carries it; otherwise zero.
                 if e.get('occupants') and e.get('capacity'):
                     extra_index.append(index)
-                    extra_rows.append([0., min(e['occupants']/e['capacity'], 1.), 0., 0., 0.])
+                    extra_rows.append([0., min(e['occupants']/e['capacity'], 1.), 0., 0., 0., 0., 0., 0.])
                 continue
             production_ready[index] = bool(e.get('buildable_templates')), bool(e.get('trainable_templates'))
             commands = e.get('commands', [])
@@ -721,8 +725,12 @@ class Encoder:
                     point = low+high-point
                 position = np.clip((point-low)/span, 0, 1)
                 rally = [1., float(position[0]), float(position[1])]
+            clip, ammo = e.get('clip_size', 0), e.get('ammo', 0)  # clip 0: no clip
+            if clip < 0 or not 0 <= ammo <= clip:
+                raise ValueError('Invalid clip ammo')
             extra_index.append(index)
-            extra_rows.append([float(bool(e.get('container_id', 0))), e.get('occupants', 0)/max(capacity, 1), *rally])
+            extra_rows.append([float(bool(e.get('container_id', 0))), e.get('occupants', 0)/max(capacity, 1), *rally,
+                               float(clip > 0), ammo/max(clip, 1), ammo/CLIP_SCALE])
             names = e.get('upgrades')
             if names:
                 known = [upgrade_ids[name] for name in names if name in upgrade_ids]

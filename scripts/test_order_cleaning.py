@@ -7,7 +7,7 @@ import unittest
 import numpy as np
 
 import order_cleaning
-from generals_policy import KINDS
+from generals_policy import EXTRA_ENTITY_FEATURES, KINDS
 from unit_tasks import NUMERIC, TASKS
 
 CONFIG = {'position_bins': 256, 'map_side': 16, 'types': ['<unknown>', 'ChinaVehicleDozer', 'ChinaTankBattleMaster'],
@@ -24,7 +24,7 @@ def row(frame, kind, selection, *, units, x=None, y=None, **target):
     """units: [(type, (x, y) world, task, destination world or None, attacking index or None, constructed, rally)]."""
     n = len(units)
     numeric, task = np.zeros((n, 23)), np.zeros((n, NUMERIC))
-    relations, valid, extra = np.zeros((n, 2), dtype=np.int64), np.zeros((n, 2), dtype=bool), np.zeros((n, 5))
+    relations, valid, extra = np.zeros((n, 2), dtype=np.int64), np.zeros((n, 2), dtype=bool), np.zeros((n, EXTRA_ENTITY_FEATURES))
     for i, (_, place, kind_, destination, attacking, constructed, rally) in enumerate(units):
         numeric[i, :2] = np.asarray(place)/SPAN
         numeric[i, 8] = constructed

@@ -317,9 +317,10 @@ public:
 	virtual HackInternetAIInterface* getHackInternetAIInterface() { return nullptr; }
 	virtual const HackInternetAIInterface* getHackInternetAIInterface() const { return nullptr; }
 	virtual AssaultTransportAIInterface* getAssaultTransportAIInterface() { return nullptr; }
-	// Training export (read only): a transport helicopter's phase as a unit-task kind ("evacuate", "landing",
-	// "landed", "take_off"), or nullptr. Its own states are numbered outside AIStateType.
-	virtual const char *trainingTaskKind() const { return nullptr; }
+	// Training export (read only): a unit-task kind the AI state type does not tell, or nullptr: "make_way" (the
+	// pathfinder's temporary move out of another unit's way); a transport helicopter's "evacuate", "landing",
+	// "landed", "take_off"; an aircraft's "returning", "rearming" (and take_off, landing); a deploying unit's (Nuke Cannon) "deploying", "packing", "deployed".
+	virtual const char *trainingTaskKind() const;
 	virtual const AssaultTransportAIInterface* getAssaultTransportAIInterface() const { return nullptr; }
 	virtual JetAIUpdate* getJetAIUpdate() { return nullptr; }
 	virtual const JetAIUpdate* getJetAIUpdate() const { return nullptr; }
