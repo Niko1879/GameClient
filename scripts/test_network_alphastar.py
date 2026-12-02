@@ -66,8 +66,7 @@ class AlphaStarNetworkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary)/'checkpoint.npz'
             learner.save(path, {})
-            from policy_checkpoints import actor_class, is_old, live_policy, load_policy
-            self.assertFalse(is_old(path))
+            from policy_checkpoints import actor_class, live_policy, load_policy
             restored, _, _ = load_policy(path)
             for name, parameter in learner.model.weights.items():
                 np.testing.assert_array_equal(restored.parameters[name].data, parameter.detach().numpy().astype(np.float64))

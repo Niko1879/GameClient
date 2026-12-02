@@ -189,8 +189,7 @@ def lane_parts(dataset, split, *, seed, epoch, lanes, steps, part_lanes, shuffle
     """(update, part, its lanes, the update's schedule) for every part a rank prepares, from update `cursor`.
 
     An update is `lanes` lanes of `steps` consecutive decisions (EventDataset.lane_schedule),
-    prepared in parts of `part_lanes` lanes: one part is about one memory-free batch of old
-    (8 x 64 = 512 rows). With share=(rank, world), a rank takes every world-th part; the ranks'
+    prepared in parts of `part_lanes` lanes. With share=(rank, world), a rank takes every world-th part; the ranks'
     LSTMs then hold disjoint lanes, and losses are divided by the whole update's rows."""
     if part_lanes < 1 or lanes % part_lanes:
         raise ValueError('Lanes must be a whole number of parts')

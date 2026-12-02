@@ -22,12 +22,9 @@ def rating_view(own, other, view):
 
 
 def configure_timing(actor, apm, look_ms):
-    """A new policy's APM input and look interval. A memory-free checkpoint has neither: --apm fixes its pace."""
-    if hasattr(actor, 'configure_pace'):
-        actor.configure_pace(apm)
-    else:
-        actor.configure_apm(PLAY_APM if apm is None else apm)
-        actor.configure_look(look_ms)
+    """The policy's APM input and look interval."""
+    actor.configure_apm(PLAY_APM if apm is None else apm)
+    actor.configure_look(look_ms)
 
 
 def evaluate(args, *, profile_source=None, write_trajectory=True):
@@ -45,7 +42,6 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                 copy2(source, destination/source.name)
             args.map = str(destination/source_map.name)
         os.environ[PROFILE_ENV] = str(profile.resolve())
-    # AlphaGenerals or, until its adoption, a memory-free checkpoint through the _old modules.
     from policy_checkpoints import actor_class, live_policy, load_policy, read_document
     device = getattr(args, 'device', None) or ('cuda' if args.headed else None)
 
@@ -174,8 +170,7 @@ def make_parser():
     parser.add_argument('--deterministic', action='store_true')
     parser.add_argument('--rating', type=float, default=PLAY_RATING, help='Rating input of the --checkpoint side')
     parser.add_argument('--opponent-rating', type=float, default=PLAY_RATING, help='Rating input of the --opponent side')
-    parser.add_argument('--apm', type=float, help='APM input of the --checkpoint side (default %d). A memory-free checkpoint '
-                        'has no such input: there it fixes the commands per game minute, waits masked' % PLAY_APM)
+    parser.add_argument('--apm', type=float, help='APM input of the --checkpoint side (default %d)' % PLAY_APM)
     parser.add_argument('--opponent-apm', type=float, help='The same for the --opponent side')
     parser.add_argument('--constant-pace', action='store_true', help='The --checkpoint side acts at its APM input rate '
                         'in every state, never choosing no-op (pace off; a forced rate for other policies)')

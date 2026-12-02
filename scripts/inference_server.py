@@ -33,10 +33,10 @@ def entity_count(encoded):
 
 
 class Batched:
-    """A TorchLivePolicy (new or _old) whose network body runs for many looks at once."""
+    """A TorchLivePolicy whose network body runs for many looks at once."""
 
     def __init__(self, live):
-        self.live, self.old = live, type(live).__module__ == 'torch_live_policy_old'
+        self.live = live
         self.memories, self.next_token = {}, 1
 
     def bodies(self, encoded, memories):
@@ -46,11 +46,6 @@ class Batched:
         live, rows = self.live, len(encoded)
         model = live.model
         counts = [entity_count(e) for e in encoded]
-        if self.old:
-            core, entities, spatial = model.events(encoded)
-            size, values = live.config['hidden'], model.values(core)
-            return [(core[i, :size], entities[i, :counts[i]], spatial[i:i+1], values[i], core[i, size:])
-                    for i in range(rows)]
         out = model.encode_batch(encoded)
         states = [live.initial_state() if m is None else m for m in memories]
         state = [tuple(torch.cat([s[layer][k] for s in states]) for k in range(2)) for layer in range(len(states[0]))]
@@ -80,15 +75,14 @@ class Batched:
         token, self.next_token = self.next_token, self.next_token+1
         self.memories[token] = memory
         from nn_numpy import Tensor
-        # The actors read float(x.data): an nn_numpy Tensor each (the _old policy's value is a bare torch tensor).
-        value, logp, entropy = (Tensor(np.asarray(plain(x.data if isinstance(x, Tensor) else x), dtype=float))
-                                for x in (value, logp, entropy))
+        # The actors read float(x.data): an nn_numpy Tensor each.
+        value, logp, entropy = (Tensor(np.asarray(plain(x.data), dtype=float)) for x in (value, logp, entropy))
         return plain((actions, trace, token, value, logp, entropy)), rng.bit_generator.state
 
 
 def plain(value):
-    """value with every torch tensor turned into NumPy, also inside nn_numpy Tensors (the _old policy's sampling
-    wraps torch data in them), so a torch-free client can unpickle it."""
+    """value with every torch tensor turned into NumPy, also inside nn_numpy Tensors, so a torch-free client can
+    unpickle it."""
     from nn_numpy import Tensor
     if type(value).__module__.startswith('torch'):
         return value.detach().cpu().numpy()
@@ -158,9 +152,7 @@ def serve(args):
                     if batched is None:
                         reply(connection, error=f'Not served here: {message[1]}')
                         continue
-                    # The _old policy has no snapshot rate (its actor never reads one).
-                    reply(connection, value={'config': batched.live.config, 'old': batched.old,
-                                             'snapshot_rate': getattr(batched.live, 'snapshot_rate', None)})
+                    reply(connection, value={'config': batched.live.config, 'snapshot_rate': batched.live.snapshot_rate})
                 elif message[0] == 'decide':
                     looks.setdefault(str(Path(message[1]).resolve()), []).append((connection, message))
             for name, group in looks.items():
@@ -206,18 +198,12 @@ def remote_policy(address, checkpoint):
     connection = Client(address, authkey=bytes.fromhex(os.environ[KEY_ENV]))
     connection.send(('hello', str(Path(checkpoint).resolve())))
     info = answer(connection)
-    if info['old']:
-        from generals_policy_old import NeuralPolicy
-    else:
-        from generals_policy import NeuralPolicy
+    from generals_policy import NeuralPolicy
 
     class RemotePolicy(NeuralPolicy):
-        old_policy = info['old']
-
         def __init__(self):
             super().__init__(info['config'], parameters=False)
-            if info['snapshot_rate'] is not None:
-                self.snapshot_rate = info['snapshot_rate']
+            self.snapshot_rate = info['snapshot_rate']
             self.constant_pace, self.pace_bias, self.checkpoint = False, 0., str(Path(checkpoint).resolve())
 
         def decide(self, encoded, memory=None, *, rng=None, deterministic=False, **options):

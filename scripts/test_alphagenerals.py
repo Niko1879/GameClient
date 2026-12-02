@@ -1,4 +1,4 @@
-"""AlphaGenerals (notes/plan.md §1-2): the NumPy reference and the batched learner agree on every
+"""AlphaGenerals (notes/plan.md Â§1-2): the NumPy reference and the batched learner agree on every
 head; the flat action covers every stored target; the LSTM steps the same live and in training;
 the lane sampler visits every decision once, in order; checkpoints round-trip; old checkpoints play."""
 import copy
@@ -27,7 +27,6 @@ from training_legality import build_legality
 from training_preparation import encode_values, teacher_plan
 
 ROOT = Path(__file__).resolve().parents[1]
-OLD_CHECKPOINTS = (ROOT/'.cache/cloud-runs/v11-1500/best.npz', ROOT/'.cache/cloud-runs/v11-70m/best.npz')
 
 
 def observations():
@@ -306,39 +305,10 @@ class GradientAndCheckpointTests(unittest.TestCase):
             restored, optimizer, document = NeuralPolicy.load(path)
             for name, parameter in learner.model.weights.items():
                 np.testing.assert_array_equal(restored.parameters[name].data, parameter.detach().numpy().astype(np.float64))
-            from policy_checkpoints import is_old
-            self.assertFalse(is_old(path))
             rng = np.random.default_rng(1)
             with no_grad():
                 a = restored.decide(rows[0]['encoded'], rng=np.random.default_rng(1))
             self.assertEqual(a[1], restored.decide(rows[0]['encoded'], rng=rng)[1])
-
-
-@unittest.skipUnless(all(path.exists() for path in OLD_CHECKPOINTS), 'old checkpoints are local only')
-class OldCheckpointTests(unittest.TestCase):
-    def test_v11_1500_and_70m_load_through_the_old_modules_and_decide(self):
-        from policy_checkpoints import actor_class, is_old, load_policy, policy_modules
-        for path in OLD_CHECKPOINTS:
-            with self.subTest(path.parent.name):
-                self.assertTrue(is_old(path))
-                policy, _, _ = load_policy(path)
-                self.assertEqual(type(policy).__module__, 'generals_policy_old')
-                live = policy_modules(path)[1](policy, device='cpu')
-                self.assertEqual(type(live).__module__, 'torch_live_policy_old')
-                _, observation, _ = fixture()
-                side = policy.config['map_side']*8
-                terrain = {'grid_size': side, 'extent_low': [0, 0, 0], 'extent_high': [1000, 1000, 100],
-                           'height': [0]*side*side, 'cliff': [0]*side*side}
-                observation['visibility_grid'] = [2]*side*side
-                # The feature-review engine's 'ability' task: the 70M reads it as 'other' (unit_tasks_old).
-                observation['own_entities'][0]['task']['kind'] = 'ability'
-                actor = actor_class(live)(live, 3)
-                self.assertEqual(type(actor).__name__, 'DelayActor')
-                for frame in (0, 300, 600):
-                    actor.next_decision_frame = 0
-                    actor.act(copy.deepcopy(observation), terrain, frame)
-                    self.assertIn(actor.last['trace']['kind'], KINDS)
-                del policy, live, actor
 
 
 if __name__ == '__main__':

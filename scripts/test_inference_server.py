@@ -85,45 +85,5 @@ class BatchedInferenceTests(unittest.TestCase):
             self.assertEqual(rng.bit_generator.state, want_rng.bit_generator.state)
 
 
-def start_server(paths, directory):
-    """serve() on a thread for these checkpoints: its address."""
-    import json
-    ready = Path(directory)/'ready.json'
-    os.environ[KEY_ENV] = secrets.token_hex(16)
-    args = type('Args', (), dict(checkpoint=[str(p) for p in paths], device='cpu', port=0, ready=str(ready)))
-    threading.Thread(target=serve, args=(args,), daemon=True).start()
-    for _ in range(1200):
-        if ready.exists() and ready.stat().st_size:
-            return ('127.0.0.1', json.loads(ready.read_text())['port'])
-        threading.Event().wait(.1)
-    raise RuntimeError('server did not start')
-
-
-from test_alphagenerals import OLD_CHECKPOINTS  # noqa: E402
-
-
-@unittest.skipUnless(all(path.exists() for path in OLD_CHECKPOINTS), 'old checkpoints are local only')
-class OldThroughServerTests(unittest.TestCase):
-    def test_the_70m_actor_plays_through_the_server(self):
-        from policy_checkpoints import actor_class
-        from test_fixtures import fixture
-        path = OLD_CHECKPOINTS[-1]
-        with tempfile.TemporaryDirectory() as temporary:
-            remote = remote_policy(start_server([path], temporary), path)
-            remote.rating_input = True
-            actor = actor_class(remote)(remote, 3)
-            self.assertEqual(type(actor).__name__, 'DelayActor')
-            _, observation, _ = fixture()
-            side = remote.config['map_side']*8
-            terrain = {'grid_size': side, 'extent_low': [0, 0, 0], 'extent_high': [1000, 1000, 100],
-                       'height': [0]*side*side, 'cliff': [0]*side*side}
-            observation['visibility_grid'] = [2]*side*side
-            for frame in (0, 300, 600):
-                actor.next_decision_frame = 0
-                actor.act(copy.deepcopy(observation), terrain, frame)
-                for name in ('value', 'logp', 'entropy'):
-                    self.assertTrue(np.isfinite(actor.last[name]))
-
-
 if __name__ == '__main__':
     unittest.main()

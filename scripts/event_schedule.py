@@ -21,15 +21,6 @@ def native_deadline(frame, rate):
     return math.ceil(frame * rate / 60)
 
 
-def delay_mask(config, rate):
-    """The delay head's legal ticks; only the memory-free (_old) policies still have one."""
-    quantum = 60 // rate if rate in (30, 60) else 0
-    if not quantum:
-        raise ValueError('Unsupported source clock')
-    return [0 < tick <= config['event_max_delay'] and tick % quantum == 0
-            for tick in config['delay_ticks']]
-
-
 def step_ticks(policies, frame, ordinary_ticks, rate=60):
     """Observe at the normal cadence or an earlier actor deadline."""
     if ordinary_ticks < 1:

@@ -4,8 +4,7 @@ The network is StarCraft Commander's (SCC, ICML 2021, supplement Fig. 4; notes/p
 group transformer over own, enemy, neutral and effect tokens, attention pooling, a spatial
 ResNet, a residual LSTM core stepped once per decision, and independent heads conditioned on
 one flat selected action. The PyTorch learner (torch_policy_v3.py) trains these same parameters
-on whole episodes; this module is the test reference. generals_policy_old.py keeps the previous
-memory-free policy runnable until adoption.
+on whole episodes; this module is the test reference.
 """
 from __future__ import annotations
 
@@ -27,9 +26,7 @@ from nn_numpy import Adam, Tensor, categorical, concatenate, conv2d, conv_transp
 # v6 (re-export, Nov 2026): logit caps on every head (exact shift gradient), weapon/armour inputs,
 # full production queue, no science action, visible-only enemies (observation v10). Older models
 # play from their own code snapshot (their run's sources.zip), never through compatibility branches.
-# The name is the stored data's contract (config architecture, part of the feature key): AlphaGenerals
-# reads the same shards as the memory-free _old policy, so it keeps the name; checkpoints tell the two
-# networks apart by their parameter names (policy_checkpoints).
+# The name is the stored data's contract (config architecture, part of the feature key).
 ARCHITECTURE = 'generals-relational-v6-event'
 OBSERVATION_VERSION = 11
 KINDS = ('wait', 'move', 'attack_move', 'attack', 'stop', 'sell', 'build', 'train', 'rally', 'dock',
