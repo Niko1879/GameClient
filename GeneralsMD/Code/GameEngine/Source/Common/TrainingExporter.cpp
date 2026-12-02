@@ -1147,7 +1147,7 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 		"construction_percent", "ai_state", "production_queue", "buildable_templates", "trainable_templates",
 		"commands", "command_cooldowns", "command_targets", "enter_targets", "container_id", "occupants", "capacity",
 		"upgrades", "can_guard", "repair_targets", "repair_depots", "has_rally", "rally_point", "builder_id", "builder_id"};
-	names[49] = hasProducer ? "producer_id" : "builder_id";
+	names[51] = hasProducer ? "producer_id" : "builder_id";
 	const size_t count = 51 + (hasProducer ? 1 : 0) + (hasBuilder ? 1 : 0);
 	DirectCursor fields = out.writer.object(out.buffer, parent.next(), names, count);
 	out.put(fields, static_cast<unsigned>(object->getID())); out.put(fields, object->getTemplate()->getName().str());
