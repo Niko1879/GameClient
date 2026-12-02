@@ -752,7 +752,7 @@ Json observationPolicy()
 	for (int p = 0; p < ThePlayerList->getPlayerCount(); ++p)
 		if (ThePlayerList->getNthPlayer(p)->isPlayableSide()) playable.push(I(p));
 	Json result = Json::object();
-	result.set("version", I(11));
+	result.set("version", I(12));
 	result.set("excluded_templates", excluded);
 	// v11: excluded entity templates that appear, visible-now only, in the observation's effects list.
 	result.set("effect_templates", effects);
@@ -929,7 +929,16 @@ void directTask(DirectOutput &out, DirectCursor &parent, Object *object)
 		case AI_ATTACK_POSITION: kind = "attack"; point = true; break;
 		case AI_DOCK: kind = "dock"; targetTask = true; break;
 		case AI_GUARD: case AI_GUARD_TUNNEL_NETWORK: case AI_GUARD_RETALIATE: kind = "guard"; break;
+		// Boarding a transport or garrison, and leaving it: the container is the target (observation v12).
+		case AI_ENTER: kind = "enter"; targetTask = true; break;
+		case AI_EXIT: case AI_EXIT_INSTANTLY: kind = "exit"; targetTask = true; break;
+		case AI_MOVE_AND_EVACUATE: case AI_MOVE_AND_EVACUATE_AND_EXIT: kind = "evacuate"; point = true; break;
 		default: kind = "other"; break;
+		}
+		// A transport helicopter: unloading always; its flight phase where the state says no more.
+		if (const char *transport = ai->trainingTaskKind()) {
+			if (!strcmp(transport, "evacuate")) { kind = transport; point = true; }
+			else if (!strcmp(kind, "idle") || !strcmp(kind, "other")) kind = transport;
 		}
 		if (usingAbility(object, ai)) kind = "ability";
 		ObjectID goal = targetTask ? ai->getGoalObjectID() : INVALID_ID;
@@ -1476,7 +1485,7 @@ void directObservation(Player *player, unsigned frame, DirectBuffer &buffer)
 	}
 	for (size_t c = 0; c < cells.size(); ++c)
 		out.put(visibility, static_cast<int>(ThePartitionManager->getShroudStatusForPlayer(index, cells[c].first, cells[c].second)));
-	out.put(root, 11);
+	out.put(root, 12);
 	directContext(out, root, submissions[index], player, frame);
 	directContext(out, root, Json(), player, frame);
 	// After every entity this observation wrote: their template ids are now in the catalogue.

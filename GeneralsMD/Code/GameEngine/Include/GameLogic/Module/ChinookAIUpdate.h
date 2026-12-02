@@ -100,6 +100,7 @@ public:
 	virtual Bool isCurrentlyFerryingSupplies() const override;
 
 	virtual Bool isIdle() const override;
+	virtual const char *trainingTaskKind() const override;
 
 	const ChinookAIUpdateModuleData* friend_getData() const { return getChinookAIUpdateModuleData(); }
 	void friend_setFlightStatus(ChinookFlightStatus a) { m_flightStatus = a; }
