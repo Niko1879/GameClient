@@ -42,10 +42,10 @@ def default_config(vocabulary, placement_mode='fast'):
               'position_bins': 256, 'angle_bins': 16,
               # The exporter's quiet grid, and how many no-op snapshots a second the shards store.
               'event_observation_ms': 100, 'snapshot_rate': .5,
-              'variant_l2': 1e-4,
-              'argument_loss_weights': {'verb': 2.0, 'unit': .5, 'target': .5,
-                                        'template': 1.0, 'command': 1.0, 'slot': 1.0,
-                                        'cell': .75, 'offset': .5, 'angle': .1}}
+              # No 'argument_loss_weights': every head weighs 1, the true full-action likelihood (user, 1 Dec 2026:
+              # the hand-set defaults (angle .1, unit/target/offset .5, cell .75) matched all-1 in an A/B at 5.75
+              # epochs; weighting is added deliberately when there is call for it, as a model-only config entry).
+              'variant_l2': 1e-4}
     return placement_config(vanilla_china_production(config), placement_mode)
 
 

@@ -65,13 +65,13 @@ class Batched:
                            'map': out['map'][i:i+1], 'pixels': out['pixels'][i:i+1, :n], 'real': out['real'][i:i+1, :n]})
         return bodies
 
-    def decide(self, body, encoded, memory, rng_state, deterministic, options, constant_pace):
+    def decide(self, body, encoded, memory, rng_state, deterministic, options, constant_pace, pace_bias):
         """decide() for one look with its precomputed body; (result with a memory token, rng state after)."""
         live = self.live
         rng = np.random.Generator(getattr(np.random, rng_state['bit_generator'])())
         rng.bit_generator.state = rng_state
         live._trunk = lambda *args, **kwargs: body
-        live.constant_pace = constant_pace
+        live.constant_pace, live.pace_bias = constant_pace, pace_bias
         try:
             actions, trace, memory, value, logp, entropy = live.decide(encoded, memory, rng=rng, deterministic=deterministic,
                                                                        **options)
@@ -176,10 +176,10 @@ def serve(args):
                 seconds['bodies'] += time.perf_counter()-mark
                 mark = time.perf_counter()
                 for (connection, m), body, memory in zip(group, bodies, memories):
-                    _, _, encoded, _, rng_state, deterministic, options, constant_pace = m
+                    _, _, encoded, _, rng_state, deterministic, options, constant_pace, pace_bias = m
                     try:
                         reply(connection, value=batched.decide(body, encoded, memory, rng_state, deterministic, options,
-                                                               constant_pace))
+                                                               constant_pace, pace_bias))
                     except Exception:
                         reply(connection, error=traceback.format_exc())
                 seconds['heads'] += time.perf_counter()-mark
@@ -218,11 +218,11 @@ def remote_policy(address, checkpoint):
             super().__init__(info['config'], parameters=False)
             if info['snapshot_rate'] is not None:
                 self.snapshot_rate = info['snapshot_rate']
-            self.constant_pace, self.checkpoint = False, str(Path(checkpoint).resolve())
+            self.constant_pace, self.pace_bias, self.checkpoint = False, 0., str(Path(checkpoint).resolve())
 
         def decide(self, encoded, memory=None, *, rng=None, deterministic=False, **options):
             connection.send(('decide', self.checkpoint, encoded, memory, rng.bit_generator.state, deterministic,
-                             options, self.constant_pace))
+                             options, self.constant_pace, self.pace_bias))
             result, state = answer(connection)
             rng.bit_generator.state = state
             return result

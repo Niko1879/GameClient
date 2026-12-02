@@ -103,6 +103,18 @@ def evaluate(args):
                         best_order = (order.argmax(dim=1)+1).cpu().numpy()
                         best = logp.argmax(dim=1).cpu().numpy()
                         target = target.cpu().numpy()
+                        # Pace head (paced networks): predicted orders/s (own APM rate x exp(pace)) against the actual
+                        # delay to the next order in seconds, censored when unobserved (pace_loglikelihood).
+                        pace = {}
+                        inputs = plan['staged']
+                        if paced and 'pace_rows' in inputs and inputs['pace_rows'].numel():
+                            rows_ = inputs['pace_rows']
+                            rate = (inputs['order_rate'][rows_].float().log()+model.pace(core[rows_]).float()).exp()
+                            for row, r, observed, delay in zip(rows_.tolist(), rate.cpu().tolist(),
+                                                               inputs['pace_observed'].float().cpu().tolist(),
+                                                               inputs['pace_delay'].float().cpu().tolist()):
+                                pace[row] = {'rate': r, 'own_rate': float(inputs['order_rate'][row]),
+                                             'observed': bool(observed), 'delay': delay}
                         # Direction vs distance per spatial row (torch_training_inputs.direction_errors).
                         direction = {}
                         if 'direction' in output:
@@ -129,7 +141,8 @@ def evaluate(args):
                                 'units': count.get('unit', 0),
                                 'nll': {k: -v for k, v in lp.items() if v}, 'count': {k: c for k, c in count.items() if c},
                                 'terms': terms, 'decision_split': split, 'loss': sum(terms.values()),
-                                **({'direction': direction[i]} if i in direction else {})})+'\n')
+                                **({'direction': direction[i]} if i in direction else {}),
+                                **({'pace': pace[i]} if i in pace else {})})+'\n')
                 return len(rows)
 
             for reference in references:

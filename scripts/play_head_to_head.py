@@ -133,6 +133,9 @@ def main():
     parser.add_argument('--b-apm', type=float, help='Pace of B')
     parser.add_argument('--a-constant-pace', action='store_true', help='A acts at its APM rate, never no-op (evaluate_events --constant-pace)')
     parser.add_argument('--b-constant-pace', action='store_true', help='The same for B')
+    parser.add_argument('--a-pace-bias', type=float, default=0., help='Paced A: order rate x exp(bias) in every state, '
+                        'APM input unchanged (evaluate_events --pace-bias)')
+    parser.add_argument('--b-pace-bias', type=float, default=0., help='The same for B')
     parser.add_argument('--look-ms', type=float, help='Game time between looks of both sides (evaluate_events --look-ms)')
     parser.add_argument('--a-rating-input', action='store_true',
                         help='A was trained with the rating input (its run directory holds RATING_INPUT)')
@@ -181,9 +184,11 @@ def main():
                 **({'apm': dict(a=args.a_apm, b=args.b_apm)} if (args.a_apm, args.b_apm) != (None, None) else {}),
                 **({'look_ms': args.look_ms} if args.look_ms is not None else {}),
                 **({'constant_pace': dict(a=args.a_constant_pace, b=args.b_constant_pace)}
-                   if args.a_constant_pace or args.b_constant_pace else {}))
+                   if args.a_constant_pace or args.b_constant_pace else {}),
+                **({'pace_bias': dict(a=args.a_pace_bias, b=args.b_pace_bias)}
+                   if args.a_pace_bias or args.b_pace_bias else {}))
     previous = cycle.load(output/'meta.json')
-    if previous and (any(previous.get(k) != meta.get(k) for k in ('a_sha256', 'b_sha256', 'engine_sha256', 'minutes', 'maps', 'apm', 'look_ms', 'constant_pace'))
+    if previous and (any(previous.get(k) != meta.get(k) for k in ('a_sha256', 'b_sha256', 'engine_sha256', 'minutes', 'maps', 'apm', 'look_ms', 'constant_pace', 'pace_bias'))
                      or previous.get('ratings', dict(a=None, b=None, view='true')) != meta['ratings']):
         raise SystemExit('Output directory holds a different matchup; use a new --output')
     cycle.save(output/'meta.json', meta)
@@ -255,6 +260,10 @@ def main():
                     command += ['--constant-pace']
                 if args.b_constant_pace:
                     command += ['--opponent-constant-pace']
+                if args.a_pace_bias:
+                    command += ['--pace-bias', str(args.a_pace_bias)]
+                if args.b_pace_bias:
+                    command += ['--opponent-pace-bias', str(args.b_pace_bias)]
                 if args.record_replays:
                     command += ['--record-replay']
                 if not args.trajectories:

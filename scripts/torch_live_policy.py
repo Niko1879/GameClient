@@ -57,7 +57,10 @@ class TorchLivePolicy(NeuralPolicy):
         from generals_policy import paced_network
         if not paced_network(self.config):
             return None
-        return float(self.model.pace(trunk['core'])[0])
+        # pace_bias (evaluate_events --pace-bias): a play-time shift of log(orders/s); multiplies the order rate by
+        # exp(bias) in every state, keeping the pace head's rises and falls (user, 2 Dec 2026: the APM input is a
+        # weak pace control and an out-of-range input changes what the model does).
+        return float(self.model.pace(trunk['core'])[0])+getattr(self, 'pace_bias', 0.)
 
     def _action_logits(self, trunk):
         return self.model.action_logits(trunk['core'])[0]

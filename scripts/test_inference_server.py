@@ -51,7 +51,7 @@ class BatchedInferenceTests(unittest.TestCase):
             for seed, (encoded, body) in enumerate(zip(self.encoded, bodies)):
                 alone = live.decide(encoded, None, rng=np.random.default_rng(seed), snapshots=.01)
                 state = np.random.default_rng(seed).bit_generator.state
-                result, _ = batched.decide(body, encoded, None, state, False, {'snapshots': .01}, False)
+                result, _ = batched.decide(body, encoded, None, state, False, {'snapshots': .01}, False, 0.)
                 self.assertFalse(torch_objects(result))  # A game process unpickles it without torch.
                 actions, trace, _, value, logp, _ = result
                 self.assertEqual(actions, alone[0])

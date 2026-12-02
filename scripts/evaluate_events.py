@@ -76,7 +76,7 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
         else:
             check_live_provenance(env.metadata, engine_sha256, deployment)
         science = science_buyer
-        policy.constant_pace = args.constant_pace
+        policy.constant_pace, policy.pace_bias = args.constant_pace, args.pace_bias
         actors = [actor_class(policy)(policy, args.seed, deterministic=args.deterministic, science=science(args.faction))]
         actors[0].configure_ratings(*rating_view(args.rating, args.opponent_rating, args.rating_view))
         configure_timing(actors[0], args.apm, args.look_ms)
@@ -84,7 +84,7 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
             other = load(args.opponent or args.checkpoint,
                          args.opponent_rating_input if args.opponent else args.rating_input,
                          getattr(args, 'opponent_inference_server', None) or getattr(args, 'inference_server', None))
-            other.constant_pace = args.opponent_constant_pace
+            other.constant_pace, other.pace_bias = args.opponent_constant_pace, args.opponent_pace_bias
             actors.append(actor_class(other)(other, args.seed+1, deterministic=args.deterministic,
                                              science=science(args.opponent_policy_faction)))
             actors[1].configure_ratings(*rating_view(args.opponent_rating, args.rating, args.rating_view))
@@ -128,7 +128,8 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                    ratings=dict(checkpoint=args.rating, opponent=args.opponent_rating, view=args.rating_view,
                                 checkpoint_input=args.rating_input, opponent_input=args.opponent_rating_input),
                    apm=dict(checkpoint=args.apm, opponent=args.opponent_apm), look_ms=args.look_ms,
-                   constant_pace=dict(checkpoint=args.constant_pace, opponent=args.opponent_constant_pace))
+                   constant_pace=dict(checkpoint=args.constant_pace, opponent=args.opponent_constant_pace),
+                   pace_bias=dict(checkpoint=args.pace_bias, opponent=args.opponent_pace_bias))
     _write_json(output/'summary.json', summary)
     print(json.dumps(summary), flush=True)
     return summary
@@ -179,6 +180,9 @@ def make_parser():
     parser.add_argument('--constant-pace', action='store_true', help='The --checkpoint side acts at its APM input rate '
                         'in every state, never choosing no-op (pace off; a forced rate for other policies)')
     parser.add_argument('--opponent-constant-pace', action='store_true', help='The same for the --opponent side')
+    parser.add_argument('--pace-bias', type=float, default=0., help='Paced networks: add this to the pace head, '
+                        'multiplying the --checkpoint side\'s order rate by exp(bias) in every state (APM input unchanged)')
+    parser.add_argument('--opponent-pace-bias', type=float, default=0., help='The same for the --opponent side')
     parser.add_argument('--look-ms', type=float, default=1000*LOOK_TICKS/60, help='Game time between looks of both sides')
     parser.add_argument('--rating-input', action='store_true',
                         help='The --checkpoint model was trained with the rating input (GENERALS_RATING_INPUT=1)')
