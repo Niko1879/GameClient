@@ -506,6 +506,18 @@ unsigned weaponCooldownTicks(const Object *object, unsigned frame)
 	return next > frame ? next - frame : 0;
 }
 
+// The current weapon's clip size (0: no clip) and shots left in it (observation v12).
+int clipSize(const Object *object)
+{
+	const Weapon *weapon = object->getCurrentWeapon();
+	return weapon && weapon->getClipSize() > 0 ? weapon->getClipSize() : 0;
+}
+
+int clipAmmo(const Object *object)
+{
+	return clipSize(object) ? static_cast<int>(object->getCurrentWeapon()->getRemainingAmmo()) : 0;
+}
+
 // Frames since this object last took damage; -1 if it never has.
 int ticksSinceDamage(const BodyModuleInterface *body, unsigned frame)
 {
@@ -935,10 +947,12 @@ void directTask(DirectOutput &out, DirectCursor &parent, Object *object)
 		case AI_MOVE_AND_EVACUATE: case AI_MOVE_AND_EVACUATE_AND_EXIT: kind = "evacuate"; point = true; break;
 		default: kind = "other"; break;
 		}
-		// A transport helicopter: unloading always; its flight phase where the state says no more.
-		if (const char *transport = ai->trainingTaskKind()) {
-			if (!strcmp(transport, "evacuate")) { kind = transport; point = true; }
-			else if (!strcmp(kind, "idle") || !strcmp(kind, "other")) kind = transport;
+		// Kinds the state type does not tell (trainingTaskKind): a phase only refines idle/other, the rest replace.
+		if (const char *special = ai->trainingTaskKind()) {
+			if (!(!strcmp(special, "landing") || !strcmp(special, "landed") || !strcmp(special, "take_off") || !strcmp(special, "deployed"))) {
+				kind = special;
+				if (!strcmp(special, "evacuate")) point = true;
+			} else if (!strcmp(kind, "idle") || !strcmp(kind, "other")) kind = special;
 		}
 		if (usingAbility(object, ai)) kind = "ability";
 		ObjectID goal = targetTask ? ai->getGoalObjectID() : INVALID_ID;
@@ -1128,13 +1142,13 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 	const char *names[] = {"id", "type", "owner", "position", "health", "max_health", "last_seen_frame", "visible", "own",
 		"velocity_x", "velocity_y", "facing", "veterancy", "supply_boxes", "weapons", "armor",
 		"firing", "poisoned", "burning", "capturable", "weapon_bonus",
-		"task", "radius", "has_weapon", "weapon_cooldown_ticks", "ticks_since_damage",
+		"task", "radius", "has_weapon", "weapon_cooldown_ticks", "ammo", "clip_size", "ticks_since_damage",
 		"can_attack", "has_atk_move_cmd", "can_attack_move", "dock_targets", "resume_targets",
 		"construction_percent", "ai_state", "production_queue", "buildable_templates", "trainable_templates",
 		"commands", "command_cooldowns", "command_targets", "enter_targets", "container_id", "occupants", "capacity",
 		"upgrades", "can_guard", "repair_targets", "repair_depots", "has_rally", "rally_point", "builder_id", "builder_id"};
 	names[49] = hasProducer ? "producer_id" : "builder_id";
-	const size_t count = 49 + (hasProducer ? 1 : 0) + (hasBuilder ? 1 : 0);
+	const size_t count = 51 + (hasProducer ? 1 : 0) + (hasBuilder ? 1 : 0);
 	DirectCursor fields = out.writer.object(out.buffer, parent.next(), names, count);
 	out.put(fields, static_cast<unsigned>(object->getID())); out.put(fields, object->getTemplate()->getName().str());
 	out.put(fields, owner ? static_cast<int>(owner->getPlayerIndex()) : -1);
@@ -1159,6 +1173,8 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 	out.put(fields, object->getGeometryInfo().getBoundingCircleRadius());
 	out.put(fields, object->hasAnyWeapon() ? true : false);
 	out.put(fields, weaponCooldownTicks(object, frame));
+	out.put(fields, clipAmmo(object));
+	out.put(fields, clipSize(object));
 	out.put(fields, ticksSinceDamage(body, frame));
 	const bool canAttack = TrainingCanAttack(object) ? true : false;
 	const bool attackMove = hasAttackMoveCommand(set);
