@@ -108,6 +108,7 @@ struct PlayerSnapshotData
 	UnsignedInt money;
 	Int moneyEarned;
 	Int moneySpent;
+	Real damageValue;  // GeneralsAI: cumulative value-weighted damage dealt (StatsExporterRecordDamage)
 };
 
 struct PlayerStateData
@@ -155,6 +156,7 @@ struct KillEventData
 	char killerTemplateName[64];
 	char victimTemplateName[64];
 	char damageType[32];
+	Int victimCost;  // GeneralsAI: the victim's build cost for its owner
 };
 
 struct BuildEventData
@@ -199,9 +201,11 @@ struct StatsExporterState
 	std::vector<RadarEvent> radarEvents;
 	std::vector<DeathEvent> deathEvents;
 	std::vector<BattlePlanEvent> battlePlanEvents;
+	Real damageValueDealt[MAX_PLAYER_COUNT];
 
 	void resetData()
 	{
+		memset(damageValueDealt, 0, sizeof(damageValueDealt));
 		mappingInitialized = FALSE;
 		gamePlayerCount = 0;
 		lastSnapshotFrame = 0;
@@ -301,6 +305,7 @@ void StatsExporterCollectSnapshot()
 		pd.money = player->getMoney()->countMoney();
 		pd.moneyEarned = sk->getTotalMoneyEarned();
 		pd.moneySpent = sk->getTotalMoneySpent();
+		pd.damageValue = s_state.damageValueDealt[i];
 
 		// Detect state changes and emit events
 		{
@@ -446,6 +451,7 @@ void StatsExporterRecordKill(const Object *killer, const Object *victim, const D
 
 	strlcpy(ev.killerTemplateName, killer->getTemplate()->getName().str(), ARRAY_SIZE(ev.killerTemplateName));
 	strlcpy(ev.victimTemplateName, victim->getTemplate()->getName().str(), ARRAY_SIZE(ev.victimTemplateName));
+	ev.victimCost = victim->getTemplate()->calcCostToBuild(victimPlayer);
 
 	if (damageInfo != nullptr && damageInfo->in.m_damageType >= 0 && damageInfo->in.m_damageType < DAMAGE_NUM_TYPES)
 	{
@@ -455,6 +461,39 @@ void StatsExporterRecordKill(const Object *killer, const Object *victim, const D
 	}
 
 	s_state.killEvents.push_back(ev);
+}
+
+//-----------------------------------------------------------------------------
+
+void StatsExporterRecordDamage(const Object *victim, const DamageInfo *damageInfo)
+{
+	if (!s_state.exportingActive || victim == nullptr || damageInfo == nullptr || TheGameLogic == nullptr)
+		return;
+	const Real lost = damageInfo->out.m_actualDamageClipped;
+	const BodyModuleInterface *body = victim->getBodyModule();
+	if (lost <= 0.0f || body == nullptr || body->getMaxHealth() <= 0.0f)
+		return;
+	const Player *victimPlayer = victim->getControllingPlayer();
+	if (victimPlayer == nullptr || !victimPlayer->isPlayableSide())
+		return;
+	const Object *source = TheGameLogic->findObjectByID(damageInfo->in.m_sourceID);
+	const Player *sourcePlayer = source ? source->getControllingPlayer() : nullptr;
+	if (sourcePlayer == nullptr)
+	{
+		// A dead source (a projectile outliving its shooter): its player from the mask.
+		for (Int i = 0; i < ThePlayerList->getPlayerCount() && sourcePlayer == nullptr; ++i)
+		{
+			Player *p = ThePlayerList->getNthPlayer(i);
+			if (p && (damageInfo->in.m_sourcePlayerMask & p->getPlayerMask()))
+				sourcePlayer = p;
+		}
+	}
+	if (sourcePlayer == nullptr || sourcePlayer == victimPlayer || !sourcePlayer->isPlayableSide())
+		return;
+	const Int index = sourcePlayer->getPlayerIndex();
+	if (index < 0 || index >= MAX_PLAYER_COUNT)
+		return;
+	s_state.damageValueDealt[index] += lost/body->getMaxHealth()*victim->getTemplate()->calcCostToBuild(victimPlayer);
 }
 
 //-----------------------------------------------------------------------------
@@ -583,7 +622,8 @@ static ordered_json buildKillEventsJson()
 			{"y", ev.y},
 			{"killer", ev.killerTemplateName},
 			{"victim", ev.victimTemplateName},
-			{"damageType", ev.damageType}
+			{"damageType", ev.damageType},
+			{"victimCost", ev.victimCost}
 		});
 	}
 	return arr;
@@ -688,17 +728,20 @@ static ordered_json buildTimeSeriesJson()
 		ordered_json money = ordered_json::array();
 		ordered_json moneyEarned = ordered_json::array();
 		ordered_json moneySpent = ordered_json::array();
+		ordered_json damageValue = ordered_json::array();
 
 		for (size_t s = 0; s < s_state.snapshots.size(); ++s)
 		{
 			money.push_back(s_state.snapshots[s].players[pi].money);
 			moneyEarned.push_back(s_state.snapshots[s].players[pi].moneyEarned);
 			moneySpent.push_back(s_state.snapshots[s].players[pi].moneySpent);
+			damageValue.push_back(s_state.snapshots[s].players[pi].damageValue);
 		}
 
 		p["money"] = money;
 		p["moneyEarned"] = moneyEarned;
 		p["moneySpent"] = moneySpent;
+		p["damageValue"] = damageValue;
 		playersArr.push_back(p);
 	}
 

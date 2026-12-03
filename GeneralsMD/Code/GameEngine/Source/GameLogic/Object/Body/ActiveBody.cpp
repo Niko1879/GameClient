@@ -35,6 +35,7 @@
 #include "Common/Player.h"
 #include "Common/GameState.h"
 #include "Common/GlobalData.h"
+#include "Common/StatsExporter.h"
 #include "Common/PlayerList.h"
 #include "Common/Team.h"
 #include "Common/Thing.h"
@@ -565,6 +566,9 @@ void ActiveBody::attemptDamage( DamageInfo *damageInfo )
 		// record the actual damage done from this, and when it happened
 		damageInfo->out.m_actualDamageDealt = amount;
 		damageInfo->out.m_actualDamageClipped = m_prevHealth - m_currentHealth;
+		// GeneralsAI value metrics, read only (replay -exportStats).
+		if (TheGlobalData->m_exportStats)
+			StatsExporterRecordDamage(obj, damageInfo);
 
 		// then copy the whole DamageInfo struct for easy lookup
 		// (object pointer loses scope as soon as atteptdamage's caller ends)

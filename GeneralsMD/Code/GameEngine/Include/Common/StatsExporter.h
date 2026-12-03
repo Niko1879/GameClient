@@ -37,6 +37,10 @@ void StatsExporterBeginRecording();
 /// Record a kill event with full context (called from Object::scoreTheKill).
 void StatsExporterRecordKill(const Object *killer, const Object *victim, const DamageInfo *damageInfo);
 
+// GeneralsAI value metrics (read only): health an enemy-player object actually lost, as a share of its max health
+// times its build cost, credited to the damage source's player.
+void StatsExporterRecordDamage(const Object *victim, const DamageInfo *damageInfo);
+
 /// Record a build event (called from Player::onUnitCreated / onStructureConstructionComplete).
 void StatsExporterRecordBuild(const Object *producer, const Object *built);
 
