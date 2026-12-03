@@ -485,6 +485,12 @@ Int parseTrainingQuietCapture(char *args[], int num)
 	TrainingExporterSetScheduledQuietCapture(strcmp(args[1], "scheduled") == 0);
 	return 2;
 }
+
+Int parseTrainingPrivileged(char *args[], int num)
+{
+	TrainingExporterSetPrivileged(TRUE);
+	return 1;
+}
 #endif
 
 Int parseReplay(char *args[], int num)
@@ -1245,6 +1251,7 @@ static CommandLineParam paramsForStartup[] =
 	{ "-trainingFormat", parseTrainingFormat },
 	{ "-trainingPlacement", parseTrainingPlacement },
 	{ "-trainingQuietCapture", parseTrainingQuietCapture },
+	{ "-trainingPrivileged", parseTrainingPrivileged },
 #endif
 
 	// TheSuperHackers @feature helmutbuhler 23/05/2025

@@ -94,6 +94,9 @@ Json pendingHeader;
 // metadata and sighting-memory updates but omit the observation ("light").
 // Command rows and each player's first row always carry an observation.
 bool scheduledQuietCapture = false;
+// -trainingPrivileged (3 Dec 2026): each exported observation also carries "privileged", every enemy player's state
+// and all their objects without fog, for the full-state critic. Training only: never a policy input.
+bool privilegedExport = false;
 struct QuietDirective {
 	bool current;                  // until a command row, or the last of `frames` has passed
 	std::vector<unsigned> frames;  // quiet frames, from the request on, that need one
@@ -1060,7 +1063,9 @@ static bool capturableBy(const Object *object, const Player *viewer)
 	return relation == ENEMIES || (object->isKindOf(KINDOF_CAPTURABLE) && relation != ALLIES);
 }
 
-void refreshDirectSighting(DirectSighting &result, Object *object, unsigned frame, const Player *viewer)
+// `arms`: the weapon/armour ids, which register templates in the shared stats catalogue (and so in later
+// template_stats). The privileged critic block passes false: it must leave the policy's stream unchanged.
+void refreshDirectSighting(DirectSighting &result, Object *object, unsigned frame, const Player *viewer, bool arms = true)
 {
 	result.id = static_cast<unsigned>(object->getID());
 	result.lastSeen = frame;
@@ -1082,7 +1087,11 @@ void refreshDirectSighting(DirectSighting &result, Object *object, unsigned fram
 	result.facing = object->getOrientation();
 	result.veterancy = static_cast<int>(object->getVeterancyLevel());
 	result.supplyBoxes = supplyBoxes(object);
-	result.arms = entityArms(object, false);
+	if (arms) result.arms = entityArms(object, false);
+	else {
+		for (int s = 0; s < WEAPONSLOT_COUNT; ++s) result.arms.weapons[s] = -1;
+		result.arms.armor = -1;
+	}
 	result.firing = firingVisibly(object, frame, true);
 	result.poisoned = poisonedVisibly(object);
 	result.burning = burningVisibly(object);
@@ -1438,14 +1447,70 @@ void directPerception(DirectOutput &out, DirectCursor &root, Player *player, uns
 	cues.finish();
 }
 
+// -trainingPrivileged: the full-state critic's input (3 Dec 2026). Every enemy player (playable, not an observer):
+// its player state as the observation's "player" block writes it, and all its live objects in the sighting format,
+// visible, with no fog, stealth or containment hiding; no weapon/armour ids (-1), so the stats catalogue and every
+// policy field stay byte-identical to an export without it. Training only.
+void directPrivileged(DirectOutput &out, DirectCursor &root, Player *player, unsigned frame)
+{
+	std::vector<Player *> enemies;
+	for (int i = 0; i < ThePlayerList->getPlayerCount(); ++i) {
+		Player *p = ThePlayerList->getNthPlayer(i);
+		if (!p || p == player || !p->isPlayableSide() || !p->getPlayerTemplate()) continue;
+		if (!strcmp(p->getPlayerTemplate()->getName().str(), "FactionObserver")) continue;
+		if (player->getRelationship(p->getDefaultTeam()) != ENEMIES) continue;
+		enemies.push_back(p);
+	}
+	static const char *const enemyFields[] = {"index", "faction", "cash", "power_production", "power_consumption",
+		"radar", "rank", "skill_points", "rank_progress", "science_points", "dead", "sciences", "upgrades", "entities"};
+	static training_commands::PlayerCommands commands;
+	static std::vector<Object *> objects;
+	DirectSighting sighting;
+	DirectCursor list = out.array(root, enemies.size());
+	for (size_t e = 0; e < enemies.size(); ++e) {
+		Player *enemy = enemies[e];
+		DirectCursor state = out.object(list, FIELDS(enemyFields));
+		out.put(state, static_cast<int>(enemy->getPlayerIndex()));
+		out.put(state, enemy->getPlayerTemplate()->getName().str());
+		out.put(state, enemy->getMoney()->countMoney()); out.put(state, enemy->getEnergy()->getProduction());
+		out.put(state, enemy->getEnergy()->getConsumption()); out.put(state, enemy->hasRadar() ? true : false);
+		out.put(state, enemy->getRankLevel()); out.put(state, enemy->getSkillPoints());
+		{
+			const Int down = enemy->getSkillPointsLevelDown(), up = enemy->getSkillPointsLevelUp();
+			float progress = 0.0f;
+			if (up != INT_MAX && up > down)
+				progress = static_cast<float>(enemy->getSkillPoints()-down)/static_cast<float>(up-down);
+			out.put(state, progress < 0.0f ? 0.0f : progress < 1.0f ? progress : 0.999999f);
+		}
+		out.put(state, enemy->getSciencePurchasePoints()); out.put(state, enemy->isPlayerDead() ? true : false);
+		training_commands::playerCommands(enemy, commands);
+		out.names(state, commands.sciences);
+		out.names(state, commands.upgrades);
+		objects.clear();
+		for (Object *o = TheGameLogic->getFirstObject(); o; o = o->getNextObject())
+			if (retainedEntity(o) && !o->isEffectivelyDead() && !o->isDestroyed() && o->getControllingPlayer() == enemy)
+				objects.push_back(o);
+		DirectCursor entities = out.array(state, objects.size());
+		for (size_t k = 0; k < objects.size(); ++k) {
+			refreshDirectSighting(sighting, objects[k], frame, player, false);
+			writeDirectSighting(out, entities, sighting);
+		}
+		entities.finish();
+		state.finish();
+	}
+	list.finish();
+}
+
 void directObservation(Player *player, unsigned frame, DirectBuffer &buffer)
 {
 	DirectOutput out(*binaryWriter, buffer);
 	out.writer.begin(buffer);
 	static const char *const rootFields[] = {"player", "own_entities", "known_nonowned_entities", "visibility_grid",
 		"observation_policy_version", "last_submission", "last_validation", "template_stats",
-		"effects", "superweapons", "audio_cues"};
-	DirectCursor root = out.writer.object(buffer, 0, FIELDS(rootFields));
+		"effects", "superweapons", "audio_cues", "privileged"};
+	// The last field, "privileged", only with -trainingPrivileged.
+	DirectCursor root = out.writer.object(buffer, 0, rootFields,
+		sizeof(rootFields) / sizeof(rootFields[0]) - (privilegedExport ? 0 : 1));
 	const int index = static_cast<int>(player->getPlayerIndex());
 	static const char *const playerFields[] = {"index", "faction", "cash", "power_production", "power_consumption", "radar", "rank",
 		"skill_points", "rank_progress", "science_points", "dead", "sciences", "purchasable_sciences", "upgrades"};
@@ -1507,6 +1572,7 @@ void directObservation(Player *player, unsigned frame, DirectBuffer &buffer)
 	// After every entity this observation wrote: their template ids are now in the catalogue.
 	directTemplateStats(out, root, index);
 	directPerception(out, root, player, frame);
+	if (privilegedExport) directPrivileged(out, root, player, frame);
 	root.finish();
 }
 
@@ -1750,6 +1816,7 @@ void TrainingObserveCommand(const GameMessage *message, const AIGroup *selection
 void TrainingExporterConfigure(const char *directory) { outputDirectory = directory; }
 void TrainingExporterSetInterval(Int milliseconds) { intervalMilliseconds = milliseconds; }
 void TrainingExporterSetScheduledQuietCapture(Bool scheduled) { scheduledQuietCapture = scheduled ? true : false; }
+void TrainingExporterSetPrivileged(Bool privileged) { privilegedExport = privileged ? true : false; }
 Bool TrainingExporterIsEnabled() { return !outputDirectory.empty(); }
 
 void TrainingExporterBuildResult(const GameMessage *message, const Object *building)

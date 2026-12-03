@@ -15,6 +15,8 @@ void TrainingExporterSetInterval(Int milliseconds);
 // Scheduled: a capture controller on stdin/stdout names the quiet rows that need
 // an observation (GameClient scripts/scheduled_capture.py).
 void TrainingExporterSetScheduledQuietCapture(Bool scheduled);
+// -trainingPrivileged: observations also carry "privileged", the enemy's full state (the critic's input).
+void TrainingExporterSetPrivileged(Bool privileged);
 Bool TrainingExporterIsEnabled();
 Bool TrainingExporterBegin(const AsciiString &replay);
 // Observation boundary: after the recorder update, before this tick's command batch.
