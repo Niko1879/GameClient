@@ -19,7 +19,8 @@ ARRAY_FIELDS = ('numeric', 'extra_numeric', 'production_ready', 'types', 'queue_
                 'map_static', 'low', 'span', 'build_mask', 'build_signature', 'build_features',
                 'task_numeric', 'task_relations', 'task_relation_valid', 'task_relation_features',
                 'entity_upgrades', 'entity_commands', 'entity_command_states', 'player_flags', 'purchasable_sciences',
-                'effect_numeric', 'effect_types', 'effect_powers')
+                'effect_numeric', 'effect_types', 'effect_powers',
+                'privileged_types', 'privileged_numeric', 'privileged_scalars')
 MASK_FIELDS = ('owners', 'visible', 'verb', 'actor', 'unit_masks', 'target',
                'template', 'command', 'slot', 'cell', 'offset')
 LIST_FIELDS = ('unit_choices', 'selected')

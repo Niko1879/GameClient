@@ -72,6 +72,12 @@ ENTITY_UPGRADE_SLOTS = 4
 ENTITY_COMMAND_SLOTS = 16
 # A full supply dock holds a few hundred boxes.
 SUPPLY_BOX_SCALE = 8
+# The full-state critic's input (Encoder.privileged, 3 Dec 2026): per enemy object, and per row (10 scalars, then
+# sciences and upgrades hashed into buckets).
+PRIVILEGED_FEATURES = 11
+PRIVILEGED_SCIENCE_BUCKETS = 64
+PRIVILEGED_UPGRADE_BUCKETS = 128
+PRIVILEGED_SCALARS = 10+PRIVILEGED_SCIENCE_BUCKETS+PRIVILEGED_UPGRADE_BUCKETS
 # Pre-match Overall ladder rating, the player's and the opponent's: (rating-centre)/scale, a
 # rated flag (a ladder rating, or the player's own rating found by name) and an estimated flag
 # (scripts/rating_estimator.py's joint estimate, for players with neither; re-export fix 7).
@@ -762,6 +768,49 @@ class Encoder:
         # transport snapshot; this helper rotates them exactly once.
         encode(self.config, observation, encoded, rotated=rotated)
         return encoded
+
+    def privileged(self, observation, encoded, source_ticks_per_second):
+        """The full-state critic's input (3 Dec 2026), from the exporter's -trainingPrivileged block: the enemy's
+        state and every enemy object without fog, in this observation's canonical frame (rotation, normalised map).
+        Training data only: the policy never reads these fields, and live play has no such block.
+
+        privileged_types (n,): type ids (config 'types', 0 unknown); privileged_numeric (n, PRIVILEGED_FEATURES);
+        privileged_scalars (PRIVILEGED_SCALARS,): economy, rank and sciences/upgrades hashed into fixed buckets
+        (the policy vocabularies hold China's sciences only). A zero row stands in for an empty army."""
+        enemies = observation['privileged']
+        if len(enemies) != 1:
+            raise ValueError('Privileged input expects exactly one enemy player')
+        enemy = enemies[0]
+        rows = enemy['entities']
+        low, span, rotated = encoded['low'], encoded['span'], encoded['rotated']
+        types = self.types
+        mirror = -1. if rotated else 1.
+        if rows:
+            position = np.asarray([e['position'][:3] for e in rows], dtype=float)
+            xy = (position[:, :2]-low)/span
+            if rotated:
+                xy = 1-xy
+            column = lambda name: np.asarray([e[name] for e in rows], dtype=float)
+            health, maximum = column('health'), column('max_health')
+            numeric = np.column_stack([
+                xy[:, 0], xy[:, 1], position[:, 2]/512, health/np.maximum(maximum, 1), np.log1p(np.maximum(maximum, 0))/10,
+                mirror*column('velocity_x')*source_ticks_per_second/VELOCITY_SCALE,
+                mirror*column('velocity_y')*source_ticks_per_second/VELOCITY_SCALE,
+                mirror*np.sin(column('facing')), mirror*np.cos(column('facing')),
+                column('veterancy')/3, np.log1p(column('supply_boxes'))/SUPPLY_BOX_SCALE])
+            type_ids = np.asarray([types.get(e['type'], 0) for e in rows], dtype=int)
+        else:
+            numeric, type_ids = np.zeros((1, PRIVILEGED_FEATURES)), np.zeros(1, dtype=int)
+        buckets = np.zeros(PRIVILEGED_SCIENCE_BUCKETS+PRIVILEGED_UPGRADE_BUCKETS)
+        for offset, size, names in ((0, PRIVILEGED_SCIENCE_BUCKETS, enemy['sciences']),
+                                    (PRIVILEGED_SCIENCE_BUCKETS, PRIVILEGED_UPGRADE_BUCKETS, enemy['upgrades'])):
+            for name in names:
+                buckets[offset+int(hashlib.sha256(name.encode()).hexdigest()[:8], 16) % size] = 1
+        scalars = np.concatenate([np.minimum(np.maximum(np.asarray([
+            np.log1p(enemy['cash'])/10, enemy['power_production']/100, enemy['power_consumption']/100, float(enemy['radar']),
+            enemy['rank']/5, min(max(enemy['rank_progress'], 0.), 1.), np.log1p(enemy['skill_points'])/10,
+            enemy['science_points']/10, float(enemy['dead']), len(rows)/100]), -10), 10), buckets])
+        return {'privileged_types': type_ids, 'privileged_numeric': numeric, 'privileged_scalars': scalars}
 
 
 class NeuralPolicy:

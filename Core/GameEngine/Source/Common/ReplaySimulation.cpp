@@ -30,6 +30,10 @@
 #include "GameLogic/GameLogic.h"
 #include "GameClient/GameClient.h"
 #include "GameClient/MapUtil.h"
+#include "Common/Player.h"
+#include "Common/PlayerList.h"
+#include "GameLogic/VictoryConditions.h"
+#include "GameNetwork/GameInfo.h"
 
 
 Bool ReplaySimulation::s_isRunning = false;
@@ -48,6 +52,42 @@ int countProcessesRunning(const std::vector<WorkerProcess>& processes)
 			++numProcessesRunning;
 	}
 	return numProcessesRunning;
+}
+
+// GeneralsAI: who won, from the engine's multiplayer victory conditions, read the way
+// GameSpyGameInfo::generateGameResultsPacket reports results. Keyed by the header's slot.
+// victorious/eliminated are only set once a single alliance remains (end_frame > 0);
+// defeated_now is the live check (no victory-counting buildings) at the last frame.
+// The critic's label (3 Dec 2026; the retail tree has printed it since 16 Nov).
+void printReplayOutcome()
+{
+	printf("ReplayOutcome {\"end_frame\":%u,\"players\":[", TheVictoryConditions->getEndFrame());
+	Bool first = TRUE;
+	for (Int i = 0; i < MAX_SLOTS; ++i)
+	{
+		// Slot i's player is named "player<i>" (as SelfPlay and the recorder find it).
+		AsciiString name;
+		name.format("player%d", i);
+		Player *p = NULL;
+		for (Int n = 0; n < ThePlayerList->getPlayerCount() && !p; ++n)
+			if (ThePlayerList->getNthPlayer(n) && ThePlayerList->getNthPlayer(n)->getPlayerNameKey() == NAMEKEY(name.str()))
+				p = ThePlayerList->getNthPlayer(n);
+		if (!p || p->isPlayerObserver())
+			continue;
+		GameSlot *slot = TheGameInfo ? TheGameInfo->getSlot(i) : NULL;
+		printf("%s{\"slot\":%d,\"player_index\":%d,\"victorious\":%s,\"eliminated\":%s,\"defeated_now\":%s,"
+			"\"has_objects\":%s,\"disconnected\":%s,\"last_frame_in_game\":%d}",
+			first ? "" : ",", i, p->getPlayerIndex(),
+			TheVictoryConditions->hasAchievedVictory(p) ? "true" : "false",
+			TheVictoryConditions->hasBeenDefeated(p) ? "true" : "false",
+			TheVictoryConditions->hasSinglePlayerBeenDefeated(p) ? "true" : "false",
+			p->hasAnyObjects() ? "true" : "false",
+			(slot && slot->disconnected()) ? "true" : "false",
+			slot ? (Int)slot->lastFrameInGame() : -1);
+		first = FALSE;
+	}
+	printf("]}\n");
+	fflush(stdout);
 }
 } // namespace
 
@@ -146,6 +186,7 @@ int ReplaySimulation::simulateReplaysInThisProcess(const std::vector<AsciiString
                 TheRecorder->getLastPlaybackCommandFrame(), TheRecorder->reachedPlaybackEOF() ? "true" : "false",
                 static_cast<int>(LOGICFRAMES_PER_SECOND), TheGlobalData->m_iniCRC, map ? map->m_CRC : 0);
             fflush(stdout);
+            printReplayOutcome();
             if (!TrainingExporterFinish(completed, TheRecorder->sawCRCMismatch())) numErrors++;
 		}
 		else

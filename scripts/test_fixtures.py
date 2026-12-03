@@ -80,8 +80,23 @@ def observation_fixture():
                    'effects': [], 'superweapons': [], 'audio_cues': [],
                    'last_submission': {'available': True, 'kind': 'move', 'actors': [10],
                                        'position': [300, 400, 0], 'result': 'submitted', 'age_seconds': .1},
-                   'last_validation': {'available': False}}
+                   'last_validation': {'available': False},
+                   # The critic's full-state block (-trainingPrivileged): the enemy and all its objects, unfogged.
+                   'privileged': [{'index': 3, 'faction': 'FactionAmerica', 'cash': 5000, 'power_production': 5,
+                                   'power_consumption': 2, 'radar': True, 'rank': 2, 'skill_points': 300,
+                                   'rank_progress': .5, 'science_points': 0, 'dead': False,
+                                   'sciences': ['SCIENCE_America'], 'upgrades': ['Upgrade_AmericaRangerFlashBangGrenade'],
+                                   'entities': [privileged_sighting(99, [800, 800, 0]),
+                                                privileged_sighting(100, [850, 850, 0]),
+                                                privileged_sighting(101, [900, 300, 0], health=40)]}]}
     return copy.deepcopy(VOCABULARY), observation, terrain
+
+
+def privileged_sighting(id, position, *, type='Enemy', health=100):
+    """An enemy object as the -trainingPrivileged block writes it: the sighting format, visible, no weapon ids."""
+    return dict(id=id, type=type, owner=3, position=position, health=health, max_health=100, last_seen_frame=0,
+                visible=True, own=False, velocity_x=0.5, velocity_y=-0.25, facing=1.0, veterancy=1, supply_boxes=0,
+                weapons=[-1, -1, -1], armor=-1, firing=False, poisoned=False, burning=False, capturable=False)
 
 
 def fixture(placement_mode='fast'):

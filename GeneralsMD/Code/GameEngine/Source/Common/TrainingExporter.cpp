@@ -123,6 +123,9 @@ bool scheduledQuietCapture = false;
 // labels (29 Nov 2026): each player's own observation is the ground truth of what the opponent cannot see.
 // The header's controlled_faction is then "all", which the policy pipeline's China checks reject.
 bool allPlayersExport = false;
+// -trainingPrivileged (3 Dec 2026): each exported observation also carries "privileged", every enemy player's state
+// and all their objects without fog, for the full-state critic. Training only: never a policy input.
+bool privilegedExport = false;
 bool replayServer = false;
 struct QuietDirective {
     bool current = false;            // until a command row, or the last of `frames` has passed
@@ -1861,6 +1864,7 @@ void TrainingExporterSetPlacementMode(Bool fullMask) { fullPlacementMask = fullM
 void TrainingExporterSetBinaryFormat(Bool binary) { binaryFormat = binary; }
 void TrainingExporterSetScheduledQuietCapture(Bool scheduled) { scheduledQuietCapture = scheduled; }
 void TrainingExporterSetAllPlayers(Bool all) { allPlayersExport = all; }
+void TrainingExporterSetPrivileged(Bool privileged) { privilegedExport = privileged; }
 void TrainingExporterBuildResult(const GameMessage *message, const Object *building)
 {
     if (!active || failed) return;

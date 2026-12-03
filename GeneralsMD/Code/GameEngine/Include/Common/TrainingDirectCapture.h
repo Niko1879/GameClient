@@ -165,7 +165,9 @@ struct DirectScratch {
     std::vector<std::pair<const Object *, int>> effects;
 } directScratch;
 
-void refreshDirectSighting(DirectSighting &result, Object *object, unsigned frame, const Player *viewer)
+// `arms`: the weapon/armour ids, which register templates in the shared stats catalogue (and so in later
+// template_stats). The privileged critic block passes false: it must leave the policy's stream unchanged.
+void refreshDirectSighting(DirectSighting &result, Object *object, unsigned frame, const Player *viewer, bool arms = true)
 {
     result.id = static_cast<unsigned>(object->getID());
     result.lastSeen = frame;
@@ -187,9 +189,14 @@ void refreshDirectSighting(DirectSighting &result, Object *object, unsigned fram
     result.facing = object->getOrientation();
     result.veterancy = static_cast<int>(object->getVeterancyLevel());
     result.supplyBoxes = supplyBoxes(object);
-    const EntityArms arms = entityArms(object, false);
-    result.weapons = arms.weapons;
-    result.armor = arms.armor;
+    if (arms) {
+        const EntityArms found = entityArms(object, false);
+        result.weapons = found.weapons;
+        result.armor = found.armor;
+    } else {
+        result.weapons.fill(-1);
+        result.armor = -1;
+    }
     result.firing = firingVisibly(object, frame);
     result.poisoned = poisonedVisibly(object);
     result.burning = burningVisibly(object);
@@ -391,6 +398,7 @@ void directContext(DirectOutput &out, DirectCursor &parent, const std::array<Jso
 }
 
 void directPlacements(DirectOutput &out, DirectCursor &parent, int player, const Json &actions);
+void directPrivileged(DirectOutput &out, DirectCursor &root, Player *player, unsigned frame);
 
 // One sample's pass over the world: owned objects leave sighting memory (a full
 // observation also writes them), visible others refresh theirs, and hidden
@@ -434,10 +442,13 @@ void directObservation(Player *player, unsigned frame, const Json &actions, Dire
     ExportTimer timer(EXPORT_DIRECT_OBSERVATION);
     DirectOutput out{*binaryWriter, buffer};
     out.writer.begin(buffer);
-    const char *names[] = {"player", "own_entities", "known_nonowned_entities", "visibility_grid",
+    const char *names[13] = {"player", "own_entities", "known_nonowned_entities", "visibility_grid",
         "observation_policy_version", "last_submission", "last_validation", "template_stats",
-        "effects", "superweapons", "audio_cues", "build_placements"};
-    auto root = out.writer.literalObject(buffer, 0, names, fullPlacementMask ? 12 : 11);
+        "effects", "superweapons", "audio_cues"};
+    size_t fieldCount = 11;
+    if (fullPlacementMask) names[fieldCount++] = "build_placements";
+    if (privilegedExport) names[fieldCount++] = "privileged";
+    auto root = out.writer.literalObject(buffer, 0, names, fieldCount);
     const int index = static_cast<int>(player->getPlayerIndex());
     auto state = out.object(root, {"index", "faction", "cash", "power_production", "power_consumption", "radar", "rank",
                                    "skill_points", "rank_progress", "science_points", "dead", "sciences",
@@ -543,7 +554,56 @@ void directObservation(Player *player, unsigned frame, const Json &actions, Dire
         cues.finish();
     }
     if (fullPlacementMask) directPlacements(out, root, index, actions);
+    if (privilegedExport) directPrivileged(out, root, player, frame);
     root.finish();
+}
+
+// -trainingPrivileged: the full-state critic's input (3 Dec 2026). Every enemy player (playable, not an observer):
+// its player state as the observation's "player" block writes it, and all its live objects in the sighting format,
+// visible, with no fog, stealth or containment hiding; no weapon/armour ids (-1), so the stats catalogue and every
+// policy field stay byte-identical to an export without it (checked 3 Dec on a full replay). Training only.
+void directPrivileged(DirectOutput &out, DirectCursor &root, Player *player, unsigned frame)
+{
+    std::vector<Player *> enemies;
+    for (int i = 0; i < ThePlayerList->getPlayerCount(); ++i) {
+        Player *p = ThePlayerList->getNthPlayer(i);
+        if (!p || p == player || !p->isPlayableSide() || !p->getPlayerTemplate()) continue;
+        if (!strcmp(p->getPlayerTemplate()->getName().str(), "FactionObserver")) continue;
+        if (player->getRelationship(p->getDefaultTeam()) != ENEMIES) continue;
+        enemies.push_back(p);
+    }
+    static training_commands::PlayerCommands commands;
+    static std::vector<Object *> objects;
+    DirectSighting sighting;
+    auto list = out.array(root, enemies.size());
+    for (Player *enemy : enemies) {
+        auto state = out.object(list, {"index", "faction", "cash", "power_production", "power_consumption", "radar",
+                                       "rank", "skill_points", "rank_progress", "science_points", "dead", "sciences",
+                                       "upgrades", "entities"});
+        out.put(state, static_cast<int>(enemy->getPlayerIndex()));
+        out.put(state, enemy->getPlayerTemplate()->getName().str());
+        out.put(state, enemy->getMoney()->countMoney()); out.put(state, enemy->getEnergy()->getProduction());
+        out.put(state, enemy->getEnergy()->getConsumption()); out.put(state, static_cast<bool>(enemy->hasRadar()));
+        out.put(state, enemy->getRankLevel()); out.put(state, enemy->getSkillPoints()); out.put(state, rankProgress(enemy));
+        out.put(state, enemy->getSciencePurchasePoints()); out.put(state, static_cast<bool>(enemy->isPlayerDead()));
+        training_commands::playerCommands(enemy, commands);
+        for (const auto *names : {&commands.sciences, &commands.upgrades}) {
+            auto items = out.array(state, names->size());
+            for (const char *name : *names) out.put(items, name);
+        }
+        objects.clear();
+        for (Object *o = TheGameLogic->getFirstObject(); o; o = o->getNextObject())
+            if (retainedEntity(o) && !o->isEffectivelyDead() && !o->isDestroyed() && o->getControllingPlayer() == enemy)
+                objects.push_back(o);
+        auto entities = out.array(state, objects.size());
+        for (Object *o : objects) {
+            refreshDirectSighting(sighting, o, frame, player, false);
+            writeDirectSighting(out, entities, sighting);
+        }
+        entities.finish();
+        state.finish();
+    }
+    list.finish();
 }
 
 struct DirectPlacement {

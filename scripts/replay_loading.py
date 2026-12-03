@@ -53,7 +53,8 @@ def load_replays(paths, *, use_metadata_cache=True):
                           'source_ticks_per_second': rate,
                           # The original recording's hash (provenance).
                           'replay_sha256': manifest['replay_sha256'] if manifest is not None else None})
-        source = {'path': str(Path(path).resolve()), 'sha256': _digest(path), 'audit': summary,
+        # outcome: who won, from the export manifest below; an export without one has no label.
+        source = {'path': str(Path(path).resolve()), 'sha256': _digest(path), 'audit': summary, 'outcome': None,
                   'engine': {k: header[k] for k in ('engine_git_sha', 'engine_git_dirty',
                                                    'engine_exe_crc', 'engine_ini_crc', 'ticks_per_second')}}
         if source['sha256'] != initial_digest:
@@ -65,6 +66,8 @@ def load_replays(paths, *, use_metadata_cache=True):
             if receipt is None:
                 verify_storage(path, manifest)
             source['engine_sha256'] = manifest['engine_sha256']
+            # The critic's label: who won (replay_training.replay_outcome), None when the export was trimmed.
+            source['outcome'] = manifest['outcome']
             source['replay_sha256'] = manifest['replay_sha256']
             source['replay_exe_crc'] = manifest['replay_header']['exe_crc']
             source['replay_ini_crc'] = manifest['replay_header']['ini_crc']
