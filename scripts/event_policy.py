@@ -70,17 +70,19 @@ SCIENCE_ORDERS = Path(__file__).resolve().parents[1]/'replay-runtime/science-ord
 class ScienceBuyer:
     """Scripted general's-promotion purchases: the model has no science action (re-export fix 2).
 
-    One fixed priority list per opponent faction (replay-runtime/science-orders.json, made by
-    scripts/science_presets.py from top-10% players; user sign-off 12 Nov 2026). The buyer takes the
-    first science of the list it does not own and buys it once the engine lists it as purchasable.
-    It never skips ahead: against GLA and China the list opens with a rank-3 science, so waiting is
-    what saves the rank-1 point, as top players do. An unknown opponent gets the pooled default list.
+    One fixed priority list per own China general and opponent faction (replay-runtime/science-orders.json, made
+    by scripts/science_presets.py from top-10% players; user sign-off 12 Nov 2026, generals 3 Dec 2026). The buyer
+    takes the first science of the list it does not own and buys it once the engine lists it as purchasable.
+    It never skips ahead: against GLA and China the vanilla list opens with a rank-3 science, so waiting is
+    what saves the rank-1 point, as top players do. An unknown opponent gets the general's pooled default list;
+    a general without orders buys nothing.
     """
-    def __init__(self, path=SCIENCE_ORDERS):
+    def __init__(self, path=SCIENCE_ORDERS, general='FactionChina'):
         document = json.loads(Path(path).read_text(encoding='utf-8'))
-        if document.get('kind') != 'generals_science_orders':
-            raise ValueError('Not a science orders file')
-        self.orders, self.default = document['orders'], document['default']
+        if document.get('kind') != 'generals_science_orders' or document.get('schema') != 2:
+            raise ValueError('Not a science orders file (schema 2)')
+        own = document['generals'].get(general, {'default': [], 'orders': {}})
+        self.orders, self.default = own['orders'], own['default']
         self.order = self.default
 
     def configure(self, faction):
@@ -97,14 +99,8 @@ class ScienceBuyer:
 
 
 def science_buyer(faction):
-    """The science buyer for a China general's own faction: science-orders.json holds vanilla China's
-    trees, so Tank/Infantry/Nuke sides buy no sciences (user, 15 Nov 2026)."""
-    if faction == 'FactionChina':
-        return ScienceBuyer()
-    buyer = ScienceBuyer()
-    buyer.orders, buyer.default = {}, []
-    buyer.order = []
-    return buyer
+    """The science buyer for the actor's own China general (FactionChina, or a Tank/Infantry/Nuke General)."""
+    return ScienceBuyer(general=faction)
 
 
 # Live play's default look interval (canonical ticks): 200 ms. Nothing about it is learned.

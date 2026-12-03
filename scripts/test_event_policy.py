@@ -187,7 +187,7 @@ class EventTests(unittest.TestCase):
     def test_science_buyer_waits_for_the_next_science_and_never_skips(self):
         from event_policy import ScienceBuyer
         buyer = ScienceBuyer()
-        orders = json.loads(SCIENCE_ORDERS.read_text(encoding='utf-8'))
+        orders = json.loads(SCIENCE_ORDERS.read_text(encoding='utf-8'))['generals']['FactionChina']
         state = lambda owned, purchasable: {'player': {'sciences': owned, 'purchasable_sciences': purchasable}}
         buyer.configure('FactionGLA')
         gla = orders['orders']['FactionGLA']
@@ -204,11 +204,19 @@ class EventTests(unittest.TestCase):
         for unknown in (None, 'random', 'FactionCivilian'):
             buyer.configure(unknown)
             self.assertEqual(buyer.order, orders['default'])
-        # Every list is a vanilla China science the deployed vocabulary knows, and none repeats.
+        # A general without orders in the file buys nothing (rather than vanilla China's list).
+        from event_policy import science_buyer
+        document = json.loads(SCIENCE_ORDERS.read_text(encoding='utf-8'))
+        absent = next(g for g in ('FactionChinaTankGeneral', 'FactionChinaInfantryGeneral', 'FactionChinaNukeGeneral',
+                                  'FactionAmerica') if g not in document['generals'])
+        empty = science_buyer(absent)
+        empty.configure('FactionGLA')
+        self.assertEqual(empty(state([], ['SCIENCE_RedGuardTraining'])), [])
+        # Every list is a China science the deployed vocabulary knows, and none repeats.
         # (Cloud bundles ship the orders but not the deployed policy.json; the vocabulary check runs locally.)
         deployed = SCIENCE_ORDERS.parent/'policy.json'
         known = set(json.loads(deployed.read_text(encoding='utf-8'))['sciences']) if deployed.exists() else None
-        for order in [orders['default'], *orders['orders'].values()]:
+        for order in [o for g in document['generals'].values() for o in (g['default'], *g['orders'].values())]:
             self.assertEqual(len(order), len(set(order)))
             if known is not None:
                 self.assertLessEqual(set(order), known)

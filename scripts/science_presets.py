@@ -1,4 +1,4 @@
-"""Science purchase orders of top-rated vanilla China players, per matchup (scripted science buyer presets).
+"""Science purchase orders of top-rated China players, per own general and matchup (scripted science buyer presets).
 
 The policy has no science action (re-export fix 2, user 11 Nov 2026): in live play a script buys
 sciences from a fixed priority list per matchup. This derives candidate lists from raw replays.
@@ -6,8 +6,10 @@ sciences from a fixed priority list per matchup. This derives candidate lists fr
 Purchases come from MSG_PURCHASE_SCIENCE in the replay stream. Its argument is the engine's
 ScienceType, a NameKey (Science.cpp), so the number depends on name-key order, not on the science
 alone. SCIENCE_IDS below was calibrated 12 Nov 2026 against v6 shards (owned-science flags in
-player_flags, first row after each purchase): Generals Online and retail 1.04 builds agree.
-Unmapped IDs (14, 49, 54, 75: 16 purchases in the top 10%) are counted and skipped.
+player_flags, first row after each purchase): Generals Online and retail 1.04 builds agree. The ID is the
+science's position in Science.ini + 1 (all 18 calibrated IDs fit, 3 Dec 2026), which gives the Tank, Infantry and
+Nuke General trees; other factions' sciences (14 SpyDrone, 54 TechnicalTraining, 75 BlackMarketNuke: players
+misread as China) are counted and skipped.
 
 Most games end before rank 5, so an order is a priority list that is cut wherever a game ends.
 Orders are ranked by a prefix tree: a prefix's support is the number of players whose purchases
@@ -33,11 +35,18 @@ SCIENCE_IDS = {
     45: 'SCIENCE_CashHack1', 46: 'SCIENCE_CashHack2', 47: 'SCIENCE_CashHack3', 48: 'SCIENCE_EMPPulse',
     50: 'Early_SCIENCE_ChinaCarpetBomb', 69: 'SCIENCE_EmergencyRepair1', 70: 'SCIENCE_EmergencyRepair2',
     71: 'SCIENCE_EmergencyRepair3',
+    # China generals (Science.ini order + 1)
+    32: 'SCIENCE_BattlemasterTraining', 42: 'Early_SCIENCE_Frenzy1', 43: 'Early_SCIENCE_Frenzy2',
+    44: 'Early_SCIENCE_Frenzy3', 49: 'SCIENCE_ChinaCarpetBomb', 51: 'Nuke_SCIENCE_ChinaCarpetBomb',
+    72: 'Early_SCIENCE_EmergencyRepair1', 73: 'Early_SCIENCE_EmergencyRepair2', 74: 'Early_SCIENCE_EmergencyRepair3',
+    83: 'SCIENCE_TankParadrop1', 84: 'SCIENCE_TankParadrop2', 85: 'SCIENCE_TankParadrop3',
+    86: 'Infa_SCIENCE_RedGuardTraining', 90: 'Infa_SCIENCE_InfantryParadrop1', 91: 'Infa_SCIENCE_InfantryParadrop2',
+    92: 'Infa_SCIENCE_InfantryParadrop3',
 }
 
 # Promotion rules (Rank.ini and Science.ini, identical in retail 1.04 and the Generals Online patch; read
 # 12 Nov 2026): ranks at 0/800/1500/2500/5000 skill points grant 1/1/1/1/3 purchase points (7 in all).
-# Every vanilla China science costs 1 point. Rank 2 and rank 4 unlock nothing new.
+# Every China science (all four generals; Science.ini, 3 Dec 2026) costs 1 point. Rank 2 and rank 4 unlock nothing new.
 POINTS_BY_RANK = {1: 1, 2: 1, 3: 1, 4: 1, 5: 3}
 SCIENCE_RULES = {  # science: (minimum rank, prerequisite science or None)
     'SCIENCE_RedGuardTraining': (1, None), 'SCIENCE_ArtilleryTraining': (1, None), 'SCIENCE_NukeLauncher': (1, None),
@@ -48,6 +57,17 @@ SCIENCE_RULES = {  # science: (minimum rank, prerequisite science or None)
     'SCIENCE_CashHack1': (3, None), 'SCIENCE_CashHack2': (3, 'SCIENCE_CashHack1'),
     'SCIENCE_CashHack3': (3, 'SCIENCE_CashHack2'), 'SCIENCE_EmergencyRepair1': (3, None),
     'SCIENCE_EmergencyRepair2': (3, 'SCIENCE_EmergencyRepair1'), 'SCIENCE_EmergencyRepair3': (3, 'SCIENCE_EmergencyRepair2'),
+    # Tank, Infantry and Nuke General (PlayerTemplate.ini purchase command sets -> CommandButton.ini -> Science.ini)
+    'SCIENCE_BattlemasterTraining': (1, None), 'SCIENCE_ChinaCarpetBomb': (5, None),
+    'Early_SCIENCE_EmergencyRepair1': (1, None), 'Early_SCIENCE_EmergencyRepair2': (3, 'Early_SCIENCE_EmergencyRepair1'),
+    'Early_SCIENCE_EmergencyRepair3': (3, 'Early_SCIENCE_EmergencyRepair2'),
+    'SCIENCE_TankParadrop1': (3, None), 'SCIENCE_TankParadrop2': (3, 'SCIENCE_TankParadrop1'),
+    'SCIENCE_TankParadrop3': (3, 'SCIENCE_TankParadrop2'),
+    'Infa_SCIENCE_RedGuardTraining': (1, None), 'Early_SCIENCE_Frenzy1': (1, None),
+    'Early_SCIENCE_Frenzy2': (3, 'Early_SCIENCE_Frenzy1'), 'Early_SCIENCE_Frenzy3': (3, 'Early_SCIENCE_Frenzy2'),
+    'Infa_SCIENCE_InfantryParadrop1': (3, None), 'Infa_SCIENCE_InfantryParadrop2': (3, 'Infa_SCIENCE_InfantryParadrop1'),
+    'Infa_SCIENCE_InfantryParadrop3': (3, 'Infa_SCIENCE_InfantryParadrop2'),
+    'Nuke_SCIENCE_ChinaCarpetBomb': (3, None),
 }
 
 
@@ -156,7 +176,9 @@ def main():
     names = message_names()
     ratings = rc.player_ratings()
     dropped, _, _ = rc.selection_filter()
-    by_matchup, unknown, players, minutes = collections.defaultdict(list), collections.Counter(), 0, []
+    # own general -> opponent faction -> purchase sequences
+    by_matchup = collections.defaultdict(lambda: collections.defaultdict(list))
+    unknown, players, minutes = collections.Counter(), collections.Counter(), []
     first_times = collections.defaultdict(list)
     for line in Path(rc.METRICS).open(encoding='utf-8'):
         row = json.loads(line)
@@ -174,41 +196,50 @@ def main():
                 continue
             opponent = next(p for p in row['players'] if p is not player)['faction']
             seq = [s for _, s in bought[index]]
-            by_matchup[opponent].append(seq)
+            by_matchup[player['faction']][opponent].append(seq)
             for t, s in bought[index]:
                 first_times[s].append(t)
-            players += 1
+            players[player['faction']] += 1
             minutes.append(max(row['frames'], row['last_command_frame'])/row['rate']/60)
-    report = {'min_rating': args.min_rating, 'players': players, 'unknown_ids': dict(unknown),
+    report = {'min_rating': args.min_rating, 'players': dict(players), 'unknown_ids': dict(unknown),
               'median_game_minutes': sorted(minutes)[len(minutes)//2] if minutes else None,
               'median_purchase_seconds': {s: round(sorted(t)[len(t)//2]) for s, t in sorted(first_times.items())},
-              'matchups': {}}
+              'generals': {}}
     side = lambda faction: faction.split()[0]
-    by_side = collections.defaultdict(list)
-    for opponent, seqs in by_matchup.items():
-        by_side[side(opponent)] += seqs
-    everyone = [s for seqs in by_matchup.values() for s in seqs]
-    for opponent, seqs in sorted(by_matchup.items(), key=lambda kv: -len(kv[1])):
-        if opponent == 'Random':
-            continue  # opponent side never resolved
-        lengths = collections.Counter(min(len(s), 6) for s in seqs)
-        report['matchups'][opponent] = {
-            'players': len(seqs),
-            'purchases_made': {('6+' if k == 6 else str(k)): v for k, v in sorted(lengths.items())},
-            'first_purchase': collections.Counter(s[0] for s in seqs if s).most_common(5),
-            'orders': orders(seqs, [('side', by_side[side(opponent)]), ('all', everyone)],
-                             args.depth, args.min_support, args.tail_support)}
-    # An opponent of unknown faction (random lobby pick) gets the #1 order of all players pooled.
-    report['default'] = orders(everyone, [], args.depth, args.min_support, args.tail_support, top=1)[0]
+    for general, matchups in sorted(by_matchup.items(), key=lambda kv: -players[kv[0]]):
+        by_side = collections.defaultdict(list)
+        for opponent, seqs in matchups.items():
+            by_side[side(opponent)] += seqs
+        everyone = [s for seqs in matchups.values() for s in seqs]
+        entry = {'players': players[general], 'matchups': {}}
+        for opponent, seqs in sorted(matchups.items(), key=lambda kv: -len(kv[1])):
+            if opponent == 'Random':
+                continue  # opponent side never resolved
+            lengths = collections.Counter(min(len(s), 6) for s in seqs)
+            found = orders(seqs, [('side', by_side[side(opponent)]), ('all', everyone)],
+                           args.depth, args.min_support, args.tail_support)
+            if not found:
+                continue  # too few players for even a first step: the general's default applies
+            entry['matchups'][opponent] = {
+                'players': len(seqs),
+                'purchases_made': {('6+' if k == 6 else str(k)): v for k, v in sorted(lengths.items())},
+                'first_purchase': collections.Counter(s[0] for s in seqs if s).most_common(5),
+                'orders': found}
+        # An opponent of unknown faction (random lobby pick) gets the #1 order of all this general's players pooled.
+        entry['default'] = (orders(everyone, [], args.depth, args.min_support, args.tail_support, top=1)
+                            or [{'order': [], 'steps': []}])[0]
+        report['generals'][general] = entry
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     if args.write_orders:
         from enemy_side import NATIVE
-        live = {'schema': 1, 'kind': 'generals_science_orders', 'source': 'scripts/science_presets.py',
-                'min_rating': args.min_rating, 'players': players,
-                'note': 'Fixed priority list per opponent faction; the buyer waits for the next science, never skips '
-                        '(user sign-off 12 Nov 2026: #1 order per matchup)',
-                'default': report['default']['order'],
-                'orders': {NATIVE[name]: m['orders'][0]['order'] for name, m in report['matchups'].items()}}
+        live = {'schema': 2, 'kind': 'generals_science_orders', 'source': 'scripts/science_presets.py',
+                'min_rating': args.min_rating, 'players': dict(players),
+                'note': 'Fixed priority list per own China general and opponent faction; the buyer waits for the next '
+                        'science, never skips (user sign-off 12 Nov 2026: #1 order per matchup; generals 3 Dec 2026)',
+                'generals': {NATIVE[general]: {
+                    'default': entry['default']['order'],
+                    'orders': {NATIVE[name]: m['orders'][0]['order'] for name, m in entry['matchups'].items()}}
+                    for general, entry in report['generals'].items()}}
         Path(args.write_orders).write_text(json.dumps(live, indent=1)+chr(10), encoding='utf-8')
     Path(args.output).write_text(json.dumps(report, indent=1), encoding='utf-8')
     print(json.dumps(report, indent=1))
