@@ -19,16 +19,7 @@ ARRAY_FIELDS = ('numeric', 'extra_numeric', 'production_ready', 'types', 'queue_
                 'map_static', 'low', 'span', 'build_mask', 'build_signature', 'build_features',
                 'task_numeric', 'task_relations', 'task_relation_valid', 'task_relation_features',
                 'entity_upgrades', 'entity_commands', 'entity_command_states', 'player_flags', 'purchasable_sciences',
-                'effect_numeric', 'effect_types', 'effect_powers',
-                # The critic's opponent observation (generals_policy.Encoder.opponent, OPPONENT_FIELDS).
-                'opponent_numeric', 'opponent_extra_numeric', 'opponent_production_ready', 'opponent_types',
-                'opponent_queue_units', 'opponent_queue_upgrades', 'opponent_cells', 'opponent_own',
-                'opponent_map_visibility', 'opponent_scalars', 'opponent_player_identity', 'opponent_task_numeric',
-                'opponent_task_relations', 'opponent_task_relation_valid', 'opponent_task_relation_features',
-                'opponent_entity_upgrades', 'opponent_entity_commands', 'opponent_entity_command_states',
-                'opponent_player_flags', 'opponent_purchasable_sciences', 'opponent_effect_numeric',
-                'opponent_effect_types', 'opponent_effect_powers', 'opponent_owners', 'opponent_visible',
-                'opponent_entity_count')
+                'effect_numeric', 'effect_types', 'effect_powers')
 MASK_FIELDS = ('owners', 'visible', 'verb', 'actor', 'unit_masks', 'target',
                'template', 'command', 'slot', 'cell', 'offset')
 LIST_FIELDS = ('unit_choices', 'selected')

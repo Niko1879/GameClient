@@ -38,7 +38,7 @@ FEATURE_CODE = (generals_policy.entity_key, generals_policy.initial_home, genera
 FEATURE_CONSTANTS = ('OBSERVATION_VERSION', 'KINDS', 'TARGET_KINDS', 'BUILDER_KINDS', 'GROUP_KINDS', 'SPATIAL_KINDS',
                      'COMMAND_KINDS', 'GUARD_KINDS', 'QUEUE_SLOTS', 'PAIR_FIELDS', 'ENTITY_FEATURES', 'EXTRA_ENTITY_FEATURES', 'ENTITY_UPGRADE_SLOTS',
                      'ENTITY_COMMAND_SLOTS', 'SUPPLY_BOX_SCALE', 'CLIP_SCALE',
-                     'SCALAR_FEATURES', 'MAP_CHANNELS', 'OPPONENT_FIELDS')
+                     'SCALAR_FEATURES', 'MAP_CHANNELS')
 # The config entries that shape stored rows: vocabularies, the observation version, clocks, target grids and the
 # legality masks. Every other entry (widths, losses, the network, live settings such as snapshot_rate) is model-only
 # and leaves the key alone (user, 12 and 26 Nov: the key follows the data format, not the model).
@@ -68,14 +68,6 @@ def feature_identity(policy):
                 'constants': {name: getattr(generals_policy, name) for name in FEATURE_CONSTANTS},
                 'dependencies': {name: _digest(Path(__file__).with_name(name)) for name in FEATURE_SOURCES}}
     return hashlib.sha256(_json_bytes(identity)).hexdigest()
-
-
-def episode_won(outcome, player):
-    """The critic's label: True/False when the engine decided the game (exactly one victorious player), else None
-    (undecided, or no outcome: a trimmed export's end is not the recorded game's)."""
-    if outcome is None or len(outcome['winners']) != 1:
-        return None
-    return player in outcome['winners']
 
 
 # Chunks are the training shuffle unit; this keeps them near ~1 MB stored.
@@ -135,9 +127,7 @@ def write_shard(destination, games, policy, source):
                 archive.writestr(member, raw)
                 index['shared'][str(number)] = {'member': member, 'bytes': len(raw),
                                               'sha256': hashlib.sha256(raw).hexdigest()}
-                # A source without a manifest (tests, ad-hoc exports) has no outcome.
                 episode = {'player': game['player'], 'length': start,
-                           'won': episode_won(source.get('outcome'), game['player']),
                            'shared': str(number), 'chunks': chunks,
                            # The player's own pace over the episode, for reporting (event_dataset).
                            'commands': episode_counts['commands'], 'ticks': episode_counts['observed_canonical_ticks']}

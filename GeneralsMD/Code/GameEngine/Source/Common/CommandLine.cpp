@@ -487,12 +487,6 @@ Int parseTrainingAllPlayers(char *args[], int num)
     return 1;
 }
 
-Int parseTrainingPrivileged(char *args[], int num)
-{
-    TrainingExporterSetPrivileged(TRUE);
-    return 1;
-}
-
 Int parseSelfPlay(char *args[], int num)
 {
     SelfPlayConfigure();
@@ -1267,7 +1261,6 @@ static CommandLineParam paramsForStartup[] =
     { "-trainingFormat", parseTrainingFormat },
     { "-trainingQuietCapture", parseTrainingQuietCapture },
     { "-trainingAllPlayers", parseTrainingAllPlayers },
-    { "-trainingPrivileged", parseTrainingPrivileged },
     { "-trainingInterval", parseTrainingInterval },
     { "-selfPlay", parseSelfPlay },
 

@@ -72,12 +72,6 @@ ENTITY_UPGRADE_SLOTS = 4
 ENTITY_COMMAND_SLOTS = 16
 # A full supply dock holds a few hundred boxes.
 SUPPLY_BOX_SCALE = 8
-# The critic's opponent observation (Encoder.opponent): the encoded fields stored per row, prefixed 'opponent_'.
-OPPONENT_FIELDS = ('numeric', 'extra_numeric', 'production_ready', 'types', 'queue_units', 'queue_upgrades', 'cells', 'own',
-                   'map_visibility', 'scalars', 'player_identity', 'task_numeric', 'task_relations',
-                   'task_relation_valid', 'task_relation_features', 'entity_upgrades', 'entity_commands',
-                   'entity_command_states', 'player_flags', 'purchasable_sciences', 'effect_numeric', 'effect_types',
-                   'effect_powers')
 # Pre-match Overall ladder rating, the player's and the opponent's: (rating-centre)/scale, a
 # rated flag (a ladder rating, or the player's own rating found by name) and an estimated flag
 # (scripts/rating_estimator.py's joint estimate, for players with neither; re-export fix 7).
@@ -590,12 +584,10 @@ class Encoder:
         return (np.asarray(rows, dtype=float).reshape(-1, EFFECT_FEATURES), np.asarray(types, dtype=int),
                 np.asarray(powers, dtype=int))
 
-    def encode(self, observation, terrain, frame, *, home_position=None, source_ticks_per_second=60, opponent=False):
-        """opponent: an enemy player's own observation for the critic (Encoder.opponent): any faction, in the
-        acting player's frame (home_position is the acting player's)."""
+    def encode(self, observation, terrain, frame, *, home_position=None, source_ticks_per_second=60):
         if observation.get('observation_policy_version') != OBSERVATION_VERSION:
             raise ValueError('Policy requires observation version %d' % OBSERVATION_VERSION)
-        if not opponent and observation['player']['faction'] not in CHINA_FACTIONS:
+        if observation['player']['faction'] not in CHINA_FACTIONS:
             raise ValueError('Policy is for China: vanilla, Tank, Infantry and Nuke')
         low, high, span = self._bounds(terrain)
         # Canonical coordinates: every player starts in the same half of the map.
@@ -770,27 +762,6 @@ class Encoder:
         # transport snapshot; this helper rotates them exactly once.
         encode(self.config, observation, encoded, rotated=rotated)
         return encoded
-
-    def opponent(self, observation, terrain, frame, *, home_position, source_ticks_per_second=60):
-        """The critic's input (AlphaStar's route, 4 Dec 2026): the enemy player's own observation from the exporter's
-        -trainingPrivileged block (its own objects in full, its player block, what it sees now, its visibility),
-        encoded exactly as an observation is, in the acting player's canonical frame. OPPONENT_FIELDS prefixed
-        'opponent_', with each entity's owner and visibility and the real entity count (training_preparation stages
-        them as an observation). Training data only: the policy never reads these fields."""
-        views = observation['privileged']
-        if len(views) != 1:
-            raise ValueError('The critic expects exactly one enemy player')
-        encoded = self.encode(views[0], terrain, frame, home_position=home_position,
-                              source_ticks_per_second=source_ticks_per_second, opponent=True)
-        entities = encoded['entities']
-        owners = np.full(len(encoded['numeric']), -1, dtype=int)
-        visible = np.zeros(len(encoded['numeric']), dtype=bool)
-        owners[:len(entities)] = [e['owner'] for e in entities]
-        visible[:len(entities)] = [bool(e['visible']) for e in entities]
-        result = {'opponent_'+name: encoded[name] for name in OPPONENT_FIELDS}
-        result.update(opponent_owners=owners, opponent_visible=visible,
-                      opponent_entity_count=np.asarray([len(entities)], dtype=int))
-        return result
 
 
 class NeuralPolicy:
@@ -987,11 +958,6 @@ class NeuralPolicy:
             channels = outputs
         # Value: untrained in imitation (RL replaces it).
         w('value_w', (core, 1), .1); b('value_b', 1)
-        # The full-state critic (config 'critic', model-only; critic.py): its own random stream, so every weight above
-        # is the same with it on or off.
-        if config.get('critic'):
-            from critic import add_parameters
-            add_parameters(self, config, W, seed)
 
     def object_embedding(self, objects):
         """Shared family/base faction plus zero-initialized general/type residuals."""

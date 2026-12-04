@@ -20,8 +20,6 @@ VOCABULARY = {'types': ['<unknown>', 'ChinaVehicleDozer', 'ChinaCommandCenter', 
                                 'ChinaVehicleDozer': ['Command_Capture']},
               'command_shortcuts': {'FactionChina': ['Command_ArtilleryBarrage']},
               'promotions': {'FactionChina': ['SCIENCE_ArtilleryBarrage1', 'SCIENCE_Frenzy1']},
-              # Every faction's sciences (the native catalogue's 'sciences'), here China's two and one more.
-              'sciences': ['SCIENCE_ArtilleryBarrage1', 'SCIENCE_Frenzy1', 'SCIENCE_PaladinTank'],
               'upgrades': ['Upgrade_ChinaRadar', 'Upgrade_InfantryCaptureBuilding'],
               'powers': ['SuperweaponArtilleryBarrage', 'SuperweaponCarpetBomb']}
 # Every quiet grid frame is a no-op row in the fixtures (one snapshot per 100 ms, probability 1).
@@ -82,25 +80,8 @@ def observation_fixture():
                    'effects': [], 'superweapons': [], 'audio_cues': [],
                    'last_submission': {'available': True, 'kind': 'move', 'actors': [10],
                                        'position': [300, 400, 0], 'result': 'submitted', 'age_seconds': .1},
-                   'last_validation': {'available': False},
-                   # The critic's full-state block (-trainingPrivileged): the enemy and all its objects, unfogged.
-                   # The critic's input (-trainingPrivileged): the enemy's own observation; it sees our dozer.
-                   'privileged': [opponent_observation()]}
+                   'last_validation': {'available': False}}
     return copy.deepcopy(VOCABULARY), observation, terrain
-
-
-def opponent_observation():
-    """The enemy's own observation as -trainingPrivileged writes it: its objects in full, what it sees now."""
-    return {'player': {'index': 3, 'faction': 'FactionChina', 'cash': 5000, 'power_production': 5,
-                       'power_consumption': 2, 'radar': True, 'rank': 2, 'skill_points': 300, 'rank_progress': .5,
-                       'science_points': 0, 'dead': False, 'sciences': [], 'purchasable_sciences': [], 'upgrades': []},
-            'own_entities': [entity(99, 'ChinaVehicleDozer', True, [800, 800, 0], owner=3),
-                             entity(100, 'ChinaCommandCenter', True, [850, 850, 0], owner=3, health=40),
-                             entity(101, 'ChinaVehicleDozer', True, [900, 300, 0], owner=3)],
-            'known_nonowned_entities': [entity(10, 'ChinaVehicleDozer', False, [100, 100, 0], owner=2)],
-            'visibility_grid': [2] * 1024, 'observation_policy_version': OBSERVATION_VERSION,
-            'effects': [], 'superweapons': [], 'audio_cues': [],
-            'last_submission': {'available': False}, 'last_validation': {'available': False}}
 
 
 def fixture(placement_mode='fast'):

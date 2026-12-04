@@ -112,9 +112,6 @@ class EventValidator:
         encoded = policy.encoder.encode(observation, game['map'], source['frame'], home_position=self.home,
             source_ticks_per_second=game['source_ticks_per_second'])
         encoded['event_rate'] = game['source_ticks_per_second']
-        # The critic's input: the enemy's own observation (training exports carry it; the policy never reads it).
-        encoded.update(policy.encoder.opponent(observation, game['map'], source['frame'], home_position=self.home,
-                                               source_ticks_per_second=game['source_ticks_per_second']))
         try:
             target = policy.target(encoded, event['actions'])
         except (Unrepresentable, KeyError) as error:

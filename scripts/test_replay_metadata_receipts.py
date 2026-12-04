@@ -42,8 +42,7 @@ class MetadataReceiptTests(unittest.TestCase):
         document = dict(schema_version=1, trajectory_sha256=file_sha256(self.path),
             replay=str(raw), replay_sha256=file_sha256(raw), engine_sha256='engine',
             replay_header={'exe_crc': 'EXE', 'ini_crc': 'INI', 'map_crc': 'MAP'},
-            harvest_metadata={'match_id': 42}, audit=summary, command_reconciliation=proof,
-            outcome={'winners': [2], 'end_frame': 100, 'players': []})
+            harvest_metadata={'match_id': 42}, audit=summary, command_reconciliation=proof)
         manifest_path(self.path).write_text(json.dumps(document))
         return raw, document, proof
 

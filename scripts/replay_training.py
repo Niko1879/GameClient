@@ -366,20 +366,6 @@ class ExportPlaybackError(ValueError):
         self.evidence = dict(status=status, validation=validation, returncode=returncode, log=str(log))
 
 
-def replay_outcome(log_text, verified_through):
-    """Who won, from the engine's own victory conditions at the end of playback (ReplaySimulation.cpp ReplayOutcome):
-    {'winners': [player_index...], 'end_frame', 'players'}. A single victorious player is a decided game; none is
-    undecided (the recording stopped first). None for a trimmed export: past a CRC divergence the simulated game is
-    no longer the recorded one, so its end says nothing about who won."""
-    if verified_through is not None:
-        return None
-    lines = [line for line in log_text.splitlines() if line.startswith('ReplayOutcome ')]
-    require(lines, 'No ReplayOutcome line')
-    outcome = json.loads(lines[-1][len('ReplayOutcome '):])
-    return {'winners': [p['player_index'] for p in outcome['players'] if p['victorious']],
-            'end_frame': outcome['end_frame'], 'players': outcome['players']}
-
-
 def export(args):
     exe, replay, root, user_data = map(lambda p: Path(p).resolve(),
                                     (args.exe, args.replay, args.output, args.user_data))
@@ -412,9 +398,7 @@ def export(args):
     require(not any(path.exists() for path in incomplete),
             'Incomplete export already exists; choose a new output directory')
     replay_arg = os.path.relpath(replay, user_data / "Replays")
-    # -trainingPrivileged (3 Dec 2026): every observation also carries the enemy's full state, for the critic.
-    options = ["-trainingInterval", str(args.interval_ms), '-trainingPlacement', getattr(args, 'placement_mode', 'fast'),
-               '-trainingPrivileged']
+    options = ["-trainingInterval", str(args.interval_ms), '-trainingPlacement', getattr(args, 'placement_mode', 'fast')]
     if binary:
         options.extend(['-trainingFormat', args.storage])
     # An earlier release's game logic, for replays it recorded (engine Common/ReplayLogic.h).
@@ -527,8 +511,7 @@ def export(args):
                 "compatibility_evidence": ("completed engine recorded CRC checks" if verified_through is None
                                            else f"engine recorded CRC checks through frame {verified_through}"),
                 "trajectory": str(trajectory), "trajectory_sha256": trajectory_digest, "audit": summary,
-                "native_validation": native, "command_reconciliation": reconciliation,
-                "outcome": replay_outcome(log_path.read_text(encoding='utf-8', errors='replace'), verified_through)}
+                "native_validation": native, "command_reconciliation": reconciliation}
     if binary:
         manifest['storage'] = {'schema_version': 1, 'codec': 'gobs1',
                                'stored_bytes': trajectory.stat().st_size}

@@ -278,27 +278,7 @@ class EventDataset:
         # Pre-match ratings by player index (None: unrated), set by run_prepared_training.selection
         # like enemy_identity; each row is one player's view.
         inputs = player_rating_inputs(entry.get('ratings', {}))
-        # The critic (critic.py): who won for this player, and the weight that makes each episode count once.
-        critic_on = bool(self.config.get('critic'))
-        if critic_on:
-            import critic
-            from critic import label
-            won = label(entry.get('outcome'), episode.get('won'), episode['player'])
-            weight = 1/max(1, sum(self.chunk_size((source, shared, d)) for d in episode['chunks']))
-            ratings = {player: r['rating'] if isinstance(r, dict) else r for player, r in entry.get('ratings', {}).items()}
-            own = ratings.get(str(episode['player']))
-            others = [r for player, r in ratings.items() if player != str(episode['player'])]
-            gap = own-others[0] if own is not None and len(others) == 1 and others[0] is not None else None
-            # The game's end in canonical 60 Hz frames (the remaining-time label): when the engine decided it, else
-            # the recording's last frame (retail winners often linger ~40 s after the decision).
-            source_info = entry['index']['source']
-            decided = (source_info.get('outcome') or {}).get('end_frame') or 0
-            end_frame = (decided or source_info['audit']['final_frame'])*60/source_info['engine']['ticks_per_second']
         for row in rows:
-            if critic_on:
-                row['won'], row['critic_weight'], row['rating_gap'] = won, weight, gap
-                row['end_frame'] = end_frame
-                row['matchup'] = critic.matchup(self.config, identities, tuple(row['encoded']['player_identity']))
             own = tuple(row['encoded']['player_identity'])
             row['encoded']['enemy_identity'] = (identities[1] if own == identities[0] else identities[0])                 if len(identities) == 2 and own in identities else (0, 0)
             row['encoded']['ratings'] = inputs.get(str(row['player']), UNRATED)
