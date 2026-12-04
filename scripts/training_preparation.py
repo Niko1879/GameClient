@@ -189,10 +189,12 @@ def encode_values(spec, encoded):
     values.update(effect_numeric=(effect_numeric, 'float'), effect_types=(effect_types, 'int64'),
                   effect_powers=(effect_powers, 'int64'), effect_valid=(effect_valid, 'bool'),
                   effect_pixels=(effect_pixels, 'int64'), effect_placed=(effect_placed, 'float'))
-    # unit_tasks fills task inputs only for owned entities; every other
-    # row is zero and adds exactly nothing. Stage owned rows compactly,
+    # unit_tasks fills task inputs for owned entities, and for others only their drawn links (v13); every other
+    # row is zero and adds exactly nothing. Stage those rows compactly,
     # with relation targets as flat (row*count+entity) indices.
-    owned = [np.flatnonzero(row['own']) for row in encoded]
+    owned = [np.flatnonzero(np.asarray(row['own'], dtype=bool)
+                            | np.asarray(row['task_relation_features']).reshape(len(row['own']), -1).any(axis=1))
+             for row in encoded]
     values['task_rows'] = np.concatenate([index*count+rows for index, rows in enumerate(owned)]), 'int64'
     values['task_relations'] = np.concatenate([index*count+np.asarray(row['task_relations'])[rows]
         for index, (row, rows) in enumerate(zip(encoded, owned))]), 'int64'

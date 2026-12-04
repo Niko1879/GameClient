@@ -46,6 +46,7 @@
 #include "GameLogic/Module/SpecialPowerModule.h"
 #include "GameLogic/Module/SpecialPowerUpdateModule.h"
 #include "GameLogic/Module/HackInternetAIUpdate.h"
+#include "GameLogic/Module/SpecialAbilityUpdate.h"
 #include "Common/SpecialPower.h"
 #include "Common/SpecialPowerType.h"
 #include "Common/GameAudio.h"
@@ -639,6 +640,96 @@ bool poisonedVisibly(const Object *o)
     return poison && poison->isPoisoned();
 }
 bool burningVisibly(const Object *o) { return o->testStatus(OBJECT_STATUS_AFLAME); }
+
+// v13 (user, 4 Dec 2026): what the screen shows on a unit that the export dropped. Each copies a client draw
+// condition, never the logic state behind it, and goes only on entities the viewer sees (false on fog ghosts).
+struct VisibleStatus {
+    bool disabledIcon = false, selling = false, abilityTargeted = false, stealthed = false, detected = false;
+    unsigned abilityTarget = 0, firingAt = 0;
+};
+// Objects something is aiming a drawn ability at (SpecialAbilityUpdate::trainingTargetID), whoever owns either:
+// the target flashes or the stream/laser lands on it even when the user is hidden. Sorted; refreshed per sample.
+std::vector<unsigned> drawnAbilityTargets;
+void refreshDrawnAbilityTargets()
+{
+    drawnAbilityTargets.clear();
+    for (Object *o = TheGameLogic->getFirstObject(); o; o = o->getNextObject()) {
+        if (!o->testStatus(OBJECT_STATUS_IS_USING_ABILITY) || o->isEffectivelyDead()) continue;
+        for (BehaviorModule **module = o->getBehaviorModules(); *module; ++module) {
+            SpecialPowerUpdateInterface *power = (*module)->getSpecialPowerUpdateInterface();
+            if (!power || !power->isSpecialAbility()) continue;
+            const ObjectID target = static_cast<SpecialAbilityUpdate *>(power)->trainingTargetID(TRUE);
+            if (target != INVALID_ID) drawnAbilityTargets.push_back(static_cast<unsigned>(target));
+        }
+    }
+    std::sort(drawnAbilityTargets.begin(), drawnAbilityTargets.end());
+}
+// The target of the object's special ability: an owner knows its own order's target from the start; anyone else
+// sees it only while the game draws the link.
+ObjectID abilityTargetOf(Object *o, bool own)
+{
+    for (BehaviorModule **module = o->getBehaviorModules(); *module; ++module) {
+        SpecialPowerUpdateInterface *power = (*module)->getSpecialPowerUpdateInterface();
+        if (!power || !power->isSpecialAbility()) continue;
+        const ObjectID target = static_cast<SpecialAbilityUpdate *>(power)->trainingTargetID(own ? FALSE : TRUE);
+        if (target != INVALID_ID) return target;
+    }
+    return INVALID_ID;
+}
+// Whom a unit is shooting at while it visibly fires: the shot (tracer, beam, projectile) runs from it to the
+// victim. A garrison's is its firing occupant's. The Avenger's designator paint shows only as this beam.
+ObjectID firingAtOf(Object *o, unsigned frame, bool occupants = true)
+{
+    if (firingVisibly(o, frame, false))
+        if (AIUpdateInterface *ai = o->getAIUpdateInterface())
+            if (ai->getCurrentVictimID() != INVALID_ID) return ai->getCurrentVictimID();
+    if (occupants)
+        if (ContainModuleInterface *contain = o->getContain())
+            if (const ContainedItemsList *items = contain->getContainedItemsList())
+                for (Object *inside : *items) {
+                    const ObjectID victim = firingAtOf(inside, frame, false);
+                    if (victim != INVALID_ID) return victim;
+                }
+    return INVALID_ID;
+}
+// A link is exported only to an entity the viewer has: its own or one it sees now.
+unsigned seenTarget(ObjectID id, Player *viewer)
+{
+    if (id == INVALID_ID) return 0;
+    Object *target = TheGameLogic->findObjectByID(id);
+    if (!target || target->isEffectivelyDead() || target->isDestroyed() || !retainedEntity(target)) return 0;
+    if (target->getControllingPlayer() != viewer && !TrainingObjectVisibleTo(target, viewer->getPlayerIndex())) return 0;
+    return static_cast<unsigned>(id);
+}
+VisibleStatus visibleStatus(Object *o, Player *viewer, unsigned frame)
+{
+    VisibleStatus result;
+    const bool own = o->getControllingPlayer() == viewer;
+    // Drawable::drawDisabled: one lightning icon, the same for each of these (the type is not shown).
+    result.disabledIcon = o->isDisabledByType(DISABLED_HACKED) || o->isDisabledByType(DISABLED_PARALYZED)
+        || o->isDisabledByType(DISABLED_EMP) || o->isDisabledByType(DISABLED_SUBDUED)
+        || o->isDisabledByType(DISABLED_UNDERPOWERED);
+    // A sold building's scaffold comes down (BuildAssistant::sellObject).
+    result.selling = o->testStatus(OBJECT_STATUS_SOLD);
+    result.abilityTargeted = std::binary_search(drawnAbilityTargets.begin(), drawnAbilityTargets.end(),
+                                                static_cast<unsigned>(o->getID()));
+    // Stealth as drawn for the viewer: its own stealthed units see-through, a detected one with the overlay.
+    if (StealthUpdate *stealth = o->getStealth()) {
+        const StealthLookType look = stealth->getStealthLookForPlayer(viewer);
+        result.detected = look == STEALTHLOOK_VISIBLE_DETECTED || look == STEALTHLOOK_VISIBLE_FRIENDLY_DETECTED;
+        result.stealthed = result.detected || look == STEALTHLOOK_VISIBLE_FRIENDLY;
+    }
+    result.abilityTarget = seenTarget(abilityTargetOf(o, own), viewer);
+    // Own units already carry their victim (task combat_target).
+    if (!own) result.firingAt = seenTarget(firingAtOf(o, frame), viewer);
+    return result;
+}
+void setVisibleStatus(Json &j, const VisibleStatus &status)
+{
+    j["disabled_icon"] = status.disabledIcon; j["selling"] = status.selling;
+    j["ability_targeted"] = status.abilityTargeted; j["stealthed"] = status.stealthed; j["detected"] = status.detected;
+    j["ability_target"] = status.abilityTarget; j["firing_at"] = status.firingAt;
+}
 
 // Public superweapon countdowns: exactly the timers InGameUI draws for every player (its own list,
 // so powers hidden by script or by an unearned science are left out), with the display's rules.
@@ -1373,8 +1464,11 @@ Json observation(Player *player, unsigned frame, Json result = Json())
         entry.visible = false; entry.value["visible"] = false;
         // A fog ghost shows no current activity.
         entry.value["firing"] = false; entry.value["poisoned"] = false; entry.value["burning"] = false;
+        entry.value["capturable"] = false;  // as the direct capture (it was left set here until v13)
+        setVisibleStatus(entry.value, VisibleStatus());
     }
     flags.stop();
+    refreshDrawnAbilityTargets();
     ExportTimer world(EXPORT_WORLD_SCAN);
     for (Object *o = TheGameLogic->getFirstObject(); o; o = o->getNextObject()) {
         if (!retainedEntity(o)) continue;
@@ -1384,6 +1478,7 @@ Json observation(Player *player, unsigned frame, Json result = Json())
             Json &slot = arraySlot(own, owned++);
             slot = entity(o, true, frame, lookups, std::move(slot));
             slot["capturable"] = capturableBy(o, player);
+            setVisibleStatus(slot, visibleStatus(o, player, frame));
             const unsigned id = static_cast<unsigned>(o->getID());
             const auto found = training_sightings::find(memory, id);
             if (found != memory.end() && found->id == id) memory.erase(found);
@@ -1399,6 +1494,7 @@ Json observation(Player *player, unsigned frame, Json result = Json())
             }
             found->value = entity(o, false, frame, lookups, std::move(found->value));
             found->value["capturable"] = capturableBy(o, player);
+            setVisibleStatus(found->value, visibleStatus(o, player, frame));
         }
     }
     world.stop();
@@ -1452,7 +1548,7 @@ Json observation(Player *player, unsigned frame, Json result = Json())
     result["own_entities"] = std::move(own);
     result["known_nonowned_entities"] = std::move(known);
     result["visibility_grid"] = std::move(visibility);
-    result["observation_policy_version"] = 12;
+    result["observation_policy_version"] = 13;
     {
         Json effects = Json::array();
         for (Object *o = TheGameLogic->getFirstObject(); o; o = o->getNextObject()) {
@@ -1837,11 +1933,11 @@ Json observationPolicy()
     for (int i = 0; i < ThePlayerList->getPlayerCount(); ++i)
         if (ThePlayerList->getNthPlayer(i)->isPlayableSide()) playable.push_back(i);
     Json result = reservedObject(8);
-    result["version"] = 12;
+    result["version"] = 13;
     result["excluded_templates"] = std::move(excluded);
     // v11: excluded entity templates that appear, visible-now only, in the observation's effects list.
     result["effect_templates"] = std::move(effects);
-    result["current_perception"] = "effects (projectiles, ground hazards) owned or visible now; entity firing/poisoned/burning on own and visible units, false on fog ghosts; public superweapon timers; special-power sound cues audible to the player for 5 s, positioned only where the player has vision";
+    result["current_perception"] = "effects (projectiles, ground hazards) owned or visible now; entity firing/poisoned/burning and the drawn status (disabled icon, selling, ability flash/stream on it, stealth look, drawn ability link, victim while visibly firing) on own and visible units, false on fog ghosts; public superweapon timers; special-power sound cues audible to the player for 5 s, positioned only where the player has vision";
     result["visible_only_templates"] = std::move(visibleOnly);
     // These templates are omitted unless a playable side controls the object.
     result["neutral_excluded_templates"] = std::move(neutralExcluded);

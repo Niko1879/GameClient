@@ -65,8 +65,8 @@ class UnitTaskTests(unittest.TestCase):
             combat_target={'status': 'current', 'id': 99})
         encoded = self.encode(obs)
         # What a unit is attacking and the container it is in; no builder, producer or last-order links (user
-        # review, 26 Nov; container, 2 Dec).
-        self.assertEqual(RELATIONS, ('target', 'combat_target', 'container'))
+        # review, 26 Nov; container, 2 Dec); the drawn ability and firing links (4 Dec).
+        self.assertEqual(RELATIONS, ('target', 'combat_target', 'container', 'ability_target', 'firing_at'))
         for actor, role, target in ((10, 'target', 99), (10, 'combat_target', 99)):
             row, column = encoded['ids'][actor], RELATIONS.index(role)
             self.assertTrue(encoded['task_relation_valid'][row, column])
@@ -134,6 +134,64 @@ class UnitTaskTests(unittest.TestCase):
         with no_grad():
             for a, b in zip(trunk_arrays(self.policy._trunk(original)), trunk_arrays(self.policy._trunk(changed))):
                 np.testing.assert_array_equal(a, b)
+
+    def test_drawn_links_of_seen_units_and_own_ability_targets(self):
+        # v13: an enemy capturing our command center (its capture flash drawn) while shooting our dozer, and our
+        # dozer's own ability aimed at the enemy. A fog ghost links nothing, whatever its stale fields say.
+        obs = copy.deepcopy(self.obs)
+        enemy, ghost = obs['known_nonowned_entities']
+        enemy.update(ability_target=20, firing_at=10)
+        ghost.update(ability_target=20, firing_at=10)
+        obs['own_entities'][0]['ability_target'] = 99
+        encoded = self.encode(obs)
+        ids = encoded['ids']
+        for actor, role, target in ((99, 'ability_target', 20), (99, 'firing_at', 10), (10, 'ability_target', 99)):
+            row, column = ids[actor], RELATIONS.index(role)
+            self.assertTrue(encoded['task_relation_valid'][row, column])
+            self.assertEqual(encoded['task_relations'][row, column], ids[target])
+            np.testing.assert_array_equal(encoded['task_relation_features'][row, column, :3], [0, 1, 0])
+        self.assertFalse(encoded['task_relation_valid'][ids[100]].any())
+        self.assertFalse(encoded['task_relation_features'][ids[100]].any())
+        # Only own rows get task numbers and the other roles; an unlinked enemy row stays all zero.
+        self.assertFalse(encoded['task_numeric'][ids[99]].any())
+        self.assertFalse(encoded['task_relation_features'][ids[99], RELATIONS.index('target')].any())
+        own_firing = RELATIONS.index('firing_at')
+        self.assertFalse(encoded['task_relation_valid'][ids[10], own_firing])
+        np.testing.assert_array_equal(encoded['task_relation_features'][ids[10], own_firing, :3], [1, 0, 0])
+
+    def test_drawn_status_columns_are_current_only(self):
+        from generals_policy import ENTITY_FEATURES, STATUS_FIELDS
+        obs = copy.deepcopy(self.obs)
+        for entity in obs['known_nonowned_entities']:
+            entity.update({name: True for name in STATUS_FIELDS})
+        obs['known_nonowned_entities'][1].update({name: False for name in STATUS_FIELDS})
+        encoded = self.encode(obs)
+        first = ENTITY_FEATURES-len(STATUS_FIELDS)
+        numeric = np.asarray(encoded['numeric'])
+        np.testing.assert_array_equal(numeric[encoded['ids'][99], first:ENTITY_FEATURES], 1)
+        np.testing.assert_array_equal(numeric[encoded['ids'][100], first:ENTITY_FEATURES], 0)
+
+    def test_enemy_link_rows_train_and_match_reference(self):
+        # Torch stages own rows plus other rows with a drawn link; with one it must match the reference and
+        # the link weights must learn.
+        obs = copy.deepcopy(self.obs)
+        obs['known_nonowned_entities'][0].update(ability_target=20, firing_at=10)
+        key = feature_identity(self.policy)
+        encoded = self.encode(obs)
+        target = self.policy.target(encoded, [])
+        encoded['_training_legality'] = build_legality(self.policy, encoded, target, key)
+        rows = [{'encoded': encoded, 'target': target, 'scope': 'event'}]
+        learner = EventLearner(self.policy, device=os.environ.get('TEST_TORCH_DEVICE', 'cpu'))
+        learner.model.legality_key = key
+        output = learner.model.teacher_heads([encoded], [target], *learner.model.events([encoded]))
+        with no_grad():
+            expected = float(self.policy.decide(encoded, None, teacher=target)[4].data)
+        np.testing.assert_allclose(output['logp'].detach().cpu().numpy(), [expected], rtol=4e-6, atol=3e-5)
+        learner.batch(rows, train=True)
+        for role in ('ability_target', 'firing_at'):
+            gradient = learner.model.weights['task_'+role+'_w'].grad
+            self.assertIsNotNone(gradient)
+            self.assertGreater(float(gradient.abs().sum().cpu()), 0)
 
     def test_hidden_target_does_not_resolve_or_import_nonowned_orders(self):
         obs = copy.deepcopy(self.obs)

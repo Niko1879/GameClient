@@ -199,6 +199,9 @@ public:
 	UnsignedInt getSpecialObjectMax() const;
 	Object* findSpecialObjectWithProducerID( const Object *target );
 	SpecialPowerType getSpecialPowerType() const;
+	// Training export (read only): the object this ability is aimed at, or INVALID_ID. drawnOnly: only while the
+	// game draws the link for every viewer (preparation: the capture flash, the hack stream or the laser).
+	ObjectID trainingTargetID( Bool drawnOnly ) const;
 
 protected:
 	void onExit( Bool cleanup );

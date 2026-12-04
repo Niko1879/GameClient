@@ -1947,6 +1947,33 @@ SpecialPowerType SpecialAbilityUpdate::getSpecialPowerType() const
 }
 
 //-------------------------------------------------------------------------------------------------
+// Training export (read only). Approaching, facing, unpacking and packing draw nothing between the unit and its
+// target; preparation does, for these types only (startPreparation's stream/laser objects, the capture flash).
+ObjectID SpecialAbilityUpdate::trainingTargetID( Bool drawnOnly ) const
+{
+	if( !m_active || m_targetID == INVALID_ID )
+		return INVALID_ID;
+	if( !drawnOnly )
+		return m_targetID;
+	if( !m_prepFrames )
+		return INVALID_ID;
+	const SpecialAbilityUpdateModuleData *data = getSpecialAbilityUpdateModuleData();
+	switch( getSpecialPowerType() )
+	{
+		case SPECIAL_INFANTRY_CAPTURE_BUILDING:
+			return data->m_doCaptureFX ? m_targetID : INVALID_ID;
+		case SPECIAL_BLACKLOTUS_CAPTURE_BUILDING:
+		case SPECIAL_BLACKLOTUS_DISABLE_VEHICLE_HACK:
+		case SPECIAL_BLACKLOTUS_STEAL_CASH_HACK:
+		case SPECIAL_HACKER_DISABLE_BUILDING:
+		case SPECIAL_MISSILE_DEFENDER_LASER_GUIDED_MISSILES:
+			return m_targetID;
+		default:
+			return INVALID_ID;
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
 // This looks for a special object with specified producer ID
 //-------------------------------------------------------------------------------------------------
 Object* SpecialAbilityUpdate::findSpecialObjectWithProducerID( const Object *target )

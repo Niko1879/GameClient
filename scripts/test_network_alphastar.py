@@ -26,7 +26,8 @@ def variant_config(network='alphastar', **extra):
 class AlphaStarNetworkTests(unittest.TestCase):
     network = 'alphastar'
     extra = {}
-    seed = 5
+    # The v13 relation weights (4 Dec) shift the draws: at seed 5 the fixture's neutral scatter units start dead.
+    seed = 3
     # Parameters behind a zero-started output layer: no gradient on the first update.
     first_step_silent = set()
 

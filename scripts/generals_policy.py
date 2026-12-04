@@ -28,7 +28,7 @@ from nn_numpy import Adam, Tensor, categorical, concatenate, conv2d, conv_transp
 # play from their own code snapshot (their run's sources.zip), never through compatibility branches.
 # The name is the stored data's contract (config architecture, part of the feature key).
 ARCHITECTURE = 'generals-relational-v6-event'
-OBSERVATION_VERSION = 12
+OBSERVATION_VERSION = 13
 KINDS = ('wait', 'move', 'attack_move', 'attack', 'stop', 'sell', 'build', 'train', 'rally', 'dock',
          'resume_construction', 'upgrade', 'ability', 'enter', 'exit', 'evacuate',
          'guard', 'guard_air', 'cancel_production', 'cancel_construction', 'scatter', 'add_waypoint',
@@ -50,7 +50,12 @@ COMMAND_KINDS = ('upgrade', 'ability')
 # Position, health, ownership, construction, the production queue (current item's progress), cooldown, under attack,
 # motion, facing, veterancy, supply boxes, firing now and capturable (by me; for my own buildings, by an enemy: the
 # engine's capture rules, seen units only). No ghost age, poisoned or burning (user review, 26 Nov).
-ENTITY_FEATURES = 23
+# Then (v13, user 4 Dec) what the screen draws on a seen unit, each copying the client's draw condition: the
+# disabled icon (one icon for hacked/EMP/subdued/paralyzed/underpowered: no type), a sold building's scaffold coming
+# down, a capture flash or hack stream or laser landing on it, and its stealth look (stealthed: own see-through or
+# detected; detected: the overlay). The drawn links (ability_target, firing_at) are unit_tasks relations.
+STATUS_FIELDS = ('disabled_icon', 'selling', 'ability_targeted', 'stealthed', 'detected')
+ENTITY_FEATURES = 23+len(STATUS_FIELDS)
 # Divides world units per second, so a fast ground unit is near 1.
 VELOCITY_SCALE = 100
 # Numeric columns read back when building model inputs.
@@ -652,7 +657,9 @@ class Encoder:
                 np.log1p(column('supply_boxes')) / SUPPLY_BOX_SCALE,
                 # Visible now (the exporter clears it on fog ghosts).
                 column('firing'),
-                np.asarray([bool(e.get('capturable')) and e['visible'] for e in entities], dtype=float)])
+                np.asarray([bool(e.get('capturable')) and e['visible'] for e in entities], dtype=float),
+                # v13: what the screen draws on the unit now (cleared on fog ghosts, like firing).
+                *(column(name) for name in STATUS_FIELDS)])
         else:
             # A zero row keeps pooling and pointer shapes defined after defeat.
             numeric = np.asarray([[0] * ENTITY_FEATURES])

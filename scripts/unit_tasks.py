@@ -19,7 +19,11 @@ TASKS = ('unknown', 'idle', 'move', 'attack_move', 'attack', 'construct',
          'returning', 'rearming', 'other')
 # What the unit is attacking: its ordered target, and the victim it is engaging now. Then the container it is
 # inside (v12): passenger -> transport or garrison; the container's fill is its own input, and attention links back.
-RELATIONS = ('target', 'combat_target', 'container')
+# v13 (user, 4 Dec 2026), on every seen entity: the target of its special ability (own: from the order on; anyone
+# else's only while the game draws the link: a capture flash, hack stream or laser), and, for others, the victim it
+# is visibly firing at (own units have combat_target). Others' rows carry only these two, set only when linked.
+RELATIONS = ('target', 'combat_target', 'container', 'ability_target', 'firing_at')
+DRAWN_RELATIONS = ('ability_target', 'firing_at')
 STATUS = ('none', 'current', 'unavailable')
 # Task one-hot, available, disabled; destination present, its point, the offset to it and its squared length;
 # supply interface, cargo fill, ferrying.
@@ -91,6 +95,10 @@ def encode(config, observation, encoded, *, rotated):
     rows, row_index = [], []
     for i, entity in enumerate(entities):
         if not entity['own']:
+            if entity['visible']:
+                for role in DRAWN_RELATIONS:
+                    if entity.get(role, 0):
+                        reference(i, RELATION_INDEX[role], 'current', entity[role])
             continue
         task = entity.get('task')
         if not isinstance(task, dict) or not task.get('available', False):
@@ -118,9 +126,9 @@ def encode(config, observation, encoded, *, rotated):
                      float(supply_interface and capacity > 0), boxes/max(capacity, 1), float(bool(cargo.get('ferrying', False)))])
         row_index.append(i)
         for index, role in enumerate(RELATIONS):
-            if role == 'container':
-                inside = entity.get('container_id', 0)
-                ref = {'status': 'current', 'id': inside} if inside else NO_TARGET
+            if role in ('container', 'ability_target', 'firing_at'):
+                linked_id = entity.get('container_id' if role == 'container' else role, 0)
+                ref = {'status': 'current', 'id': linked_id} if linked_id else NO_TARGET
             else:
                 ref = task.get(role, NO_TARGET)
             status = ref.get('status', 'unavailable')

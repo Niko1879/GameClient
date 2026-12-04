@@ -153,6 +153,7 @@ struct DirectSighting : training_sightings::Flags {
     std::array<int, WEAPONSLOT_COUNT> weapons{};
     int armor = -1;
     bool firing = false, poisoned = false, burning = false, capturable = false;
+    VisibleStatus status;
     const ThingTemplate *typeTemplate = nullptr;
 };
 std::array<std::vector<DirectSighting>, MAX_PLAYER_COUNT> directSightings;
@@ -165,7 +166,7 @@ struct DirectScratch {
     std::vector<std::pair<const Object *, int>> effects;
 } directScratch;
 
-void refreshDirectSighting(DirectSighting &result, Object *object, unsigned frame, const Player *viewer)
+void refreshDirectSighting(DirectSighting &result, Object *object, unsigned frame, Player *viewer)
 {
     result.id = static_cast<unsigned>(object->getID());
     result.lastSeen = frame;
@@ -194,14 +195,24 @@ void refreshDirectSighting(DirectSighting &result, Object *object, unsigned fram
     result.poisoned = poisonedVisibly(object);
     result.burning = burningVisibly(object);
     result.capturable = capturableBy(object, viewer);
+    result.status = visibleStatus(object, viewer, frame);
     result.visible = true;
+}
+
+void directVisibleStatus(DirectOutput &out, DirectCursor &fields, const VisibleStatus &status)
+{
+    out.put(fields, status.disabledIcon); out.put(fields, status.selling); out.put(fields, status.abilityTargeted);
+    out.put(fields, status.stealthed); out.put(fields, status.detected);
+    out.put(fields, status.abilityTarget); out.put(fields, status.firingAt);
 }
 
 void writeDirectSighting(DirectOutput &out, DirectCursor &parent, const DirectSighting &entity)
 {
     auto fields = out.object(parent, {"id", "type", "owner", "position", "health", "max_health",
                                       "last_seen_frame", "visible", "own", "velocity_x", "velocity_y", "facing", "veterancy",
-                                      "supply_boxes", "weapons", "armor", "firing", "poisoned", "burning", "capturable"});
+                                      "supply_boxes", "weapons", "armor", "firing", "poisoned", "burning", "capturable",
+                                      "disabled_icon", "selling", "ability_targeted", "stealthed", "detected",
+                                      "ability_target", "firing_at"});
     out.put(fields, entity.id); out.put(fields, entity.type); out.put(fields, entity.owner);
     out.point(fields, &entity.position); out.put(fields, entity.health); out.put(fields, entity.maximumHealth);
     out.put(fields, entity.lastSeen); out.put(fields, entity.visible); out.put(fields, false);
@@ -215,6 +226,8 @@ void writeDirectSighting(DirectOutput &out, DirectCursor &parent, const DirectSi
     out.put(fields, entity.visible && entity.firing); out.put(fields, entity.visible && entity.poisoned);
     out.put(fields, entity.visible && entity.burning);
     out.put(fields, entity.visible && entity.capturable);
+    const VisibleStatus status = entity.visible ? entity.status : VisibleStatus();
+    directVisibleStatus(out, fields, status);
     fields.finish();
 }
 
@@ -229,14 +242,15 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
     const bool hasBuilder = builder && builder->getControllingPlayer() == owner;
     const char *names[] = {"id", "type", "owner", "position", "health", "max_health", "last_seen_frame", "visible", "own",
         "velocity_x", "velocity_y", "facing", "veterancy", "supply_boxes", "weapons", "armor",
-        "firing", "poisoned", "burning", "capturable", "weapon_bonus",
+        "firing", "poisoned", "burning", "capturable", "disabled_icon", "selling", "ability_targeted", "stealthed",
+        "detected", "ability_target", "firing_at", "weapon_bonus",
         "task", "radius", "has_weapon", "weapon_cooldown_ticks", "ammo", "clip_size", "ticks_since_damage",
         "can_attack", "has_atk_move_cmd", "can_attack_move", "dock_targets", "resume_targets",
         "construction_percent", "ai_state", "production_queue", "buildable_templates", "trainable_templates",
         "commands", "command_cooldowns", "command_targets", "enter_targets", "container_id", "occupants", "capacity",
         "upgrades", "can_guard", "repair_targets", "repair_depots", "has_rally", "rally_point",
         hasProducer ? "producer_id" : "builder_id", "builder_id"};
-    const size_t count = 51+hasProducer+hasBuilder;
+    const size_t count = 58+hasProducer+hasBuilder;
     auto fields = out.writer.literalObject(out.buffer, parent.next(), names, count);
     out.put(fields, static_cast<unsigned>(object->getID())); out.put(fields, object->getTemplate()->getName().str());
     out.put(fields, owner ? static_cast<int>(owner->getPlayerIndex()) : -1);
@@ -254,6 +268,7 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
     out.put(fields, firingVisibly(object, frame)); out.put(fields, poisonedVisibly(object));
     out.put(fields, burningVisibly(object));
     out.put(fields, capturableBy(object, owner));
+    directVisibleStatus(out, fields, visibleStatus(object, owner, frame));
     auto bonus = out.array(fields, 3);
     out.put(bonus, arms.damage); out.put(bonus, arms.range); out.put(bonus, arms.rate);
     const CommandSet *set = commandSetFor(object, lookups);
@@ -400,6 +415,7 @@ template<class Own> void observeObjects(Player *player, unsigned frame, Own own)
     const int index = static_cast<int>(player->getPlayerIndex());
     auto &memory = directSightings[index];
     for (auto &item : memory) item.visible = false;
+    refreshDrawnAbilityTargets();
     for (Object *object = TheGameLogic->getFirstObject(); object; object = object->getNextObject()) {
         if (!retainedEntity(object) || object->isEffectivelyDead() || object->isDestroyed()) continue;
         const unsigned id = static_cast<unsigned>(object->getID());
@@ -487,7 +503,7 @@ void directObservation(Player *player, unsigned frame, const Json &actions, Dire
     }
     for (const auto &cell : cells)
         out.put(visibility, static_cast<int>(ThePartitionManager->getShroudStatusForPlayer(index, cell.first, cell.second)));
-    out.put(root, 12);
+    out.put(root, 13);
     directContext(out, root, submissions, player, frame);
     directContext(out, root, validations, player, frame);
     // After every entity this observation wrote: their template ids are now in the catalogue.

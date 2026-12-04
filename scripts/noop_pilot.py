@@ -25,9 +25,9 @@ MEMORY_GAIN, GRID_DIFFERENCE, CALIBRATION = .02, .02, .15
 
 def situation(encoded):
     """0: an own unit was just hit or is firing; 1: an enemy is in view; 2: neither."""
-    from generals_policy import ENEMY_COLUMN, ENTITY_FEATURES, OWN_COLUMN, UNDER_ATTACK_COLUMN, VISIBLE_COLUMN
+    from generals_policy import ENEMY_COLUMN, FIRING_COLUMN, OWN_COLUMN, UNDER_ATTACK_COLUMN, VISIBLE_COLUMN
     numeric = np.asarray(encoded['numeric'])
-    own, firing = numeric[:, OWN_COLUMN] > 0, ENTITY_FEATURES-3
+    own, firing = numeric[:, OWN_COLUMN] > 0, FIRING_COLUMN
     if (own & ((numeric[:, UNDER_ATTACK_COLUMN] > 0) | (numeric[:, firing] > 0))).any():
         return 0
     return 1 if ((numeric[:, ENEMY_COLUMN] > 0) & (numeric[:, VISIBLE_COLUMN] > 0)).any() else 2
