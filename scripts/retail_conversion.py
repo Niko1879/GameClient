@@ -63,10 +63,11 @@ def in_archive(path):
             or (path.parent.parent.parent == SPECIAL.resolve() and path.parent.parent.name != '_screened'))
 RETAIL = rc.ROOT/'replay-runtime/retail-104'
 RETAIL_ENGINE = RETAIL/'game/generalszh.exe'
-# VC6 build of TheSuperHackers branch ai at fa71424e7 (retail-104 on Niko1879/GameClient is still 5db7a34ac), the
-# GeneralsAI exporter port: the 26 Nov 2026 feature review, rally points (28 Nov), Infantry General players (29 Nov)
-# and observation v12 (2 Dec: boarding/unloading/aircraft/deploy tasks, make_way, clip ammo).
-RETAIL_ENGINE_SHA = '0ee51c91124a577256183867e780c80358b43af4968dac361fde7dde8a0e87a0'
+# VC6 build of TheSuperHackers branch ai at ab4fcd7a8 (retail-104 on Niko1879/GameClient is still 5db7a34ac), the
+# GeneralsAI exporter port: the 26 Nov 2026 feature review, rally points (28 Nov), Infantry General players (29 Nov),
+# observation v12 (2 Dec: boarding/unloading/aircraft/deploy tasks, make_way, clip ammo) and v13 (4 Dec: the drawn
+# status and links).
+RETAIL_ENGINE_SHA = '459520e737c509b9611ba77e7a1140e7f0aa10ca8e73bd48c530f1a985a7125b'
 MAPS = RETAIL/'maps'
 # Generals Online's handshake: retail shards train a policy deployed on that engine.
 DEPLOYMENT_CATALOG = rc.ROOT/'replay-runtime/action-catalog.json'
