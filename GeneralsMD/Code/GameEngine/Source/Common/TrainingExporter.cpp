@@ -47,6 +47,7 @@
 #include "GameLogic/Module/SpecialPowerModule.h"
 #include "GameLogic/Module/SpecialPowerUpdateModule.h"
 #include "GameLogic/Module/HackInternetAIUpdate.h"
+#include "GameLogic/Module/SpecialAbilityUpdate.h"
 #include "Common/SpecialPower.h"
 #include "Common/SpecialPowerType.h"
 #include "Common/GameAudio.h"
@@ -395,6 +396,96 @@ bool poisonedVisibly(const Object *o)
 	return poison && poison->isPoisoned();
 }
 bool burningVisibly(const Object *o) { return o->testStatus(OBJECT_STATUS_AFLAME) ? true : false; }
+
+// v13 (user, 4 Dec 2026), as GameClient: what the screen shows on a unit that the export dropped. Each copies a
+// client draw condition, never the logic state behind it, and goes only on entities the viewer sees.
+struct VisibleStatus {
+	bool disabledIcon, selling, abilityTargeted, stealthed, detected;
+	unsigned abilityTarget, firingAt;
+	VisibleStatus() : disabledIcon(false), selling(false), abilityTargeted(false), stealthed(false), detected(false),
+		abilityTarget(0), firingAt(0) {}
+};
+// Objects something is aiming a drawn ability at (SpecialAbilityUpdate::trainingTargetID), whoever owns either.
+// Sorted; refreshed per sample.
+std::vector<unsigned> drawnAbilityTargets;
+void refreshDrawnAbilityTargets()
+{
+	drawnAbilityTargets.clear();
+	for (Object *o = TheGameLogic->getFirstObject(); o; o = o->getNextObject()) {
+		if (!o->testStatus(OBJECT_STATUS_IS_USING_ABILITY) || o->isEffectivelyDead()) continue;
+		for (BehaviorModule **module = o->getBehaviorModules(); *module; ++module) {
+			SpecialPowerUpdateInterface *power = (*module)->getSpecialPowerUpdateInterface();
+			if (!power || !power->isSpecialAbility()) continue;
+			const ObjectID target = static_cast<SpecialAbilityUpdate *>(power)->trainingTargetID(TRUE);
+			if (target != INVALID_ID) drawnAbilityTargets.push_back(static_cast<unsigned>(target));
+		}
+	}
+	std::sort(drawnAbilityTargets.begin(), drawnAbilityTargets.end());
+}
+// The target of the object's special ability: an owner knows its own order's target from the start; anyone else
+// sees it only while the game draws the link.
+ObjectID abilityTargetOf(Object *o, bool own)
+{
+	for (BehaviorModule **module = o->getBehaviorModules(); *module; ++module) {
+		SpecialPowerUpdateInterface *power = (*module)->getSpecialPowerUpdateInterface();
+		if (!power || !power->isSpecialAbility()) continue;
+		const ObjectID target = static_cast<SpecialAbilityUpdate *>(power)->trainingTargetID(own ? FALSE : TRUE);
+		if (target != INVALID_ID) return target;
+	}
+	return INVALID_ID;
+}
+// Whom a unit is shooting at while it visibly fires (the shot runs from it to the victim); a garrison's is its
+// firing occupant's.
+ObjectID firingAtOf(Object *o, unsigned frame, bool occupants)
+{
+	if (firingVisibly(o, frame, false)) {
+		AIUpdateInterface *ai = o->getAIUpdateInterface();
+		if (ai && ai->getCurrentVictimID() != INVALID_ID) return ai->getCurrentVictimID();
+	}
+	if (occupants) {
+		ContainModuleInterface *contain = o->getContain();
+		const ContainedItemsList *items = contain ? contain->getContainedItemsList() : nullptr;
+		if (items)
+			for (ContainedItemsList::const_iterator it = items->begin(); it != items->end(); ++it) {
+				const ObjectID victim = firingAtOf(*it, frame, false);
+				if (victim != INVALID_ID) return victim;
+			}
+	}
+	return INVALID_ID;
+}
+// A link is exported only to an entity the viewer has: its own or one it sees now.
+unsigned seenTarget(ObjectID id, const Player *viewer)
+{
+	if (id == INVALID_ID) return 0;
+	Object *target = TheGameLogic->findObjectByID(id);
+	if (!target || target->isEffectivelyDead() || target->isDestroyed() || !retainedEntity(target)) return 0;
+	if (target->getControllingPlayer() != viewer && !TrainingObjectVisibleTo(target, viewer->getPlayerIndex())) return 0;
+	return static_cast<unsigned>(id);
+}
+VisibleStatus visibleStatus(Object *o, const Player *viewer, unsigned frame)
+{
+	VisibleStatus result;
+	const bool own = o->getControllingPlayer() == viewer;
+	// Drawable::drawDisabled: one lightning icon, the same for each of these (the type is not shown).
+	result.disabledIcon = o->isDisabledByType(DISABLED_HACKED) || o->isDisabledByType(DISABLED_PARALYZED)
+		|| o->isDisabledByType(DISABLED_EMP) || o->isDisabledByType(DISABLED_SUBDUED)
+		|| o->isDisabledByType(DISABLED_UNDERPOWERED);
+	// A sold building's scaffold comes down (BuildAssistant::sellObject).
+	result.selling = o->testStatus(OBJECT_STATUS_SOLD) ? true : false;
+	result.abilityTargeted = std::binary_search(drawnAbilityTargets.begin(), drawnAbilityTargets.end(),
+		static_cast<unsigned>(o->getID()));
+	// Stealth as drawn for the viewer: its own stealthed units see-through, a detected one with the overlay.
+	StealthUpdate *stealth = o->getStealth();
+	if (stealth) {
+		const StealthLookType look = stealth->getStealthLookForPlayer(viewer);
+		result.detected = look == STEALTHLOOK_VISIBLE_DETECTED || look == STEALTHLOOK_VISIBLE_FRIENDLY_DETECTED;
+		result.stealthed = result.detected || look == STEALTHLOOK_VISIBLE_FRIENDLY;
+	}
+	result.abilityTarget = seenTarget(abilityTargetOf(o, own), viewer);
+	// Own units already carry their victim (task combat_target).
+	if (!own) result.firingAt = seenTarget(firingAtOf(o, frame, true), viewer);
+	return result;
+}
 
 // Special-power launch sounds (SpecialPowerModule::aboutToDoSpecialPower): the sound at the
 // launcher, the sound at the target, and EVA's superweapon announcement. Each is heard by the
@@ -764,11 +855,11 @@ Json observationPolicy()
 	for (int p = 0; p < ThePlayerList->getPlayerCount(); ++p)
 		if (ThePlayerList->getNthPlayer(p)->isPlayableSide()) playable.push(I(p));
 	Json result = Json::object();
-	result.set("version", I(12));
+	result.set("version", I(13));
 	result.set("excluded_templates", excluded);
 	// v11: excluded entity templates that appear, visible-now only, in the observation's effects list.
 	result.set("effect_templates", effects);
-	result.set("current_perception", S("effects (projectiles, ground hazards) owned or visible now; entity firing/poisoned/burning on own and visible units, false on fog ghosts; public superweapon timers; special-power sound cues audible to the player for 5 s, positioned only where the player has vision"));
+	result.set("current_perception", S("effects (projectiles, ground hazards) owned or visible now; entity firing/poisoned/burning and the drawn status (disabled icon, selling, ability flash/stream on it, stealth look, drawn ability link, victim while visibly firing) on own and visible units, false on fog ghosts; public superweapon timers; special-power sound cues audible to the player for 5 s, positioned only where the player has vision"));
 	result.set("visible_only_templates", visibleOnly);
 	// These templates are omitted unless a playable side controls the object.
 	result.set("neutral_excluded_templates", neutralExcluded);
@@ -1016,6 +1107,7 @@ struct DirectSighting {
 	int supplyBoxes;
 	EntityArms arms;
 	bool firing, poisoned, burning, capturable;
+	VisibleStatus status;
 	const ThingTemplate *typeTemplate;
 	DirectSighting() : id(0), visible(false), persistent(true), lastSeen(0), owner(-1), health(0), maximumHealth(0),
 		velocityX(0), velocityY(0), facing(0), veterancy(0), supplyBoxes(0), firing(false), poisoned(false), burning(false),
@@ -1087,14 +1179,23 @@ void refreshDirectSighting(DirectSighting &result, Object *object, unsigned fram
 	result.poisoned = poisonedVisibly(object);
 	result.burning = burningVisibly(object);
 	result.capturable = capturableBy(object, viewer);
+	result.status = visibleStatus(object, viewer, frame);
 	result.visible = true;
+}
+
+void directVisibleStatus(DirectOutput &out, DirectCursor &fields, const VisibleStatus &status)
+{
+	out.put(fields, status.disabledIcon); out.put(fields, status.selling); out.put(fields, status.abilityTargeted);
+	out.put(fields, status.stealthed); out.put(fields, status.detected);
+	out.put(fields, status.abilityTarget); out.put(fields, status.firingAt);
 }
 
 void writeDirectSighting(DirectOutput &out, DirectCursor &parent, const DirectSighting &entity)
 {
 	static const char *const sightingFields[] = {"id", "type", "owner", "position", "health", "max_health",
 		"last_seen_frame", "visible", "own", "velocity_x", "velocity_y", "facing", "veterancy", "supply_boxes",
-		"weapons", "armor", "firing", "poisoned", "burning", "capturable"};
+		"weapons", "armor", "firing", "poisoned", "burning", "capturable", "disabled_icon", "selling",
+		"ability_targeted", "stealthed", "detected", "ability_target", "firing_at"};
 	DirectCursor fields = out.object(parent, FIELDS(sightingFields));
 	out.put(fields, entity.id); out.put(fields, entity.type); out.put(fields, entity.owner);
 	out.point(fields, &entity.position); out.put(fields, entity.health); out.put(fields, entity.maximumHealth);
@@ -1109,6 +1210,8 @@ void writeDirectSighting(DirectOutput &out, DirectCursor &parent, const DirectSi
 	out.put(fields, entity.visible && entity.firing); out.put(fields, entity.visible && entity.poisoned);
 	out.put(fields, entity.visible && entity.burning);
 	out.put(fields, entity.visible && entity.capturable);
+	// A fog ghost shows none of the drawn status either.
+	directVisibleStatus(out, fields, entity.visible ? entity.status : VisibleStatus());
 	fields.finish();
 }
 
@@ -1141,14 +1244,15 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 	const bool hasBuilder = builder && builder->getControllingPlayer() == owner;
 	const char *names[] = {"id", "type", "owner", "position", "health", "max_health", "last_seen_frame", "visible", "own",
 		"velocity_x", "velocity_y", "facing", "veterancy", "supply_boxes", "weapons", "armor",
-		"firing", "poisoned", "burning", "capturable", "weapon_bonus",
+		"firing", "poisoned", "burning", "capturable", "disabled_icon", "selling", "ability_targeted", "stealthed",
+		"detected", "ability_target", "firing_at", "weapon_bonus",
 		"task", "radius", "has_weapon", "weapon_cooldown_ticks", "ammo", "clip_size", "ticks_since_damage",
 		"can_attack", "has_atk_move_cmd", "can_attack_move", "dock_targets", "resume_targets",
 		"construction_percent", "ai_state", "production_queue", "buildable_templates", "trainable_templates",
 		"commands", "command_cooldowns", "command_targets", "enter_targets", "container_id", "occupants", "capacity",
 		"upgrades", "can_guard", "repair_targets", "repair_depots", "has_rally", "rally_point", "builder_id", "builder_id"};
-	names[51] = hasProducer ? "producer_id" : "builder_id";
-	const size_t count = 51 + (hasProducer ? 1 : 0) + (hasBuilder ? 1 : 0);
+	names[58] = hasProducer ? "producer_id" : "builder_id";
+	const size_t count = 58 + (hasProducer ? 1 : 0) + (hasBuilder ? 1 : 0);
 	DirectCursor fields = out.writer.object(out.buffer, parent.next(), names, count);
 	out.put(fields, static_cast<unsigned>(object->getID())); out.put(fields, object->getTemplate()->getName().str());
 	out.put(fields, owner ? static_cast<int>(owner->getPlayerIndex()) : -1);
@@ -1166,6 +1270,7 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 	out.put(fields, firingVisibly(object, frame, true)); out.put(fields, poisonedVisibly(object));
 	out.put(fields, burningVisibly(object));
 	out.put(fields, capturableBy(object, owner));
+	directVisibleStatus(out, fields, visibleStatus(object, owner, frame));
 	DirectCursor bonus = out.array(fields, 3);
 	out.put(bonus, arms.damage); out.put(bonus, arms.range); out.put(bonus, arms.rate);
 	const CommandSet *set = commandSetFor(object, lookups);
@@ -1297,6 +1402,7 @@ void observeObjects(Player *player, unsigned frame, DirectOutput *out, DirectCur
 	const int index = static_cast<int>(player->getPlayerIndex());
 	Sightings &memory = directSightings[index];
 	for (size_t m = 0; m < memory.size(); ++m) memory[m].visible = false;
+	refreshDrawnAbilityTargets();
 	for (Object *object = TheGameLogic->getFirstObject(); object; object = object->getNextObject()) {
 		if (!retainedEntity(object) || object->isEffectivelyDead() || object->isDestroyed()) continue;
 		const unsigned id = static_cast<unsigned>(object->getID());
@@ -1501,7 +1607,7 @@ void directObservation(Player *player, unsigned frame, DirectBuffer &buffer)
 	}
 	for (size_t c = 0; c < cells.size(); ++c)
 		out.put(visibility, static_cast<int>(ThePartitionManager->getShroudStatusForPlayer(index, cells[c].first, cells[c].second)));
-	out.put(root, 12);
+	out.put(root, 13);
 	directContext(out, root, submissions[index], player, frame);
 	directContext(out, root, Json(), player, frame);
 	// After every entity this observation wrote: their template ids are now in the catalogue.
