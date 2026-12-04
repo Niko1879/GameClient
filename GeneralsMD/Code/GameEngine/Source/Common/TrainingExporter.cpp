@@ -94,9 +94,6 @@ Json pendingHeader;
 // metadata and sighting-memory updates but omit the observation ("light").
 // Command rows and each player's first row always carry an observation.
 bool scheduledQuietCapture = false;
-// -trainingPrivileged (3 Dec 2026): each exported observation also carries "privileged", every enemy player's state
-// and all their objects without fog, for the full-state critic. Training only: never a policy input.
-bool privilegedExport = false;
 struct QuietDirective {
 	bool current;                  // until a command row, or the last of `frames` has passed
 	std::vector<unsigned> frames;  // quiet frames, from the request on, that need one
@@ -1063,9 +1060,7 @@ static bool capturableBy(const Object *object, const Player *viewer)
 	return relation == ENEMIES || (object->isKindOf(KINDOF_CAPTURABLE) && relation != ALLIES);
 }
 
-// `arms`: the weapon/armour ids, which register templates in the shared stats catalogue (and so in later
-// template_stats). The privileged critic block passes false: it must leave the policy's stream unchanged.
-void refreshDirectSighting(DirectSighting &result, Object *object, unsigned frame, const Player *viewer, bool arms = true)
+void refreshDirectSighting(DirectSighting &result, Object *object, unsigned frame, const Player *viewer)
 {
 	result.id = static_cast<unsigned>(object->getID());
 	result.lastSeen = frame;
@@ -1087,11 +1082,7 @@ void refreshDirectSighting(DirectSighting &result, Object *object, unsigned fram
 	result.facing = object->getOrientation();
 	result.veterancy = static_cast<int>(object->getVeterancyLevel());
 	result.supplyBoxes = supplyBoxes(object);
-	if (arms) result.arms = entityArms(object, false);
-	else {
-		for (int s = 0; s < WEAPONSLOT_COUNT; ++s) result.arms.weapons[s] = -1;
-		result.arms.armor = -1;
-	}
+	result.arms = entityArms(object, false);
 	result.firing = firingVisibly(object, frame, true);
 	result.poisoned = poisonedVisibly(object);
 	result.burning = burningVisibly(object);
@@ -1140,10 +1131,7 @@ Bool canResumeConstruction(Object *actor, Object *target)
 	return TheActionManager->canResumeConstructionOf(actor, target, CMD_FROM_PLAYER);
 }
 
-// registerArms false: no weapon/armour ids (-1, bonus 1), so the shared stats catalogue (template_stats) is untouched
-// (an enemy's objects in the critic's opponent observation).
-void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsigned frame, ObservationLookups &lookups,
-	bool registerArms = true)
+void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsigned frame, ObservationLookups &lookups)
 {
 	Player *owner = object->getControllingPlayer();
 	BodyModuleInterface *body = object->getBodyModule();
@@ -1171,9 +1159,7 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 	out.put(fields, velocity.x); out.put(fields, velocity.y);
 	out.put(fields, object->getOrientation()); out.put(fields, static_cast<int>(object->getVeterancyLevel()));
 	out.put(fields, supplyBoxes(object));
-	EntityArms arms;
-	if (registerArms) arms = entityArms(object, true);
-	else { for (int w = 0; w < WEAPONSLOT_COUNT; ++w) arms.weapons[w] = -1; arms.armor = -1; arms.damage = arms.range = arms.rate = 1; }
+	const EntityArms arms = entityArms(object, true);
 	DirectCursor weaponList = out.array(fields, WEAPONSLOT_COUNT);
 	for (int s = 0; s < WEAPONSLOT_COUNT; ++s) out.put(weaponList, arms.weapons[s]);
 	out.put(fields, arms.armor);
@@ -1452,13 +1438,19 @@ void directPerception(DirectOutput &out, DirectCursor &root, Player *player, uns
 	cues.finish();
 }
 
-// The player block of an observation (sciences, purchasable sciences and upgrades from lookups.player).
-void directPlayerState(DirectOutput &out, DirectCursor &root, Player *player, ObservationLookups &lookups)
+void directObservation(Player *player, unsigned frame, DirectBuffer &buffer)
 {
+	DirectOutput out(*binaryWriter, buffer);
+	out.writer.begin(buffer);
+	static const char *const rootFields[] = {"player", "own_entities", "known_nonowned_entities", "visibility_grid",
+		"observation_policy_version", "last_submission", "last_validation", "template_stats",
+		"effects", "superweapons", "audio_cues"};
+	DirectCursor root = out.writer.object(buffer, 0, FIELDS(rootFields));
+	const int index = static_cast<int>(player->getPlayerIndex());
 	static const char *const playerFields[] = {"index", "faction", "cash", "power_production", "power_consumption", "radar", "rank",
 		"skill_points", "rank_progress", "science_points", "dead", "sciences", "purchasable_sciences", "upgrades"};
 	DirectCursor state = out.object(root, FIELDS(playerFields));
-	out.put(state, static_cast<int>(player->getPlayerIndex())); out.put(state, player->getPlayerTemplate()->getName().str());
+	out.put(state, index); out.put(state, player->getPlayerTemplate()->getName().str());
 	out.put(state, player->getMoney()->countMoney()); out.put(state, player->getEnergy()->getProduction());
 	out.put(state, player->getEnergy()->getConsumption()); out.put(state, player->hasRadar() ? true : false);
 	out.put(state, player->getRankLevel()); out.put(state, player->getSkillPoints());
@@ -1471,20 +1463,17 @@ void directPlayerState(DirectOutput &out, DirectCursor &root, Player *player, Ob
 		out.put(state, progress < 0.0f ? 0.0f : progress < 1.0f ? progress : 0.999999f);
 	}
 	out.put(state, player->getSciencePurchasePoints()); out.put(state, player->isPlayerDead() ? true : false);
+	ObservationLookups &lookups = observationLookups;
 	training_commands::playerCommands(player, lookups.player);
 	out.names(state, lookups.player.sciences);
 	out.names(state, lookups.player.purchasableSciences);
 	out.names(state, lookups.player.upgrades);
 	state.finish();
-}
-
-// The docks and command targets this player can use: live, and owned or visible to it.
-void directLookups(Player *player, ObservationLookups &lookups)
-{
-	const int index = static_cast<int>(player->getPlayerIndex());
 	lookups.commandSets.clear(); lookups.docks.clear(); lookups.commandTargets.clear();
+	size_t owned = 0;
 	for (Object *target = TheGameLogic->getFirstObject(); target; target = target->getNextObject()) {
 		if (!retainedEntity(target)) continue;
+		if (!target->isEffectivelyDead() && !target->isDestroyed() && target->getControllingPlayer() == player) ++owned;
 		const bool dock = hasDockInterface(target);
 		// canDock also requires a live, owned or visible target.
 		const bool seen = !target->isEffectivelyDead()
@@ -1492,10 +1481,12 @@ void directLookups(Player *player, ObservationLookups &lookups)
 		if (dock && seen) lookups.docks.push_back(target);
 		if (seen && !target->isDestroyed()) lookups.commandTargets.add(target, dock);
 	}
-}
-
-void directVisibility(DirectOutput &out, DirectCursor &root, int index)
-{
+	DirectCursor own = out.array(root, owned);
+	observeObjects(player, frame, &out, &own, lookups);
+	own.finish();
+	const Sightings &memory = directSightings[index];
+	DirectCursor known = out.array(root, memory.size());
+	for (size_t m = 0; m < memory.size(); ++m) writeDirectSighting(out, known, memory[m]);
 	DirectCursor visibility = out.array(root, gridSize * gridSize);
 	std::vector<std::pair<int, int> > &cells = directScratch.gridCells;
 	if (cells.empty()) { // the map does not change during a game
@@ -1510,92 +1501,12 @@ void directVisibility(DirectOutput &out, DirectCursor &root, int index)
 	}
 	for (size_t c = 0; c < cells.size(); ++c)
 		out.put(visibility, static_cast<int>(ThePartitionManager->getShroudStatusForPlayer(index, cells[c].first, cells[c].second)));
-}
-
-// -trainingPrivileged: the critic's input (AlphaStar's route, user 4 Dec 2026): every enemy player's own observation
-// at this frame, written as an observation is (its player block, all its own objects in full detail, its visibility,
-// context and current perception), except that what it knows of others is what it can see now: no sighting memory,
-// so nothing is kept between frames and no player's own stream changes. Its objects carry no weapon/armour ids (-1):
-// the stats catalogue (template_stats) stays as without it. Training only, never a policy input.
-void directOpponents(DirectOutput &out, DirectCursor &root, Player *player, unsigned frame)
-{
-	std::vector<Player *> enemies;
-	for (int i = 0; i < ThePlayerList->getPlayerCount(); ++i) {
-		Player *p = ThePlayerList->getNthPlayer(i);
-		if (!p || p == player || !p->isPlayableSide() || !p->getPlayerTemplate()) continue;
-		if (!strcmp(p->getPlayerTemplate()->getName().str(), "FactionObserver")) continue;
-		if (player->getRelationship(p->getDefaultTeam()) != ENEMIES) continue;
-		enemies.push_back(p);
-	}
-	static const char *const viewFields[] = {"player", "own_entities", "known_nonowned_entities", "visibility_grid",
-		"observation_policy_version", "last_submission", "last_validation", "effects", "superweapons", "audio_cues"};
-	static std::vector<Object *> owned, seen;
-	DirectSighting sighting;
-	ObservationLookups &lookups = observationLookups;
-	DirectCursor list = out.array(root, enemies.size());
-	for (size_t e = 0; e < enemies.size(); ++e) {
-		Player *enemy = enemies[e];
-		const int index = static_cast<int>(enemy->getPlayerIndex());
-		DirectCursor view = out.object(list, FIELDS(viewFields));
-		directPlayerState(out, view, enemy, lookups);
-		directLookups(enemy, lookups);
-		owned.clear(); seen.clear();
-		for (Object *o = TheGameLogic->getFirstObject(); o; o = o->getNextObject()) {
-			if (!retainedEntity(o) || o->isEffectivelyDead() || o->isDestroyed()) continue;
-			if (o->getControllingPlayer() == enemy) owned.push_back(o);
-			else if (TrainingObjectVisibleTo(o, index)) seen.push_back(o);
-		}
-		DirectCursor own = out.array(view, owned.size());
-		for (size_t k = 0; k < owned.size(); ++k) directEntity(out, own, owned[k], frame, lookups, false);
-		own.finish();
-		DirectCursor known = out.array(view, seen.size());
-		for (size_t j = 0; j < seen.size(); ++j) {
-			refreshDirectSighting(sighting, seen[j], frame, enemy, false);
-			writeDirectSighting(out, known, sighting);
-		}
-		known.finish();
-		directVisibility(out, view, index);
-		out.put(view, 12);
-		directContext(out, view, submissions[index], enemy, frame);
-		directContext(out, view, Json(), enemy, frame);
-		directPerception(out, view, enemy, frame);
-		view.finish();
-	}
-	list.finish();
-}
-
-void directObservation(Player *player, unsigned frame, DirectBuffer &buffer)
-{
-	DirectOutput out(*binaryWriter, buffer);
-	out.writer.begin(buffer);
-	static const char *const rootFields[] = {"player", "own_entities", "known_nonowned_entities", "visibility_grid",
-		"observation_policy_version", "last_submission", "last_validation", "template_stats",
-		"effects", "superweapons", "audio_cues", "privileged"};
-	// The last field, "privileged", only with -trainingPrivileged.
-	DirectCursor root = out.writer.object(buffer, 0, rootFields,
-		sizeof(rootFields) / sizeof(rootFields[0]) - (privilegedExport ? 0 : 1));
-	const int index = static_cast<int>(player->getPlayerIndex());
-	ObservationLookups &lookups = observationLookups;
-	directPlayerState(out, root, player, lookups);
-	directLookups(player, lookups);
-	size_t owned = 0;
-	for (Object *target = TheGameLogic->getFirstObject(); target; target = target->getNextObject())
-		if (retainedEntity(target) && !target->isEffectivelyDead() && !target->isDestroyed()
-			&& target->getControllingPlayer() == player) ++owned;
-	DirectCursor own = out.array(root, owned);
-	observeObjects(player, frame, &out, &own, lookups);
-	own.finish();
-	const Sightings &memory = directSightings[index];
-	DirectCursor known = out.array(root, memory.size());
-	for (size_t m = 0; m < memory.size(); ++m) writeDirectSighting(out, known, memory[m]);
-	directVisibility(out, root, index);
 	out.put(root, 12);
 	directContext(out, root, submissions[index], player, frame);
 	directContext(out, root, Json(), player, frame);
 	// After every entity this observation wrote: their template ids are now in the catalogue.
 	directTemplateStats(out, root, index);
 	directPerception(out, root, player, frame);
-	if (privilegedExport) directOpponents(out, root, player, frame);
 	root.finish();
 }
 
@@ -1839,7 +1750,6 @@ void TrainingObserveCommand(const GameMessage *message, const AIGroup *selection
 void TrainingExporterConfigure(const char *directory) { outputDirectory = directory; }
 void TrainingExporterSetInterval(Int milliseconds) { intervalMilliseconds = milliseconds; }
 void TrainingExporterSetScheduledQuietCapture(Bool scheduled) { scheduledQuietCapture = scheduled ? true : false; }
-void TrainingExporterSetPrivileged(Bool privileged) { privilegedExport = privileged ? true : false; }
 Bool TrainingExporterIsEnabled() { return !outputDirectory.empty(); }
 
 void TrainingExporterBuildResult(const GameMessage *message, const Object *building)
