@@ -318,6 +318,10 @@ def document(db,selected,policy,model):
     # Model rating inputs (generals_policy.rating_inputs), joined per match from every source (match_ratings).
     from match_ratings import player_ratings
     ratings,_=player_ratings()
+    # The critic's labels per match: the ladder listing and the replay rules (critic.winners); event_dataset adds the
+    # engine's decided outcome from each shard episode.
+    from critic import winners
+    outcomes=winners({row['match_key'] for row in selected})
     for row in selected:
         if STOP.exists():raise InterruptedError('Experiment stop requested')
         if row['profile_id'] not in profile_cache:
@@ -334,6 +338,7 @@ def document(db,selected,policy,model):
         factions=match_factions(entry['index']['source']['original_replay'])
         entry['faction_identities']=[list(model.encoder.identity.player_identity(f)) for f in factions] if factions else None
         entry['ratings']=ratings.get(row['match_key'],{})
+        entry['outcome']=outcomes.get(row['match_key'])
         entries.append(entry)
     return dict(schema=1,kind='generals_event_dataset',complete=True,config=policy,deployment=deployment,
         capability_catalog_sha256=next(iter(profile_cache.values()))['capability_catalog_sha256'],entries=entries)

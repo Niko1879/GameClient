@@ -26,6 +26,8 @@ def command_vocabulary(command_catalog):
             'command_info': {name: [info['kind'], info['target']] for name, info in sorted(commands.items())},
             'command_menus': command_catalog['menus'], 'command_shortcuts': command_catalog['shortcuts'],
             'promotions': command_catalog['promotions'], 'upgrades': sorted(command_catalog['upgrades']),
+            # Every science of every faction (4 Dec 2026: the critic reads the opponent's; was China's promotions only).
+            'sciences': sorted(command_catalog['sciences']),
             # Special powers, for v11 launch-sound cues (generals_policy.Encoder._effects).
             'powers': sorted({info['special_power'] for info in commands.values() if info.get('special_power')})}
 
@@ -35,7 +37,7 @@ def default_config(vocabulary, placement_mode='fast'):
               'commands': vocabulary['commands'], 'command_info': vocabulary['command_info'],
               'command_menus': vocabulary['command_menus'], 'command_shortcuts': vocabulary['command_shortcuts'],
               'promotions': vocabulary['promotions'], 'upgrades': vocabulary['upgrades'], 'powers': vocabulary['powers'],
-              'sciences': sorted({name for names in vocabulary['promotions'].values() for name in names}),
+              'sciences': vocabulary['sciences'],
               'architecture': ARCHITECTURE, 'observation_policy_version': OBSERVATION_VERSION,
               # Widths are model-only and never change shard columns; the rest are generals_policy.WIDTHS.
               'embedding': 64, 'map_side': 16, 'map_hidden': 128, 'max_group': 64,

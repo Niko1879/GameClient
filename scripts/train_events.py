@@ -213,6 +213,9 @@ def phase(row):
 # their match, frame and per-head loss terms (reporting only; training is unchanged).
 OUTLIER_NLL = 30.0
 
+# Global gradient-norm clip, applied to the policy's weights and, separately, to the critic's.
+GRADIENT_CLIP = 5
+
 
 def _plain(value, limit=16):
     """A JSON-safe, size-bounded copy of a teacher target for outlier reports."""
@@ -372,7 +375,7 @@ class EventLearner:
         position_errors, wait_sums = [], []  # Validation only.
         norm = None
         with torch.set_grad_enabled(train):
-            encoded, places, encoders, pieces, positions = [], [], [], [], []
+            encoded, places, encoders, pieces, positions, inputs_by_part = [], [], [], [], [], []
             for part in parts:
                 if 'ready' in part:  # Uploaded by StagedUpdates: a GPU-side wait, not a CPU one.
                     torch.cuda.current_stream(model.device).wait_event(part['ready'])
@@ -394,6 +397,7 @@ class EventLearner:
                 encoded.append(out)
                 # Entity positions, read by the movement network's location head (network_alphastar.movement_context).
                 positions.append({'pixels': staged['scatter_pixels'], 'real': staged['real']})
+                inputs_by_part.append(staged)  # The critic reads some of the policy's inputs (critic.OWN_INPUTS).
                 places.append((model.indices(part['lanes']), model.indices(part['steps'])))
             if parts:
                 lane_index, step_index = (torch.cat(values) for values in zip(*places))
@@ -404,7 +408,14 @@ class EventLearner:
             if split is not None:
                 self.states[split] = [(h.detach(), c.detach()) for h, c in state]
             core_values = core.detach() if parts else None
-            for part, (lane, step), (_, keys, summary, spatial), position in zip(parts, places, encoded, positions):
+            # The full-state critic (critic.py): its own loss on detached inputs; nothing reaches the policy's weights.
+            critic_on = bool(model.config.get('critic')) and bool(parts)
+            if critic_on:
+                import critic
+                critic_norms = critic.norms(parts)
+                critic_outputs = []
+            for part, (lane, step), (core_in, keys, summary, spatial), position, policy_inputs in zip(
+                    parts, places, encoded, positions, inputs_by_part):
                 rows, plan = part['rows'], part['plan']
                 rows_core = core_values[lane, step]
                 counts = head_counts(plan)
@@ -429,6 +440,13 @@ class EventLearner:
                     if 'position_errors' in output:
                         position_errors.append((part, *output['position_errors']))
                     wait_sums.append(output['wait_probability'].sum())
+                if critic_on:
+                    critic_loss, probabilities = critic.losses(model, {'core_input': core_in, 'map': spatial}, policy_inputs,
+                                                               plan['staged'], critic_norms)
+                    if train and critic_loss is not None:
+                        # Averaged over ranks, as reduce_gradients sums them.
+                        self.scaler.scale(critic_loss/self.ranks.world).backward()
+                    critic_outputs.append((rows, plan['values']['critic_rows'][0], probabilities))
                 decisions.append(decision.detach())
                 losses_by_part.append(losses.detach())
                 heads_by_part.append({name: value.detach() for name, value in by_head.items()})
@@ -447,8 +465,15 @@ class EventLearner:
                 self.scaler.unscale_(self.optimizer)
                 # Under loss scaling an overflow is expected occasionally: the
                 # scaler skips that step and lowers its scale instead.
-                norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 5, error_if_nonfinite=not self.fp16,
-                                                      foreach=True)
+                # The critic's weights are clipped on their own: one global norm would let critic gradients shrink the
+                # policy's step, and the policy must train exactly as without the critic (critic.py).
+                policy_weights = [p for name, p in model.weights.items() if not name.startswith('critic_')]
+                critic_weights = [p for name, p in model.weights.items() if name.startswith('critic_')]
+                norm = torch.nn.utils.clip_grad_norm_(policy_weights, GRADIENT_CLIP, error_if_nonfinite=not self.fp16, foreach=True)
+                if critic_weights:
+                    critic_norm = torch.nn.utils.clip_grad_norm_(critic_weights, GRADIENT_CLIP, error_if_nonfinite=not self.fp16,
+                                                                 foreach=True)
+                    totals['critic_gradient_norm'] = float(critic_norm)
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
                 self.step_count += 1
@@ -469,6 +494,9 @@ class EventLearner:
             start += len(rows)
             totals['microbatches'] += 1
             totals['entity_pair_work'] += len(rows)*part['entity_count']**2
+        if critic_on:
+            for rows, labelled, probabilities in critic_outputs:
+                critic.count(totals, rows, labelled, probabilities)
         if wait_sums:
             totals['expected_defers'] += float(torch.stack(wait_sums).sum())
         if position_errors:  # One transfer for the whole update.
@@ -675,8 +703,12 @@ def summarize(counts):
     if any(key.startswith('position:') for key in counts):
         positions = {'position_error': {'by_kind': position_summary(counts, 'position'),
                                         'movement_by_order_length': position_summary(counts, 'position_length')}}
-    return {**{k: v for k, v in counts.items() if not k.startswith(('minute:', 'rating:', 'general:', 'position:', 'position_length:'))},
+    from critic import summary as critic_summary
+    critics = critic_summary(counts)
+    return {**{k: v for k, v in counts.items()
+               if not k.startswith(('minute:', 'rating:', 'general:', 'position:', 'position_length:', 'critic:'))},
             'by_minute': by_minute, 'by_rating': by_rating, 'by_general': by_general, **positions,
+            **({'critic': critics} if critics else {}),
             'mean_nll': counts['loss_sum']/max(1, counts['decisions']),
             'decision_accuracy': counts['correct']/max(1, counts['decisions']),
             # Validation: the model's expected wait share next to the humans' (calibration of acting vs waiting).
@@ -992,7 +1024,7 @@ def train(args, ranks=None):
              'event_schedule.py', 'build_placement.py', 'unit_tasks.py', 'event_store.py', 'event_dataset.py', 'replay_events.py',
              'generals_policy.py', 'torch_policy_v3.py', 'torch_training_inputs.py', 'generals_identity.py',
              'nn_numpy.py', 'training_legality.py', 'training_preparation.py', 'tensor_replay_store.py', 'prepared_io.py',
-             'replay_sequences.py', 'replay_actions.py')
+             'replay_sequences.py', 'replay_actions.py', 'critic.py')
     code_hashes = {name: _digest(sources/name) for name in names}
     if previous and previous.get('event_code') != code_hashes:
         raise ValueError('Event training implementation changed; start a separately identified run')

@@ -38,8 +38,7 @@ FEATURE_CODE = (generals_policy.entity_key, generals_policy.initial_home, genera
 FEATURE_CONSTANTS = ('OBSERVATION_VERSION', 'KINDS', 'TARGET_KINDS', 'BUILDER_KINDS', 'GROUP_KINDS', 'SPATIAL_KINDS',
                      'COMMAND_KINDS', 'GUARD_KINDS', 'QUEUE_SLOTS', 'PAIR_FIELDS', 'ENTITY_FEATURES', 'EXTRA_ENTITY_FEATURES', 'ENTITY_UPGRADE_SLOTS',
                      'ENTITY_COMMAND_SLOTS', 'SUPPLY_BOX_SCALE', 'CLIP_SCALE',
-                     'SCALAR_FEATURES', 'MAP_CHANNELS',
-                     'PRIVILEGED_FEATURES', 'PRIVILEGED_SCIENCE_BUCKETS', 'PRIVILEGED_UPGRADE_BUCKETS')
+                     'SCALAR_FEATURES', 'MAP_CHANNELS', 'OPPONENT_FIELDS')
 # The config entries that shape stored rows: vocabularies, the observation version, clocks, target grids and the
 # legality masks. Every other entry (widths, losses, the network, live settings such as snapshot_rate) is model-only
 # and leaves the key alone (user, 12 and 26 Nov: the key follows the data format, not the model).

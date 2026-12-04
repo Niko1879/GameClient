@@ -357,6 +357,9 @@ def prepare_update(spec, rows, pair_budget):
         plan = teacher_plan(spec, encoded, teachers, numeric.shape[1])
         if paced_network(spec.config):
             pace_plan(plan, micro)
+        if spec.config.get('critic'):
+            from critic import plan as critic_plan
+            critic_plan(spec, plan, micro)
         parts.append({'values': values, 'numeric': numeric,
                       'plan': plan,
                       # Sequence training: each row's lane and step in its update (plan §2).
@@ -365,6 +368,10 @@ def prepare_update(spec, rows, pair_budget):
                       'rows': [{'target': row['target'], 'frame': row.get('frame'),
                                 'source_ticks_per_second': row.get('source_ticks_per_second', 60),
                                 'rating': row.get('rating'), 'match_key': row.get('match_key'),
-                                'player': row.get('player'), 'general': acting_general(row)} for row in micro],
+                                'player': row.get('player'), 'general': acting_general(row),
+                                # The critic's label, weight and the rating gap it is reported by (critic.py).
+                                'won': row.get('won'), 'critic_weight': row.get('critic_weight'),
+                                'rating_gap': row.get('rating_gap'), 'end_frame': row.get('end_frame'),
+                                'matchup': row.get('matchup')} for row in micro],
                       'entity_count': numeric.shape[1]})
     return {'rows': len(rows), 'microbatches': parts}
