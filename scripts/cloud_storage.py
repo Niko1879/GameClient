@@ -1,12 +1,18 @@
-"""Stage a cloud bundle in object storage as a few tar parts, then pull them onto the instance.
+"""Stage a cloud bundle in object storage as a few zstd tar parts, then pull them onto the instance.
 
 The home uplink is the slow leg either way; staging ahead means no GPU is billed while shards
 trickle up, and a staged bundle serves any number of instances (user, 17 Nov 2026). The parts
 live in the user's IDrive e2 bucket (rclone remote `r2`, type s3, provider IDrive): `pack`
 writes them locally and the user uploads them with their own rclone.
 
+Parts are tar compressed with zstd level 19 (`.tar.zst`): the shards' ZIP members are deflated one by one,
+and zstd over whole shards still takes them to ~66% (5 Dec 2026, v16), so each pull downloads a third less.
+`pack-shards` packs a list of shards before any bundle exists (shards.json records which part holds which
+shard); a later `pack --bundle` into the same folder then reuses those parts and writes only bundle.tar.zst.
+
   python -B scripts/cloud_storage.py pack --bundle .cache/cloud-bundles/v11-1500 \
       --output .cache/cloud-bundles/v11-1500-parts
+  python -B scripts/cloud_storage.py pack-shards --list names.txt --output .cache/cloud-bundles/v16-parts
 
   python -B scripts/cloud_storage.py pull --source r2:training-data \
       --host root@1.2.3.4 --port 40758 --identity ~/.ssh/vast_ai
@@ -20,17 +26,21 @@ extracted, so a rerun fetches only the rest.
 from __future__ import annotations
 
 import argparse
+from compression.zstd import CompressionParameter
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
-import tempfile
+import tarfile
 
 from cloud_upload import parts, shard_source
 from engine_runtime import disable_power_throttling
 
 RCLONE_VERSION = 'v1.76.0'
 RCLONE = Path.home()/'Downloads/rclone-v1.76.0-windows-amd64/rclone-v1.76.0-windows-amd64/rclone.exe'
+TRAINING_DATA = Path(__file__).resolve().parents[1]/'training-data'
+ZSTD_LEVEL = 19  # 5 Dec 2026, 225 MiB of v16 shards: level 9 0.696 of size, 12 0.690, 19 0.659 (~18 MiB/s on 16 threads)
 
 
 def run(command, **kwargs):
@@ -40,16 +50,52 @@ def run(command, **kwargs):
         raise SystemExit(f'Failed ({process.returncode}): {" ".join(map(str, command[:3]))}')
 
 
-def tar(directory, names, output):
-    with tempfile.NamedTemporaryFile('w', suffix='.txt', delete=False, encoding='utf-8', newline='\n') as stream:
-        stream.write('\n'.join(names)+'\n')
-        listing = Path(stream.name)
-    partial = output.with_suffix('.partial')
-    try:
-        run(['tar', '-C', str(directory), '-cf', str(partial), '-T', str(listing)])
-        partial.replace(output)  # Only whole parts get a final name, so an upload never takes half of one.
-    finally:
-        listing.unlink()
+def tar(directory, names, output, workers):
+    partial = output.with_name(output.name+'.partial')
+    options = {CompressionParameter.compression_level: ZSTD_LEVEL, CompressionParameter.nb_workers: workers}
+    with tarfile.open(partial, 'w:zst', options=options, format=tarfile.PAX_FORMAT) as stream:
+        for name in names:
+            stream.add(directory/name, arcname=name, recursive=False)
+    partial.replace(output)  # Only whole parts get a final name, so an upload never takes half of one.
+
+
+def group_shards(source, names, part_gib):
+    groups, group, size = [], [], 0
+    for name in sorted(names):
+        group.append(name)
+        size += (source/name).stat().st_size
+        if size >= part_gib*2**30:
+            groups.append(group); group, size = [], 0
+    if group:
+        groups.append(group)
+    return {f'shards-{i:03}.tar.zst': names for i, names in enumerate(groups)}
+
+
+def write_parts(source, layout, output, workers):
+    for ordinal, (name, names) in enumerate(layout.items(), 1):
+        if not (output/name).exists():  # Rerun to resume after an interruption.
+            tar(source, names, output/name, workers)
+        print(json.dumps({'part': name, 'done': ordinal, 'total': len(layout)}), flush=True)
+
+
+def pack_shards(args):
+    """Shard parts only, from a list of file names in training-data/; shards.json maps part -> shards."""
+    source = Path(args.source)
+    output = Path(args.output)
+    output.mkdir(parents=True, exist_ok=True)
+    names = Path(args.list).read_text(encoding='utf-8').split()
+    layout_path = output/'shards.json'
+    if layout_path.exists():
+        layout = json.loads(layout_path.read_text(encoding='utf-8'))
+        if sorted(n for group in layout.values() for n in group) != sorted(names):
+            raise SystemExit(f'{layout_path} was packed from a different list')
+    else:
+        missing = [name for name in names if not (source/name).is_file()]
+        if missing:
+            raise SystemExit(f'{len(missing)} shards missing from {source}, e.g. {missing[:3]}')
+        layout = group_shards(source, names, args.part_gib)
+        layout_path.write_text(json.dumps(layout), encoding='utf-8', newline='\n')
+    write_parts(source, layout, output, args.workers)
 
 
 def pack(args):
@@ -59,20 +105,23 @@ def pack(args):
     output.mkdir(parents=True, exist_ok=True)
     manifest, *_ = parts(bundle, 1)
     doc = json.loads((bundle/'data/dataset.json').read_text(encoding='utf-8'))
-    groups, group, size = [], [], 0
-    for path in sorted(e['path'] for e in doc['entries']):
-        group.append(path)
-        size += (source/path).stat().st_size
-        if size >= args.part_gib*2**30:
-            groups.append(group); group, size = [], 0
-    if group:
-        groups.append(group)
-    jobs = [('bundle.tar', bundle, manifest)]+[(f'shards-{i:03}.tar', source, names) for i, names in enumerate(groups)]
-    for ordinal, (name, directory, names) in enumerate(jobs, 1):
-        if not (output/name).exists():  # Rerun to resume after an interruption.
-            tar(directory, names, output/name)
-        print(json.dumps({'part': name, 'done': ordinal, 'total': len(jobs)}), flush=True)
-    (output/'parts.txt').write_text(''.join(name+'\n' for name, *_ in jobs), encoding='utf-8', newline='\n')
+    wanted = {e['path'] for e in doc['entries']}
+    layout_path = output/'shards.json'
+    if layout_path.exists():
+        # Parts from pack-shards, possibly already uploaded and deleted here: they must hold every shard the
+        # bundle names, and only bundle.tar.zst is written.
+        layout = json.loads(layout_path.read_text(encoding='utf-8'))
+        missing = wanted-{n for group in layout.values() for n in group}
+        if missing:
+            raise SystemExit(f'{len(missing)} bundle shards are in no part of {output}, e.g. {sorted(missing)[:3]}')
+    else:
+        layout = group_shards(source, wanted, args.part_gib)
+        layout_path.write_text(json.dumps(layout), encoding='utf-8', newline='\n')
+        write_parts(source, layout, output, args.workers)
+    if not (output/'bundle.tar.zst').exists():
+        tar(bundle, manifest, output/'bundle.tar.zst', args.workers)
+    names = ['bundle.tar.zst', *layout]
+    (output/'parts.txt').write_text(''.join(name+'\n' for name in names), encoding='utf-8', newline='\n')
 
 
 def remote_section(rclone, name):
@@ -96,7 +145,7 @@ def pull(args):
     remote_name, _, folder = args.source.partition(':')
     names = subprocess.run([str(args.rclone), 'lsf', '--files-only', args.source], capture_output=True, text=True,
                            check=True).stdout.split()
-    tars = [name for name in names if name.endswith('.tar')]
+    tars = [name for name in names if name.endswith('.tar.zst')]
     expected = subprocess.run([str(args.rclone), 'cat', args.source.rstrip('/')+'/parts.txt'], capture_output=True,
                               text=True, check=True).stdout.split()
     if sorted(tars) != sorted(expected):
@@ -109,22 +158,24 @@ def pull(args):
                f'grep " rclone-{RCLONE_VERSION}-linux-amd64.zip$" SUMS | sha256sum -c -; '
                f'python3 -m zipfile -e rclone-{RCLONE_VERSION}-linux-amd64.zip x; '
                f'mv x/*/rclone rclone && chmod 700 rclone && rm -rf x SUMS *.zip; cd ..; fi; '
+               f'command -v zstd >/dev/null || {{ apt-get install -y -qq zstd || {{ apt-get update -qq && apt-get install -y -qq zstd; }}; }} >/dev/null; '
                f'umask 077; cat > .rclone/rclone.conf')
     result = subprocess.run(ssh+[install], input=remote_section(args.rclone, remote_name).encode())
     if result.returncode:
         raise SystemExit('Installing rclone on the instance failed')
     source = shlex.quote(args.source.rstrip('/'))
     def fetch(name):
-        target = '.' if name == 'bundle.tar' else 'data'
+        target = '.' if name == 'bundle.tar.zst' else 'data'
         done = shlex.quote(f'.pull-done/{name}')
         return (f'[ -e {done} ] || {{ "$HOME/.rclone/rclone" --config "$HOME/.rclone/rclone.conf" cat {source}/{shlex.quote(name)} '
-                f'| tar --no-same-owner -xf - -C {target} && touch {done}; }}')
-    rest = ' '.join(shlex.quote(fetch(name)) for name in sorted(tars) if name != 'bundle.tar')
-    script = (f'set -euo pipefail; mkdir -p {remote}/data {remote}/.pull-done; cd {remote}; {fetch("bundle.tar")}; '
+                f'| zstd -dc | tar --no-same-owner -xf - -C {target} && touch {done}; }}')
+    rest = ' '.join(shlex.quote(fetch(name)) for name in sorted(tars) if name != 'bundle.tar.zst')
+    script = (f'set -euo pipefail; mkdir -p {remote}/data {remote}/.pull-done; cd {remote}; {fetch("bundle.tar.zst")}; '
               f'printf "%s\\0" {rest} | xargs -0 -P {args.streams} -I{{}} bash -o pipefail -c {{}}; '
               f'chmod +x *.sh; echo "parts done: $(ls .pull-done | wc -l)"')
     try:
-        result = subprocess.run(ssh+[script])
+        # Scripts go over stdin: as an ssh argument from Windows, command-line quoting broke them (5 Dec 2026).
+        result = subprocess.run(ssh+['bash -s'], input=script.encode())
     finally:
         # The bucket key never stays on a rented machine, also when the pull fails.
         subprocess.run(ssh+['rm -f .rclone/rclone.conf'])
@@ -136,7 +187,7 @@ def pull(args):
              'lines = "".join(e["archive_sha256"]+"  "+e["path"]+"\\n" for e in d["entries"]); '
              'sys.exit(subprocess.run(["sha256sum", "-c", "--quiet", "-"], input=lines.encode(), cwd="data").returncode '
              'or print(json.dumps({"verified": len(d["entries"])})))')
-    if subprocess.run(ssh+[f'cd {remote} && python3 -c {shlex.quote(check)}']).returncode:
+    if subprocess.run(ssh+[f'cd {remote} && python3 -'], input=check.encode()).returncode:
         raise SystemExit('Shard verification failed on the instance')
 
 
@@ -147,6 +198,13 @@ def main():
     packer.add_argument('--bundle', required=True)
     packer.add_argument('--output', required=True)
     packer.add_argument('--part-gib', type=float, default=4.0)
+    packer.add_argument('--workers', type=int, default=os.cpu_count()//2, help='zstd threads')
+    shard_packer = commands.add_parser('pack-shards')
+    shard_packer.add_argument('--list', required=True, help='Shard file names, one per line')
+    shard_packer.add_argument('--source', type=Path, default=TRAINING_DATA)
+    shard_packer.add_argument('--output', required=True)
+    shard_packer.add_argument('--part-gib', type=float, default=4.0)
+    shard_packer.add_argument('--workers', type=int, default=os.cpu_count()//2, help='zstd threads')
     puller = commands.add_parser('pull')
     puller.add_argument('--source', required=True, help='rclone path of the parts, e.g. r2:training-data')
     puller.add_argument('--rclone', type=Path, default=RCLONE, help='The verified local rclone.exe')
@@ -157,7 +215,7 @@ def main():
     puller.add_argument('--streams', type=int, default=8)
     args = parser.parse_args()
     disable_power_throttling()
-    (pack if args.command == 'pack' else pull)(args)
+    {'pack': pack, 'pack-shards': pack_shards, 'pull': pull}[args.command](args)
 
 
 if __name__ == '__main__':

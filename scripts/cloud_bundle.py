@@ -173,6 +173,11 @@ def main():
     doc, key = experiment.selection(args)
     # Repeat-order cleaning is the default (user, 30 Nov: clean 22-12 over plain at 10k); '{"order_cleaning": false}' opts out.
     doc['config'] = {'order_cleaning': True, **doc['config'], **widths}
+    # replay-runtime/policy.json still carries the hand-set argument_loss_weights of 30 Oct, and the config comes from
+    # it: every head weighs 1 unless a run asks for weights in --widths (user, 1 Dec 2026; the v16 bundle of 5 Dec
+    # had silently kept the old weights).
+    if 'argument_loss_weights' not in widths:
+        doc['config'].pop('argument_loss_weights', None)
     from generals_policy import NeuralPolicy
     parameters = sum(value.data.size for value in NeuralPolicy(doc['config'], args.seed).parameters.values())
     experiment.save(output/'data/dataset.json', doc)
