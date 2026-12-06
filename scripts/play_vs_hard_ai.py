@@ -1,23 +1,31 @@
-"""Hard AI benchmark: one checkpoint against Hard AI, a fixed 96-game set (RL milestone 1's yardstick, 6 Dec 2026).
+"""One checkpoint against the skirmish AI: the fixed 96-game benchmark (RL milestone 1's yardstick, 6 Dec 2026), or
+RL training games (--training).
 
-The set: every one of the 12 AI generals (named per game: the engine's 'random' always gives Superweapon General)
-x 2 maps x both start positions x 2 seeds. Hard AI runs the --scripts SkirmishScripts.scb (default: the user's fixed
-scripts in the repo root), copied into this run's own runtime (the shipped file is hard-linked to many runtimes and
-is never touched).
---mod DIR plays a script AI mod instead (e.g. the repo root's 'advanced AI'): DIR/INI/** is copied over the run
-runtime's Data/INI (loose files override the .big archives) and DIR/SkirmishScripts.scb replaces the scripts. Its INIs
-change rules for both sides, not only the AI.
+The benchmark: every one of the 12 AI generals (named per game: the engine's 'random' always gives Superweapon
+General) x 2 maps x both start positions x 2 seeds, ordered so any prefix is balanced. Training games (--training
+START) cycle the same generals, maps and sides on fresh seeds: game i has seed 3,000,000+i and synthetic match ID
+pgo:9,100,000,000+i, so each collection of an RL run takes its own range of i.
+Hard AI runs the --scripts SkirmishScripts.scb (default: the user's fixed scripts in the repo root), copied into this
+run's own runtime (the shipped file is hard-linked to many runtimes and is never touched).
+--mod DIR plays a script AI mod instead (e.g. the repo root's 'advanced AI/community-patch-port'): DIR/INI/** is
+copied over the run runtime's Data/INI (loose files override the .big archives) and DIR/SkirmishScripts.scb replaces
+the scripts. Its INIs change rules for both sides, not only the AI.
 
-A game that reaches the time limit is decided by the hand critic (.cache/rl/critic.json, critic.py's per-minute-band
-logistic on value_metrics' differences): the replay is played back headless with -exportStats on the same runtime and
-the critic's win probability at the last 10 s snapshot picks the winner (p >= 0.5: ours). results.json keeps the
-engine outcome, the critic's probability and the verdict.
+After a game, a post-game job (--workers at once) plays its replay back headless with -exportStats on the same
+runtime and runs the hand critic (rl_critic.py) on every 10 s snapshot: a time-limit game's verdict is the critic's
+last p (>= 0.5: ours). With --export the job also exports the replay to training rows (the converter's capture, AI
+slots allowed, the mod's types aliased as live play does) into OUTPUT/shards, for RL (rl_vs_ai.py). Each game's
+post.json keeps the critic series; results.json keeps the engine outcome, the critic's last p and the verdict.
+
+Games run on a local inference server, or on --inference-address servers (a rented GPU through an SSH tunnel;
+GENERALS_INFERENCE_KEY set by the caller), dealt out by slot.
 
 Rerun to continue: finished games are kept. Refuses to start a game below 3 GiB available, stops below 1 GiB.
+OUTPUT/DRAIN: start no more games, finish the running ones. OUTPUT/DONE is written when everything has finished.
 
   python -B scripts/play_vs_hard_ai.py --checkpoint X.npz --output DIR [--parallel 24] [--rating-input]
   python -B scripts/play_vs_hard_ai.py parallel FILE N   (set a running collector's game count; see --parallel-file)
-  python -B scripts/play_vs_hard_ai.py judge GAME_DIR CRITIC   (internal: one time-limit game's stats + critic)
+  python -B scripts/play_vs_hard_ai.py post GAME_DIR CRITIC   (internal: one game's post-game job)
 """
 import argparse
 import gzip
@@ -42,6 +50,8 @@ MAPS = ('[RANK] TD NoBugsCars ZH v1', 'Tournament Desert')
 SEEDS = 2
 FPS = 60
 START_RAM, STOP_RAM = 3*1024**3, 1024**3
+TRAINING_SEED, TRAINING_MATCH_ID = 3_000_000, 9_100_000_000
+DEFAULT_CRITIC = ROOT/'.cache/rl-ai/critic-human.json'
 
 
 def games():
@@ -56,60 +66,110 @@ def games():
     return out
 
 
-def judge(folder, critic_path):
-    """A time-limit game: -exportStats playback of its replay on this run's runtime, then the critic's last p for
-    our player. Writes folder/judgement.json."""
-    import numpy as np
-    import value_metrics as vm
+def training_games(start, count=100_000):
+    """Training games start .. start+count-1: generals cycle fastest, then maps, then sides (any prefix balanced)."""
+    out = []
+    for i in range(start, start+count):
+        f, m, side = i % len(FACTIONS), (i//len(FACTIONS)) % len(MAPS), (i//(len(FACTIONS)*len(MAPS))) % 2
+        out.append(dict(name=f'{FACTIONS[f][7:]}-m{m}-a{side}-t{i}', map=MAPS[m], side=side, faction=FACTIONS[f],
+                        seed=TRAINING_SEED+i, match_id=TRAINING_MATCH_ID+i))
+    return out
+
+
+def post(folder, critic_path):
+    """A finished game's post-game job: -exportStats playback of its replay on this run's runtime and the critic's
+    series for our player; with the run's export setting, the replay's training rows too. Writes folder/post.json."""
     import replay_conversion as rc
+    import rl_critic
     from engine_runtime import PROFILE_ENV, disable_power_throttling, isolation_profile
     from scheduled_capture import run_engine
     disable_power_throttling()
     folder = Path(folder).resolve()
     output = folder.parents[1]
-    game = next(g for g in games() if g['name'] == folder.name)
+    meta = json.loads((output/'meta.json').read_text(encoding='utf-8'))
+    game = json.loads((folder/'game.json').read_text(encoding='utf-8'))
+    runtime = output/'runtime'
     # value_metrics.play_one's header parser refuses AI slots; its playback is only this. The game was recorded on
-    # this run's runtime with no data pack, so it plays back there as is (same engine, same Hard AI scripts).
-    profile = output/'judge-profiles'/folder.name
+    # this run's runtime with no data pack, so it plays back there as is (same engine, same AI scripts and INIs).
+    profile = output/'post-profiles'/folder.name
+    shutil.rmtree(profile, ignore_errors=True)
     isolation_profile(ROOT/'replay-runtime/gameplay-profile', profile, maps=[game['map']])
     replays = profile/'Replays'
     for old in replays.iterdir():
         old.unlink()
     shutil.copy2(folder/'episode.rep', replays/'episode.rep')
     os.environ[PROFILE_ENV] = str(profile)
-    code = run_engine([str(output/'runtime'/rc.ENGINE.name), '-headless', '-replay', 'episode.rep', '-exportStats'],
-                      cwd=output/'runtime', log_path=profile/'engine.log', timeout=1800,
-                      creationflags=subprocess.CREATE_NO_WINDOW)
+    os.environ['GENERALS_AI_USER_DATA'] = str(profile)
+    started = time.time()
+    code = run_engine([str(runtime/rc.ENGINE.name), '-headless', '-replay', 'episode.rep', '-exportStats'],
+                      cwd=runtime, log_path=profile/'engine.log', timeout=1800, creationflags=subprocess.CREATE_NO_WINDOW)
     written = list(replays.glob('*.gz'))
     if len(written) != 1:
         raise SystemExit(f'stats playback: exit {code}, {len(written)} stats files; see {profile/"engine.log"}')
     stats_path = output/'stats'/f'{folder.name}.json.gz'
     stats_path.parent.mkdir(exist_ok=True)
     shutil.move(str(written[0]), stats_path)
-    shutil.rmtree(profile, ignore_errors=True)
     stats = json.load(gzip.open(stats_path))
     summary = json.loads((folder/'summary.json').read_text(encoding='utf-8'))
-    # Stats index = engine player - 1 (header slot s plays as engine player s+2, critic.py); our side is an AgentN.
+    # Stats index = engine player - 1 (header slot s plays as engine player s+2); our side is an AgentN.
     ours = summary['controlled_players'][0]-1
-    players = stats['players']
-    names = {p['index']: p.get('displayName') for p in players}
+    names = {p['index']: p.get('displayName') for p in stats['players']}
     if not str(names.get(ours, '')).startswith('Agent'):
         raise SystemExit(f'our stats index {ours} is not an agent: stats players {names}')
-    # game_rows maps stats players to slots by display name; key them by stats index instead.
-    rows = vm.game_rows(stats, -1, names)
-    if not rows:
+    series = rl_critic.series(stats, ours, json.loads(Path(critic_path).read_text()))
+    if not series:
         raise SystemExit(f'critic rows empty: stats players {names}')
-    a, b = sorted(names)
-    model = json.loads(Path(critic_path).read_text())
-    row = rows[-2] if ours == a else rows[-1]  # rows come in pairs per snapshot: (a vs b), (b vs a)
+    result = dict(p_ours=series[-1][1], minute=round(series[-1][0]/3600, 2), our_player=ours+1,
+                  stats=str(stats_path), stats_seconds=round(time.time()-started, 1), series=series)
+    if meta.get('export'):
+        result.update(export_rows(folder, game, profile, output, meta))
+    shutil.rmtree(profile, ignore_errors=True)
+    (folder/'post.json').write_text(json.dumps(result))
+    print(json.dumps({k: v for k, v in result.items() if k != 'series'}), flush=True)
 
-    band = next(b_ for b_ in model['bands'] if b_['lo'] <= row['minute'] < b_['hi'] or b_ is model['bands'][-1])
-    z = (np.array([row[m] for m in model['metrics']], dtype=float)-band['mu'])/band['sd']
-    p = float(1/(1+np.exp(-np.clip(np.dot(z, band['w'][:-1])+band['w'][-1], -30, 30))))
-    result = dict(p_ours=round(p, 4), minute=row['minute'], our_index=ours, stats_players=names,
-                  metrics={m: row[m] for m in model['metrics']})
-    (folder/'judgement.json').write_text(json.dumps(result, indent=1))
-    print(json.dumps(result), flush=True)
+
+def export_rows(folder, game, profile, output, meta):
+    """The game's training rows: the converter's capture of the replay on this run's runtime (AI slots allowed, no
+    data pack: the game ran on this runtime's own data), prepared into OUTPUT/shards with the mod's types aliased
+    against this game's AI general, as live play saw them. Only our player may be exported."""
+    from types import SimpleNamespace
+    import replay_conversion as rc
+    from event_ingest import prepare_batch, verify_prepared
+    from event_policy import mod_type_aliases
+    from harvest_china_replays import parse_replay
+    from replay_bootstrap import KIND, match_key, verify_entry
+    from replay_training import export, file_sha256
+    started = time.time()
+    replay = profile/'Replays'/'episode.rep'
+    header = parse_replay(replay.read_bytes(), allow_ai=True)
+    # Preparation keys a match by its sidecar's match_id ('pgo:N'), synthetic and unique per training game.
+    (replay.parent/'episode.json').write_text(json.dumps({'match_id': game['match_id']}))
+    key = match_key(header, {'match_id': game['match_id']}, replay)
+    catalog = output/'action-catalog.json'
+    proof = export(SimpleNamespace(exe=output/'runtime'/rc.ENGINE.name, replay=replay, output=profile/'export',
+        user_data=profile, data_pack=None, interval_ms=100, timeout=2400, ticks_per_second=60, storage='binary',
+        placement_mode='fast', audit_level='integrity', quiet_capture='scheduled', capture_policy=rc.POLICY,
+        replay_logic='current', engine_session=None, allow_ai=True))
+    entry = dict(trajectory=proof['trajectory'], sha256=proof['trajectory_sha256'], replay_sha256=file_sha256(replay),
+                 match_key=key, replay_exe_crc=header['exe_crc'], replay_ini_crc=header['ini_crc'],
+                 engine_sha256=rc.ENGINE_SHA, backend='direct-capture', ticks_per_second=60, split='train')
+    verify_entry(entry)
+    native = profile/'dataset.json'
+    rc.save(native, dict(schema_version=1, kind=KIND, bootstrap_mode='cross_version_transfer', entries=[entry],
+                         deployment=rc.runtime_deployment(json.loads(catalog.read_text())),
+                         action_catalog=dict(path=str(catalog), sha256=file_sha256(catalog))))
+    manifest = prepare_batch(native, output/'shards', rc.POLICY, action_catalog=catalog, workers=1,
+                             manifest_name=f'.rl-{folder.name}.json', flat=True,
+                             type_aliases=mod_type_aliases(game['faction']))
+    verify_prepared(manifest)
+    prepared = json.loads(Path(manifest).read_text())['entries'][0]
+    ours = json.loads((folder/'summary.json').read_text(encoding='utf-8'))['controlled_players'][0]
+    exported = [e['player'] for e in prepared['index']['episodes']]
+    if exported != [ours]:
+        raise SystemExit(f'export holds players {exported}; expected only ours ({ours})')
+    ai = next(p['slot']+2 for p in header['players'] if p.get('ai'))
+    return dict(match_key=key, manifest=str(manifest), ai_player=ai, rows=prepared['index']['episodes'][0]['length'],
+                export_seconds=round(time.time()-started, 1))
 
 
 def outcome(folder):
@@ -153,8 +213,8 @@ def read_parallel(path, previous):
 
 
 def main():
-    if sys.argv[1:2] == ['judge']:
-        return judge(sys.argv[2], sys.argv[3])
+    if sys.argv[1:2] == ['post']:
+        return post(sys.argv[2], sys.argv[3])
     if sys.argv[1:2] == ['parallel']:
         return set_parallel(sys.argv[2], int(sys.argv[3]))
     import cycle_runtime as cycle
@@ -169,13 +229,18 @@ def main():
                         help='Games at once; with --parallel-file, only its starting value when the file is missing')
     parser.add_argument('--parallel-file', help='Live game count, reread every few seconds (default OUTPUT/parallel.txt): '
                         'raising it starts games at once, lowering it lets running games finish and starts no new ones')
-    parser.add_argument('--judges', type=int, default=2, help='Time-limit stats playbacks at once')
+    parser.add_argument('--workers', type=int, default=2, help='Post-game jobs at once (stats playback, critic, export)')
     parser.add_argument('--minutes', type=float, default=25)
-    parser.add_argument('--scripts', help="Hard AI's SkirmishScripts.scb (default: --mod's, else the repo root's)")
+    parser.add_argument('--scripts', help="The AI's SkirmishScripts.scb (default: --mod's, else the repo root's)")
     parser.add_argument('--mod', help='A script AI mod folder: INI/ overrides and SkirmishScripts.scb')
-    parser.add_argument('--critic', default=str(ROOT/'.cache/rl/critic.json'))
+    parser.add_argument('--critic', default=str(DEFAULT_CRITIC))
+    parser.add_argument('--training', type=int, metavar='START',
+                        help='RL training games from index START (fresh seeds) instead of the fixed set')
+    parser.add_argument('--export', action='store_true', help='Export every game to training rows (OUTPUT/shards)')
+    parser.add_argument('--inference-address', action='append', metavar='HOST:PORT',
+                        help='Use these inference servers (repeatable; key in GENERALS_INFERENCE_KEY) instead of a local one')
     parser.add_argument('--rating', type=float, default=2500)
-    parser.add_argument('--opponent-rating', type=float, default=2500, help='Rating input for the Hard AI side')
+    parser.add_argument('--opponent-rating', type=float, default=2500, help='Rating input for the AI side')
     parser.add_argument('--rating-input', action='store_true', help='The model was trained with the rating input')
     parser.add_argument('--apm', type=float, default=50)
     parser.add_argument('--pace-bias', type=float, default=0.85)
@@ -187,11 +252,14 @@ def main():
     if args.scripts is None:
         args.scripts = str(mod/'SkirmishScripts.scb' if mod else ROOT/'SkirmishScripts.scb')
     mod_files = sorted(p for p in (mod/'INI').rglob('*') if p.is_file()) if mod else []
+    if args.export and args.training is None:
+        raise SystemExit('--export is for training games (--training): the fixed set has no match IDs')
     disable_power_throttling()
     if (Path(args.checkpoint).parent/'RATING_INPUT').exists() != args.rating_input:
         raise SystemExit('Pass --rating-input exactly when the checkpoint has a RATING_INPUT marker')
     output = Path(args.output).resolve()
     (output/'logs').mkdir(parents=True, exist_ok=True)
+    (output/'DONE').unlink(missing_ok=True)
     frozen = output/'checkpoint.npz'
     if not frozen.exists():
         shutil.copy2(args.checkpoint, frozen)
@@ -200,7 +268,8 @@ def main():
                 critic_sha256=cycle.digest(args.critic), minutes=args.minutes, rating=args.rating,
                 opponent_rating=args.opponent_rating, rating_input=args.rating_input, apm=args.apm,
                 pace_bias=args.pace_bias, look_ms=args.look_ms,
-                **({'mod_ini_sha256': {p.relative_to(mod).as_posix(): cycle.digest(p) for p in mod_files}} if mod else {}))
+                **({'mod_ini_sha256': {p.relative_to(mod).as_posix(): cycle.digest(p) for p in mod_files}} if mod else {}),
+                **({'training': args.training, 'export': args.export} if args.training is not None else {}))
     previous = cycle.load(output/'meta.json')
     if previous and 'mod_ini_crc' in previous:  # read from the first preflight; checked again after this one
         meta['mod_ini_crc'] = previous['mod_ini_crc']
@@ -241,31 +310,49 @@ def main():
     if not parallel_file.exists():
         set_parallel(parallel_file, args.parallel)
     preflight(engine, profile_for(0), output/'logs'/'preflight.log', 120)
+    preflight_text = (output/'logs'/'preflight.log').read_text(encoding='utf-8', errors='replace')
     if mod:  # the mod's rules have their own INI CRC: read it from the handshake and pin it for this run
         import re
-        crc = int(re.search(r'"engine_ini_crc":\s*(\d+)', (output/'logs'/'preflight.log').read_text(
-            encoding='utf-8', errors='replace')).group(1))
+        crc = int(re.search(r'"engine_ini_crc":\s*(\d+)', preflight_text).group(1))
         if meta.setdefault('mod_ini_crc', crc) != crc:
             raise SystemExit('The mod runtime INI CRC changed since this run started')
         cycle.save(output/'meta.json', meta)
+    if args.export:  # the export's action catalogue: this runtime's own, as the converter verifies it
+        import replay_conversion as rc
+        ready = next(r for r in (json.loads(s[4:]) for s in preflight_text.splitlines() if s.startswith('GAI '))
+                     if r.get('event') == 'ready')
+        rc.save(output/'action-catalog.json', rc.verified_catalog(ready, engine, rc.ENGINE_SHA))
 
     results_path = output/'results.json'
     results = {r['game']['name']: r for r in (cycle.load(results_path) or [])}
-    todo = [g for g in games()[:args.limit] if g['name'] not in results]
-    failures, running, judging, waiting = {}, {}, {}, []
+    pool = training_games(args.training) if args.training is not None else games()
+    todo = [g for g in pool[:args.limit] if g['name'] not in results]
+    failures, running, posting, waiting = {}, {}, {}, []
+    # Finished games whose post-game job had not run when the collector last stopped.
+    for folder in sorted((output/'games').glob('*')) if (output/'games').exists() else []:
+        if folder.name not in results and (folder/'summary.json').exists() and (folder/'game.json').exists():
+            waiting.append(json.loads((folder/'game.json').read_text(encoding='utf-8')))
+            todo = [g for g in todo if g['name'] != folder.name]
     frames = str(round(args.minutes*60*FPS))
     server = None
-    if todo:
+    if args.inference_address:
+        addresses = args.inference_address
+    elif todo:
         import secrets
         from inference_server import KEY_ENV
         os.environ[KEY_ENV] = secrets.token_hex(16)
         server = start_inference_server(args, output, [frozen], 'a')
+        addresses = [server[2]]
 
     def record(game, folder, summary, engine_outcome, judgement=None):
-        verdict = engine_outcome if judgement is None else ('win' if judgement['p_ours'] >= 0.5 else 'loss')
+        """judgement: the post-game job's result; a time limit's verdict is its critic's last p."""
+        verdict = engine_outcome
+        if engine_outcome == 'time limit' and judgement is not None:
+            verdict = 'win' if judgement['p_ours'] >= 0.5 else 'loss'
         results[game['name']] = dict(game=game, outcome=engine_outcome, verdict=verdict,
                                      minutes=round(summary['frame']/FPS/60, 2),
-                                     **({'critic': judgement} if judgement else {}),
+                                     **({'critic': {k: v for k, v in judgement.items() if k != 'series'}}
+                                        if judgement else {}),
                                      side_stats=summary.get('side_stats'))
         cycle.save(results_path, sorted(results.values(), key=lambda r: r['game']['name']))
         print(json.dumps({'event': 'finished', 'game': game['name'], 'outcome': engine_outcome, 'verdict': verdict,
@@ -274,7 +361,7 @@ def main():
 
     wanted = read_parallel(parallel_file, args.parallel)
     try:
-        while todo or running or judging or waiting:
+        while todo or running or posting or waiting:
             if todo and (output/'DRAIN').exists():
                 todo.clear()
                 print(json.dumps({'event': 'draining', 'running': len(running)}), flush=True)
@@ -289,7 +376,6 @@ def main():
                 folder = output/'games'/game['name']
                 if folder.exists():
                     shutil.rmtree(folder)
-                folder.parent.mkdir(exist_ok=True)
                 profile = profile_for(slot)
                 for stale in (profile/'Replays').glob('00000000*.rep'):
                     try:
@@ -304,7 +390,7 @@ def main():
                            '--max-frames', frames, '--ticks', '6', '--output', str(folder),
                            '--rating', str(args.rating), '--opponent-rating', str(args.opponent_rating),
                            '--apm', str(args.apm), '--pace-bias', str(args.pace_bias), '--look-ms', str(args.look_ms),
-                           '--record-replay', '--no-trajectory', '--inference-server', server[2],
+                           '--record-replay', '--no-trajectory', '--inference-server', addresses[slot % len(addresses)],
                            *(['--mod-ini-crc', str(meta['mod_ini_crc'])] if mod else [])]
                 if args.rating_input:
                     command += ['--rating-input']
@@ -328,31 +414,32 @@ def main():
                     if failures[game['name']] < 3:
                         todo.append(game)
                     continue
+                (folder/'game.json').write_text(json.dumps(game))
                 summary, engine_outcome = outcome(folder)
-                if engine_outcome == 'time limit':
+                if engine_outcome == 'time limit' or args.export:
                     waiting.append(game)
                 else:
                     record(game, folder, summary, engine_outcome)
-            while waiting and len(judging) < args.judges:
+            while waiting and len(posting) < args.workers:
                 game = waiting.pop(0)
                 folder = output/'games'/game['name']
-                log = (output/'logs'/(game['name']+'.judge.log')).open('w', encoding='utf-8')
+                log = (output/'logs'/(game['name']+'.post.log')).open('w', encoding='utf-8')
                 process, family = runner.spawn_owned_python(
-                    [sys.executable, '-B', str(ROOT/'scripts/play_vs_hard_ai.py'), 'judge', str(folder), args.critic], log)
-                judging[game['name']] = (game, process, family, log)
-            for name, (game, process, family, log) in list(judging.items()):
+                    [sys.executable, '-B', str(ROOT/'scripts/play_vs_hard_ai.py'), 'post', str(folder), args.critic], log)
+                posting[game['name']] = (game, process, family, log)
+            for name, (game, process, family, log) in list(posting.items()):
                 if process.poll() is None:
                     continue
                 family.close()
                 log.close()
-                del judging[name]
+                del posting[name]
                 folder = output/'games'/name
                 summary, engine_outcome = outcome(folder)
-                if process.returncode or not (folder/'judgement.json').exists():
-                    print(json.dumps({'event': 'judge_failed', 'game': name, 'log': log.name}), flush=True)
-                    record(game, folder, summary, engine_outcome)  # verdict stays 'time limit'
+                if process.returncode or not (folder/'post.json').exists():
+                    print(json.dumps({'event': 'post_failed', 'game': name, 'log': log.name}), flush=True)
+                    record(game, folder, summary, engine_outcome)  # a time limit's verdict stays 'time limit'
                 else:
-                    record(game, folder, summary, engine_outcome, json.loads((folder/'judgement.json').read_text()))
+                    record(game, folder, summary, engine_outcome, json.loads((folder/'post.json').read_text()))
             time.sleep(3)
     finally:
         for game, process, family, log, start in running.values():
@@ -360,13 +447,14 @@ def main():
             if process.poll() is None:
                 process.kill()
             log.close()
-        for game, process, family, log in judging.values():
+        for game, process, family, log in posting.values():
             family.close()
             if process.poll() is None:
                 process.kill()
             log.close()
         if server is not None:
             server[0].kill(); server[0].wait(); server[1].close()
+    (output/'DONE').touch()
     print(json.dumps({'event': 'all_games_done', **tally(results), 'results': str(results_path)}), flush=True)
 
 

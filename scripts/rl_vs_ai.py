@@ -1,0 +1,449 @@
+"""RL against the skirmish AI (round 1: Advanced AI, user 6 Dec 2026): games here, inference and learner on one
+rented GPU.
+
+A run lives in .cache/rl-ai/RUN: config.json (every setting), state.json, log.jsonl, parallel.txt (the live game
+count: `python -B scripts/play_vs_hard_ai.py parallel .cache/rl-ai/RUN/parallel.txt N`), ckpt/uJ/weights.npz,
+collections cJ (play_vs_hard_ai --training output: games, shards, stats, results.json), updates/uJ.
+
+Collection cJ plays checkpoint uJ (u0 = the supervised model) on the rented GPU's inference servers, through one SSH
+tunnel (servers for uJ on port set J % 2, so the next checkpoint's servers start while the last games of the one
+before finish). After collect_minutes and at least min_games exported games, update u(J+1) is built from every
+exported game not used yet (games of cJ and the late finishers of c(J-1)): each of our rows weighs its advantage, the
+game's reward (+1 win, -1 loss; a time limit 2p-1 with p the critic's last value) minus the critic's 2p-1 at the
+latest 10 s snapshot (REINFORCE with a baseline on every head, train_events.RowWeights), plus human anchor rows at
+human_weight. The learner (rl_learner.py) trains it there while cJ keeps playing; then cJ drains and c(J+1) starts on
+the new weights. Each collection's results.json is that checkpoint's win rate against the AI (same settings as the
+benchmark, fresh seeds).
+
+  python -B scripts/rl_vs_ai.py init RUN [--checkpoint X.npz]   # config.json (edit before setup), ckpt/u0
+  python -B scripts/rl_vs_ai.py instance RUN HOST PORT        # the rented GPU's SSH address
+  python -B scripts/rl_vs_ai.py setup RUN                     # code, venv, human anchor shards, u0 on the GPU
+  python -B scripts/rl_vs_ai.py push-code RUN                 # scripts/ again (stop the loop first)
+  python -B scripts/rl_vs_ai.py run RUN                       # the loop; restartable; RUN/STOP_LOOP ends it
+  python -B scripts/rl_vs_ai.py status RUN                    # win rate per checkpoint, update results
+"""
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'scripts'))
+BASE = ROOT/'.cache/rl-ai'
+PY = str(ROOT/'.venv-torch-rocm/Scripts/python.exe')
+KEY = str(Path('~/.ssh/vast_ai').expanduser())
+RCLONE = ROOT/'rclone-v1.76.0-windows-amd64/rclone.exe'
+V16 = ROOT/'.cache/cloud-runs/v16-1500/run/best.npz'
+V16_REMOTE = 'r2:training-data/runs/v16-1500/run/best.npz'
+HUMAN_PARTS = ('shards-000.tar.zst', 'shards-001.tar.zst')  # every shard human.json names (2,201 + 2,248)
+BASE_PORT = 7201
+GAMES_PER_COLLECTION = 100_000  # training game index range per collection (play_vs_hard_ai.training_games)
+CONFIG = dict(
+    # Play (the v16 benchmark's settings).
+    mod='advanced AI/community-patch-port', minutes=25, apm=50, pace_bias=0.85, look_ms=500, rating=2500,
+    opponent_rating=2500,
+    # Collection.
+    collect_minutes=60, min_games=60, post_workers=2, servers=2,
+    # Reward: a time limit scores 2p-1 with p the critic's last value ('critic'), or 0 ('zero').
+    time_limit_reward='critic',
+    # Learner: one constant-LR pass over each update's games, fresh AdamW (train_events defaults: weight decay 0.1,
+    # clip 5), bf16, all head weights 1; human rows per game and their weight are the anchor.
+    lr=3e-5, epochs=1, human_per_game=0.5, human_weight=1.0, lanes=96, unroll=64, reader_processes=8,
+    max_gpu_mib=16000)
+
+
+def load(path, default=None):
+    path = Path(path)
+    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else default
+
+
+def save(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(path.name+'.part')
+    part.write_text(json.dumps(value, indent=1), encoding='utf-8')
+    os.replace(part, path)
+
+
+def log(run, **event):
+    line = json.dumps({'time': time.strftime('%Y-%m-%d %H:%M:%S'), **event})
+    with (run/'log.jsonl').open('a', encoding='utf-8') as f:
+        f.write(line+'\n')
+    print(line, flush=True)
+
+
+def digest(path):
+    import cycle_runtime
+    return cycle_runtime.digest(path)
+
+
+# --- the rented GPU -----------------------------------------------------------------------------------------------
+
+def ssh_base(run):
+    instance = load(run/'instance.json')
+    if not instance:
+        raise SystemExit(f'No instance: rl_vs_ai.py instance {run.name} HOST PORT')
+    return instance['host'], str(instance['port'])
+
+
+def ssh_args(run):
+    host, port = ssh_base(run)
+    return ['ssh', '-i', KEY, '-p', port, '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=30',
+            '-o', 'StrictHostKeyChecking=accept-new', f'root@{host}']
+
+
+def ssh(run, script, check=True, stdin=None):
+    """Run a bash script there; stdout as text."""
+    result = subprocess.run(ssh_args(run)+['bash -s'], input=(stdin or script).encode(), capture_output=True)
+    out = result.stdout.decode(errors='replace')+result.stderr.decode(errors='replace')
+    if check and result.returncode:
+        raise RuntimeError(f'ssh failed ({result.returncode}): {out[-2000:]}')
+    return out
+
+
+def scp(run, source, destination):
+    host, port = ssh_base(run)
+    subprocess.run(['scp', '-q', '-i', KEY, '-P', port, '-o', 'StrictHostKeyChecking=accept-new',
+                    *([str(s) for s in source] if isinstance(source, list) else [str(source)]),
+                    destination.replace('REMOTE:', f'root@{host}:')], check=True)
+
+
+def push_code(run):
+    archive = run/'code.tar'
+    with tarfile.open(archive, 'w') as tar:
+        for path in sorted((ROOT/'scripts').glob('*.py')):
+            tar.add(path, 'code/'+path.name)
+        # event_policy.SCIENCE_ORDERS resolves next to code/: the scripted science buyer every EventActor loads.
+        tar.add(ROOT/'replay-runtime/science-orders.json', 'replay-runtime/science-orders.json')
+    scp(run, archive, 'REMOTE:/root/rl-code.tar')
+    archive.unlink()
+    ssh(run, 'set -e; mkdir -p ~/rl && cd ~/rl && rm -rf code && tar -xf ~/rl-code.tar && rm ~/rl-code.tar')
+
+
+def setup(run):
+    """Code, a Python 3.14 venv with the workstation learner's torch/numpy, the human anchor shards and u0."""
+    from cloud_bundle import NUMPY, PYTHON, TORCH
+    from cloud_storage import RCLONE_VERSION, remote_section
+    push_code(run)
+    scp(run, BASE/'human.json', 'REMOTE:/root/rl/human.json')
+    print(ssh(run, f"""set -euo pipefail
+cd ~/rl
+command -v uv >/dev/null || python3 -m pip install -q uv 2>/dev/null || pip install -q uv
+export PATH=$HOME/.local/bin:$PATH
+if [ ! -x .venv/bin/python ]; then
+  uv venv --python {PYTHON} .venv
+  uv pip install -q --python .venv "numpy=={NUMPY}" "torch=={TORCH}" psutil --index-url https://download.pytorch.org/whl/cu130 --extra-index-url https://pypi.org/simple
+fi
+.venv/bin/python -c "import torch; assert torch.cuda.is_available(); print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name())"
+nproc; free -g | head -2; df -h ~ | tail -1
+"""))
+    url = f'https://downloads.rclone.org/{RCLONE_VERSION}/rclone-{RCLONE_VERSION}-linux-amd64.zip'
+    install = (f'set -euo pipefail; mkdir -p ~/.rclone && chmod 700 ~/.rclone; cd ~/.rclone; '
+               f'if [ ! -x rclone ]; then curl -fsSLO {url} && curl -fsSL https://downloads.rclone.org/{RCLONE_VERSION}/SHA256SUMS -o SUMS; '
+               f'grep " rclone-{RCLONE_VERSION}-linux-amd64.zip$" SUMS | sha256sum -c -; '
+               f'python3 -m zipfile -e rclone-{RCLONE_VERSION}-linux-amd64.zip x; '
+               f'mv x/*/rclone rclone && chmod 700 rclone && rm -rf x SUMS *.zip; fi; '
+               f'command -v zstd >/dev/null || {{ apt-get install -y -qq zstd || {{ apt-get update -qq && apt-get install -y -qq zstd; }}; }} >/dev/null; '
+               f'umask 077; cat > rclone.conf')
+    result = subprocess.run(ssh_args(run)+[install], input=remote_section(RCLONE, 'r2').encode())
+    if result.returncode:
+        raise SystemExit('rclone install failed')
+    rc = '"$HOME/.rclone/rclone" --config "$HOME/.rclone/rclone.conf"'
+    fetch = ' && '.join(f'{rc} cat r2:training-data/v16-1500/{part} | zstd -dc | tar --no-same-owner -xf - -C ~/rl/human'
+                        for part in HUMAN_PARTS)
+    try:
+        print(ssh(run, f"""set -euo pipefail
+mkdir -p ~/rl/human ~/rl/ckpt/u0
+[ -f ~/rl/human/.done ] || {{ {fetch} && touch ~/rl/human/.done; }}
+ls ~/rl/human | wc -l
+[ -f ~/rl/ckpt/u0/weights.npz ] || {rc} copyto {V16_REMOTE} ~/rl/ckpt/u0/weights.npz
+touch ~/rl/ckpt/u0/RATING_INPUT
+sha256sum ~/rl/ckpt/u0/weights.npz
+"""))
+    finally:
+        ssh(run, 'rm -f ~/.rclone/rclone.conf', check=False)
+    remote = ssh(run, 'sha256sum ~/rl/ckpt/u0/weights.npz').split()[0]
+    if remote != digest(run/'ckpt/u0/weights.npz'):
+        raise SystemExit('u0 on the GPU differs from the local u0')
+    missing = ssh(run, """cd ~/rl && .venv/bin/python - <<'EOF'
+import json, os
+print(sum(not os.path.exists('human/'+e['path']) for e in json.load(open('human.json'))['entries']))
+EOF""").strip()
+    if missing != '0':
+        raise SystemExit(f'{missing} human anchor shards missing on the GPU')
+    log(run, event='setup_done')
+
+
+def server_ports(config, j):
+    return [BASE_PORT+10*(j % 2)+i for i in range(config['servers'])]
+
+
+def start_servers(run, config, state, j):
+    """Inference servers for uJ on port set J % 2 (one CPU thread each: OMP/BLAS threads 1, as play_head_to_head)."""
+    ports = server_ports(config, j)
+    starts = '\n'.join(
+        f'OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 GENERALS_INFERENCE_KEY={state["key"]} '
+        f'nohup .venv/bin/python -B code/inference_server.py --device cuda --checkpoint ckpt/u{j}/weights.npz '
+        f'--port {p} --ready servers/ready-{p}.json > servers/server-{p}.log 2>&1 &' for p in ports)
+    kills = '\n'.join(f"pkill -f -- '--port {p} ' || true" for p in ports)
+    print(ssh(run, f"""cd ~/rl; mkdir -p servers
+{kills}
+sleep 1; rm -f {' '.join(f'servers/ready-{p}.json' for p in ports)}
+{starts}
+for i in $(seq 1 150); do n=$(ls {' '.join(f'servers/ready-{p}.json' for p in ports)} 2>/dev/null | wc -l); [ $n -ge {len(ports)} ] && break; sleep 2; done
+ls {' '.join(f'servers/ready-{p}.json' for p in ports)}"""))
+    log(run, event='servers', checkpoint=f'u{j}', ports=ports)
+
+
+class Tunnel:
+    """One SSH connection forwarding both port sets; restarted when it drops."""
+    def __init__(self, run, config):
+        self.run, self.ports, self.process = run, server_ports(config, 0)+server_ports(config, 1), None
+
+    def ensure(self):
+        if self.process is not None and self.process.poll() is None:
+            return
+        forwards = [arg for p in self.ports for arg in ('-L', f'{p}:127.0.0.1:{p}')]
+        args = ssh_args(self.run)
+        self.process = subprocess.Popen(args[:-1]+['-o', 'ExitOnForwardFailure=yes', '-N', *forwards, args[-1]],
+                                        creationflags=subprocess.CREATE_NO_WINDOW)
+        log(self.run, event='tunnel', pid=self.process.pid)
+        time.sleep(5)
+
+    def close(self):
+        if self.process is not None and self.process.poll() is None:
+            self.process.kill()
+
+
+# --- collections ---------------------------------------------------------------------------------------------------
+
+def alive(pid):
+    if not pid:
+        return False
+    out = subprocess.run(['tasklist', '/FI', f'PID eq {pid}', '/NH'], capture_output=True, text=True).stdout
+    return str(pid) in out
+
+
+def start_collector(run, config, state, j):
+    from engine_runtime import disable_power_throttling
+    folder = run/f'c{j}'
+    command = [PY, '-B', str(ROOT/'scripts/play_vs_hard_ai.py'), '--checkpoint', str(run/f'ckpt/u{j}/weights.npz'),
+               '--rating-input', '--output', str(folder), '--training', str(j*GAMES_PER_COLLECTION), '--export',
+               '--mod', str(ROOT/config['mod']), '--parallel-file', str(run/'parallel.txt'),
+               '--workers', str(config['post_workers']), '--minutes', str(config['minutes']),
+               '--apm', str(config['apm']), '--pace-bias', str(config['pace_bias']), '--look-ms', str(config['look_ms']),
+               '--rating', str(config['rating']), '--opponent-rating', str(config['opponent_rating']),
+               *[arg for p in server_ports(config, j) for arg in ('--inference-address', f'127.0.0.1:{p}')]]
+    env = dict(os.environ, GENERALS_INFERENCE_KEY=state['key'])
+    with open(run/f'c{j}.log', 'a') as out:
+        process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+    disable_power_throttling(int(process._handle))
+    log(run, event='collect', collection=f'c{j}', checkpoint=f'u{j}', pid=process.pid,
+        games_at_once=(run/'parallel.txt').read_text().strip())
+    return process.pid
+
+
+def tally(folder):
+    results = load(folder/'results.json', [])
+    count = {}
+    for r in results:
+        count[r['verdict']] = count.get(r['verdict'], 0)+1
+    return dict(games=len(results), **count)
+
+
+def exported_games(run, used):
+    """Every exported game not used by an update yet: (collection folder, game folder, post)."""
+    out = []
+    for collection in sorted(run.glob('c[0-9]*'), key=lambda p: int(p.name[1:])):
+        if not collection.is_dir():
+            continue
+        for folder in sorted((collection/'games').glob('*')) if (collection/'games').exists() else []:
+            post = load(folder/'post.json')
+            if post and 'match_key' in post and post['match_key'] not in used:
+                out.append((collection, folder, post))
+    return out
+
+
+def build_update(run, config, j):
+    """updates/uJ: rl.json (dataset entries), advantages.json, settings.json, shards.txt, summary.json."""
+    from generals_policy import NeuralPolicy
+    used = set(load(run/'used.json', []))
+    games = exported_games(run, used)
+    identity = NeuralPolicy(load(BASE/'human.json')['config'], parameters=False).encoder.identity
+    china = list(identity.player_identity('FactionChina'))
+    entries, advantages, shards, rows = [], {}, [], []
+    for collection, folder, post in games:
+        summary = load(folder/'summary.json')
+        game = load(folder/'game.json')
+        ours = summary['controlled_players'][0]
+        manifest = collection/'shards'/Path(post['manifest']).name  # relative: a run folder may move
+        entry = load(manifest)['entries'][0]
+        shards.append(str(manifest.parent/entry['path']))
+        rated = lambda r: {'rating': r, 'estimated': False}
+        entries.append(dict(entry, split='train', apm_input=float(config['apm']),
+                            ratings={str(ours): rated(config['rating']), str(post['ai_player']): rated(config['opponent_rating'])},
+                            faction_identities=[china, list(identity.player_identity(game['faction']))]))
+        if summary['truncated']:
+            reward = 2*post['p_ours']-1 if config['time_limit_reward'] == 'critic' else 0.0
+        else:
+            reward = float(summary['rewards'][str(ours)])
+        advantages[post['match_key']] = {str(ours): dict(reward=reward, frames=[f for f, _ in post['series']],
+                                                          values=[p for _, p in post['series']])}
+        rows.append(dict(game=f'{collection.name}/{folder.name}', faction=game['faction'][7:], reward=round(reward, 3),
+                         truncated=summary['truncated'], minutes=round(summary['frame']/3600, 2), rows=post['rows']))
+    out = run/'updates'/f'u{j}'
+    out.mkdir(parents=True, exist_ok=True)
+    save(out/'rl.json', entries)
+    save(out/'advantages.json', advantages)
+    save(out/'settings.json', dict(init=f'ckpt/u{j-1}/weights.npz', seed=j,
+                                   **{k: config[k] for k in ('lr', 'epochs', 'human_per_game', 'human_weight', 'lanes',
+                                                             'unroll', 'reader_processes', 'max_gpu_mib')}))
+    (out/'shards.txt').write_text('\n'.join(shards))
+    wins = sum(r['reward'] > 0 for r in rows)
+    summary = dict(update=f'u{j}', games=len(rows), wins=wins, win_rate=round(wins/max(1, len(rows)), 3),
+                   time_limits=sum(r['truncated'] for r in rows), rows=sum(r['rows'] for r in rows),
+                   mean_minutes=round(sum(r['minutes'] for r in rows)/max(1, len(rows)), 2),
+                   collections=sorted({r['game'].split('/')[0] for r in rows}))
+    save(out/'summary.json', dict(summary, games_list=rows))
+    save(run/'used.json', sorted(used | set(advantages)))
+    return summary
+
+
+def upload_update(run, j):
+    u = run/'updates'/f'u{j}'
+    archive = run/f'up-u{j}.tar'
+    with tarfile.open(archive, 'w') as tar:
+        for name in ('rl.json', 'advantages.json', 'settings.json'):
+            tar.add(u/name, name)
+        for line in (u/'shards.txt').read_text().splitlines():
+            tar.add(line, 'shards/'+Path(line).name)
+    scp(run, archive, f'REMOTE:/root/rl/up-u{j}.tar')
+    ssh(run, f'set -e; rm -rf ~/rl/updates/u{j}; mkdir -p ~/rl/updates/u{j}; '
+             f'tar -xf ~/rl/up-u{j}.tar -C ~/rl/updates/u{j}; rm ~/rl/up-u{j}.tar')
+    archive.unlink()
+
+
+def train(run, j):
+    """Start the learner there (unless running or done) and wait for DONE; FAILED raises."""
+    status = ssh(run, f"""cd ~/rl/updates/u{j}; if [ -f DONE ]; then echo DONE; elif [ -f FAILED ]; then echo FAILED;
+elif pgrep -f 'rl_learner.py u{j}$' >/dev/null; then echo RUNNING; else echo NONE; fi""").strip()
+    if status == 'NONE':
+        ssh(run, f'cd ~/rl && nohup .venv/bin/python -B code/rl_learner.py u{j} > updates/u{j}.out 2>&1 &')
+        log(run, event='train', update=f'u{j}')
+    while status not in ('DONE', 'FAILED'):
+        time.sleep(60)
+        status = ssh(run, f'cd ~/rl/updates/u{j}; [ -f DONE ] && echo DONE || {{ [ -f FAILED ] && echo FAILED || echo WAIT; }}',
+                     check=False).strip().splitlines()[-1:] or ['WAIT']
+        status = status[0]
+    if status == 'FAILED':
+        raise SystemExit(ssh(run, f'tail -30 ~/rl/updates/u{j}/FAILED; tail -20 ~/rl/updates/u{j}/train.log', check=False))
+
+
+def fetch(run, j):
+    target = run/'ckpt'/f'u{j}'
+    target.mkdir(parents=True, exist_ok=True)
+    scp(run, f'REMOTE:/root/rl/ckpt/u{j}/weights.npz', str(target/'weights.part'))
+    os.replace(target/'weights.part', target/'weights.npz')
+    (target/'RATING_INPUT').touch()
+    scp(run, f'REMOTE:/root/rl/updates/u{j}/result.json', str(run/'updates'/f'u{j}'/'result.json'))
+    remote = ssh(run, f'sha256sum ~/rl/ckpt/u{j}/weights.npz').split()[0]
+    if remote != digest(target/'weights.npz'):
+        raise SystemExit(f'u{j} fetched with a different hash')
+    return load(run/'updates'/f'u{j}'/'result.json')
+
+
+def loop(run):
+    """state: j (the collection playing uJ) and phase: serve -> collect -> train -> next."""
+    config = load(run/'config.json')
+    state = load(run/'state.json') or dict(j=0, phase='serve', key=secrets.token_hex(16))
+    tunnel = Tunnel(run, config)
+    try:
+        while True:
+            j = state['j']
+            if state['phase'] == 'serve':
+                # uJ's port set last served u(J-2), whose collection must have finished.
+                old = run/f'c{j-2}'
+                while j >= 2 and old.exists() and not (old/'DONE').exists():
+                    log(run, event='waiting', on=old.name)
+                    time.sleep(60)
+                start_servers(run, config, state, j)
+                state.update(phase='collect', started=time.time(), pid=None)
+                save(run/'state.json', state)
+            if state['phase'] == 'collect':
+                tunnel.ensure()
+                if not (run/f'c{j}'/'DONE').exists() and not alive(state.get('pid')):
+                    state['pid'] = start_collector(run, config, state, j)
+                    save(run/'state.json', state)
+                while True:
+                    tunnel.ensure()
+                    ready = len(exported_games(run, set(load(run/'used.json', []))))
+                    if time.time()-state['started'] >= config['collect_minutes']*60 and ready >= config['min_games']:
+                        break
+                    if not alive(state['pid']) and not (run/f'c{j}'/'DONE').exists():
+                        log(run, event='collector_died', collection=f'c{j}')
+                        state['pid'] = start_collector(run, config, state, j)
+                        save(run/'state.json', state)
+                    time.sleep(60)
+                summary = build_update(run, config, j+1)
+                log(run, event='built', **summary, playing=tally(run/f'c{j}'))
+                upload_update(run, j+1)
+                state['phase'] = 'train'
+                save(run/'state.json', state)
+            if state['phase'] == 'train':
+                started = time.time()
+                train(run, j+1)
+                result = fetch(run, j+1)
+                log(run, event='updated', seconds=round(time.time()-started), **result)
+                (run/f'c{j}'/'DRAIN').touch()
+                log(run, event='drain', collection=f'c{j}', result=tally(run/f'c{j}'))
+                state = dict(state, j=j+1, phase='serve')
+                save(run/'state.json', state)
+                if (run/'STOP_LOOP').exists():
+                    log(run, event='stopped', note='c{} drains; next run resumes at serve u{}'.format(j, j+1))
+                    return
+    finally:
+        tunnel.close()
+
+
+def status(run):
+    for collection in sorted(run.glob('c[0-9]*'), key=lambda p: int(p.name[1:])):
+        if collection.is_dir():
+            print(collection.name, json.dumps(tally(collection)), 'DONE' if (collection/'DONE').exists() else '')
+    for update in sorted((run/'updates').glob('u*'), key=lambda p: int(p.name[1:])) if (run/'updates').exists() else []:
+        summary, result = load(update/'summary.json', {}), load(update/'result.json', {})
+        print(update.name, json.dumps({k: summary.get(k) for k in ('games', 'win_rate', 'time_limits', 'rows')}),
+              json.dumps({k: result.get(k) for k in ('optimizer_updates', 'validation_nll', 'train_seconds')}))
+
+
+def init(run, checkpoint):
+    if (run/'config.json').exists():
+        raise SystemExit(f'{run} exists')
+    run.mkdir(parents=True)
+    save(run/'config.json', CONFIG)
+    target = run/'ckpt/u0'
+    target.mkdir(parents=True)
+    os.link(checkpoint, target/'weights.npz')  # same volume: no copy; never written
+    (target/'RATING_INPUT').touch()
+    from play_vs_hard_ai import set_parallel
+    set_parallel(run/'parallel.txt', 8)
+    print(f'{run}: edit config.json before setup; parallel.txt = 8')
+
+
+def main():
+    command, name, *rest = sys.argv[1:]
+    run = BASE/name
+    if command == 'init':
+        return init(run, Path(rest[rest.index('--checkpoint')+1]) if '--checkpoint' in rest else V16)
+    if command == 'instance':
+        return save(run/'instance.json', dict(host=rest[0], port=int(rest[1])))
+    {'setup': setup, 'push-code': push_code, 'run': loop, 'status': status}[command](run)
+
+
+if __name__ == '__main__':
+    main()
