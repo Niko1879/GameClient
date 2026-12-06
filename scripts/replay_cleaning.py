@@ -77,6 +77,9 @@ GENTOOL = ROOT/'replays/gentool'
 # Tank/Nuke-general China games from Generals Online (scripts/watch_china_replays.py; 13 Nov 2026): same crawler
 # sidecars as CORPUS, so they scan like it.
 CHINA_GENERALS = ROOT/'replays/china-generals'
+# Generals Online matches the crawler never collected, fetched by ID from the Strata API (scripts/strata_fetch.py,
+# 29 Nov 2026: any China side incl. Infantry, China player 1500+): crawler-format sidecars, so they scan like CORPUS.
+STRATA = ROOT/'replays/strata-1500'
 GENTOOL_RATING = None
 # Expert players' own folders (retail_conversion.SPECIAL): special/<download>/<player>/*.rep; _screened/ is never
 # scanned. Rated like the archive here; real ratings come from expert-accounts.csv where the user confirmed them.
@@ -337,7 +340,7 @@ def scan(args):
     paths = sorted(Path(args.corpus).glob('*/*.rep'))
     if Path(args.corpus).resolve() == CORPUS.resolve() and ARCHIVE.is_dir():
         paths += (sorted(ARCHIVE.glob('*.rep')) + sorted(ARCHIVE3.glob('*.rep')) + sorted(GENTOOL.glob('*/*.rep'))
-                  + sorted(CHINA_GENERALS.glob('*/*.rep')) + special_files())
+                  + sorted(CHINA_GENERALS.glob('*/*.rep')) + sorted(STRATA.glob('*/*.rep')) + special_files())
     if args.limit:
         paths = paths[:args.limit]
     output = Path(args.output)

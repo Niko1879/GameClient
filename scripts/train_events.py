@@ -52,6 +52,34 @@ WEIGHT_DECAY = .1
 SELECT_ON = {'all': None, '1400+': ('by_rating', ('1400-1700', '1700+')), 'vanilla': ('by_general', ('vanilla',))}
 
 
+class RowWeights:
+    """--advantages (RL, 6 Dec 2026): each training row's loss weight. A self-play row's weight is its advantage,
+    the game's result for that player (+1 win, -1 loss, 0 time limit) minus the critic's value 2p-1 at the latest
+    critic snapshot at or before the row's frame (0 before the first); with every head's term in the row's loss,
+    that is REINFORCE with a baseline on the whole action. Any other row (human data, the anchor) weighs
+    human_weight. The file: {"human_weight": w, "games": {match_key: {player: {"reward": R, "frames": [...],
+    "values": [p, ...]}}}}. Validation is unweighted."""
+
+    def __init__(self, path):
+        document = json.loads(Path(path).read_text(encoding='utf-8'))
+        self.human = float(document['human_weight'])
+        self.games = {key: {str(player): (float(side['reward']), np.asarray(side['frames'], dtype=np.int64),
+                                          2*np.asarray(side['values'], dtype=np.float64)-1)
+                            for player, side in players.items()}
+                      for key, players in document['games'].items()}
+
+    def __call__(self, rows):
+        weights = np.full(len(rows), self.human, dtype=np.float32)
+        for i, row in enumerate(rows):
+            game = self.games.get(row.get('match_key'))
+            if game is None:
+                continue
+            reward, frames, values = game[str(row['player'])]
+            at = int(np.searchsorted(frames, row['frame'], side='right'))-1
+            weights[i] = reward-(values[at] if at >= 0 else 0.)
+        return weights
+
+
 def selection_score(validation, select_on='all'):
     """Mean validation NLL over the selected decisions; None when there are none."""
     if SELECT_ON[select_on] is None:
@@ -281,6 +309,7 @@ class EventLearner:
         self.torch, self.reference = torch, reference
         self.ranks = ranks or SingleProcess()
         self.outliers = []  # Extreme-loss decisions since train() last wrote them.
+        self.row_weights = None  # RowWeights (--advantages): RL's per-row loss weights.
         self.model = torch_policy(reference, device=device, dtype=torch.float32)
         self.parameter_list = list(self.model.parameters())
         if compile_encoder:
@@ -418,7 +447,13 @@ class EventLearner:
                     losses = head_losses(model, rows, output['by_head'], None, factors)
                     decision = output['predictions'][0][2]
                     by_head = {name: output['by_head'][name] for name in names}
-                    self.scaler.scale(losses.sum()/rows_total).backward()
+                    weighted = losses
+                    if self.row_weights is not None:
+                        row_weights = self.row_weights(rows)
+                        totals['weighted_rows'] += int((row_weights != self.row_weights.human).sum())
+                        totals['row_weight_sum'] += float(row_weights.sum())
+                        weighted = losses*model.stager.stage({'w': (row_weights, 'float')})['w']
+                    self.scaler.scale(weighted.sum()/rows_total).backward()
                     pieces.append(rows_core.grad)
                 else:
                     output = teacher_heads(model, rows_core, {'keys': keys, 'summary': summary, 'map': spatial, **position}, plan,
@@ -972,6 +1007,8 @@ def train(args, ranks=None):
     reference.snapshot_rate = dataset.snapshot_rate
     learner = EventLearner(reference, optimizer, device=args.device, threads=args.threads, pair_budget=args.pair_budget,
                            precision=settings['precision'], compile_encoder=settings['compile'], ranks=ranks)
+    if getattr(args, 'advantages', None):
+        learner.row_weights = RowWeights(args.advantages)
     if ranks.world > 1:  # Same seed or checkpoint: every rank must start from identical weights.
         weights = hashlib.sha256()
         for name in sorted(reference.parameters):
@@ -1311,6 +1348,8 @@ def main():
     run.add_argument('--output', required=True)
     run.add_argument('--resume')
     run.add_argument('--init', help='Start from this checkpoint\'s weights (fine-tuning): fresh optimizer, --lr and schedule')
+    run.add_argument('--advantages', help='RL: per-row loss weights (RowWeights), e.g. self-play advantages with a '
+                                          'human-data anchor weight')
     run.add_argument('--select-on', choices=tuple(SELECT_ON), default='all',
                      help='Validation score for early stopping, LR decay and best.npz: all decisions, players rated 1400+, '
                           'or vanilla-general players only')

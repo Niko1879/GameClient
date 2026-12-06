@@ -47,17 +47,27 @@ class BatchedInferenceTests(unittest.TestCase):
         live = live_policy(self.policy, device='cpu', dtype=torch.float64)
         batched = Batched(live)
         with torch.inference_mode():
-            bodies = batched.bodies(self.encoded, [None]*len(self.encoded))
-            for seed, (encoded, body) in enumerate(zip(self.encoded, bodies)):
-                alone = live.decide(encoded, None, rng=np.random.default_rng(seed), snapshots=.01)
-                state = np.random.default_rng(seed).bit_generator.state
-                result, _ = batched.decide(body, encoded, None, state, False, {'snapshots': .01}, False, 0.)
+            # Each look three times with different seeds; snapshots=100 makes them act, so the batch holds waits,
+            # multi-unit selections, entity targets, builds (angle, placement-masked location) and positions.
+            cases = [(encoded, seed) for seed in (0, 10, 20) for encoded in self.encoded]
+            bodies = batched.bodies([encoded for encoded, _ in cases], [None]*len(cases))
+            # Every look's heads run in lockstep, each call batched over the looks waiting on it.
+            answers = batched.decide([(body, encoded, None, np.random.default_rng(seed).bit_generator.state, False,
+                                       {'snapshots': 100, 'live_mask': live.live_mask(encoded)}, False, 0.)
+                                      for (encoded, seed), body in zip(cases, bodies)])
+            kinds = set()
+            for (encoded, seed), (ok, answer) in zip(cases, answers):
+                self.assertTrue(ok, answer)
+                result, _ = answer
+                alone = live.decide(encoded, None, rng=np.random.default_rng(seed), snapshots=100)
+                kinds.add(alone[1]['kind'])
                 self.assertFalse(torch_objects(result))  # A game process unpickles it without torch.
                 actions, trace, _, value, logp, _ = result
                 self.assertEqual(actions, alone[0])
                 self.assertAlmostEqual(float(value.data), float(alone[3].data), places=9)
                 self.assertAlmostEqual(float(logp.data), float(alone[4].data), places=9)
                 self.assertEqual(trace.get('act_probability'), alone[1].get('act_probability'))
+            self.assertGreaterEqual(kinds, {'build', 'repair', 'guard_air'})
 
     def test_a_game_process_plays_through_the_server(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -92,6 +92,20 @@ def visibility_shares(visibility, side, dtype):
     return (shares.astype(dtype)/MAP_POOL**2).reshape(len(visibility), 3, coarse*coarse)
 
 
+_POOLED_TERRAIN = {}
+
+
+def pooled_terrain(terrain, side):
+    """pool_grid of a map_static, kept per array: the inference server sees each game's terrain array on every look.
+    The cache holds the array itself, so its id cannot be reused while cached."""
+    hit = _POOLED_TERRAIN.get(id(terrain))
+    if hit is None or hit[0] is not terrain:
+        if len(_POOLED_TERRAIN) >= 64:
+            _POOLED_TERRAIN.clear()
+        hit = _POOLED_TERRAIN[id(terrain)] = (terrain, pool_grid(np.asarray(terrain).T, side).T)
+    return hit[1]
+
+
 def encode_values(spec, encoded):
     """Pad only this chunk's entity dimension; padding never enters attention/pooling."""
     batch, count = len(encoded), max(len(row['numeric']) for row in encoded)
@@ -139,7 +153,7 @@ def encode_values(spec, encoded):
         terrain = row['map_static']
         if id(terrain) not in static_ids:
             static_ids[id(terrain)] = len(statics)
-            statics.append(pool_grid(np.asarray(terrain).T, side).T)
+            statics.append(pooled_terrain(terrain, side))
         static_index[index] = static_ids[id(terrain)]
         own[index, :length] = row['own']
         cached = row.get('_training_legality')

@@ -1,4 +1,9 @@
-"""Launch a windowed game with the locally trained Zero Hour policy."""
+"""Launch a windowed game with the locally trained Zero Hour policy.
+
+By default on the playtest engine (preset win32-vcpkg-playtest: GeneralsOnline's widescreen camera, refuses -headless)
+in its own runtime, replay-runtime/playtest, which has the real Miles mss32.dll (the shared runtime's is a silent
+stub). Playtesting only: exports and simulations never use either. --training-engine plays on the training build.
+"""
 from __future__ import annotations
 
 import argparse
@@ -25,6 +30,10 @@ GAME = ROOT/'replay-runtime/game'
 PROFILE = ROOT/'replay-runtime/gameplay-profile'
 CHECKPOINT = CACHE/'cloud-runs/v11-1500/best.npz'
 BUILD = ROOT/'build/win32-vcpkg/GeneralsMD/Release/GeneralsOnlineZH.exe'
+PLAYTEST_BUILD = ROOT/'build/win32-vcpkg-playtest/GeneralsMD/Release/GeneralsOnlineZH.exe'
+PLAYTEST_GAME = ROOT/'replay-runtime/playtest'
+# The retail install's Miles Sound System DLL (the shared runtime ships a silent stub).
+REAL_MSS = Path(r'C:\Program Files\EA Games\Command and Conquer Generals Zero Hour\Command and Conquer Generals Zero Hour\mss32.dll')
 DEFAULT_MAP = PROFILE/'Maps/Tournament Desert/Tournament Desert.map'
 
 
@@ -36,13 +45,27 @@ def configure_gpu_cache():
         os.environ.setdefault(variable, str(path))
 
 
-def staged_engine(build):
+def playtest_runtime():
+    """replay-runtime/playtest: a linked copy of the game runtime with sound (a real, unlinked mss32.dll)."""
+    from engine_runtime import clone_file
+    marker = PLAYTEST_GAME/'PLAYTEST_ONLY.txt'
+    if not marker.exists():
+        shutil.copytree(GAME, PLAYTEST_GAME, copy_function=clone_file, dirs_exist_ok=True,
+                        ignore=lambda d, names: [n for n in names if n.lower().endswith(('.exe', '.log', '.dmp', '.tmp', '.jsonl'))])
+        target = PLAYTEST_GAME/'mss32.dll'
+        target.unlink(missing_ok=True)  # a hard link to the shared stub: never write through it
+        shutil.copyfile(REAL_MSS, target)
+        marker.write_text('Playtest runtime (scripts/play_headed.py): headed play only, never exports or simulations.' + chr(10))
+    return PLAYTEST_GAME
+
+
+def staged_engine(build, game=GAME):
     digest = _digest(build)
-    target = GAME/f'engine-headed-{digest[:16]}.exe'
+    target = game/f'engine-headed-{digest[:16]}.exe'
     if not target.exists():
         # The replay keeps using this build even after the next local compilation.
         from tempfile import NamedTemporaryFile
-        with NamedTemporaryFile(dir=GAME, suffix='.tmp', delete=False) as temp:
+        with NamedTemporaryFile(dir=game, suffix='.tmp', delete=False) as temp:
             temporary = Path(temp.name)
         try:
             shutil.copyfile(build, temporary)
@@ -52,7 +75,7 @@ def staged_engine(build):
     return target
 
 
-def skirmish_worker(checkpoint, rating, device, apm, look_ms):
+def skirmish_worker(checkpoint, rating, device, apm, look_ms, pace_bias=0.):
     """The engine owns the process and sends one observation at a time."""
     from evaluate_events import configure_timing
     from policy_checkpoints import actor_class, live_policy, load_policy
@@ -78,7 +101,9 @@ def skirmish_worker(checkpoint, rating, device, apm, look_ms):
     check_live_rules(ready, deployment)
     if ready['observation_policy']['version'] != OBSERVATION_VERSION or policy.config['placement_mode'] != 'fast':
         raise ValueError('Neural AI requires the current observation contract and fast build placement')
-    actor = actor_class(policy)(live_policy(policy, device=device))
+    live = live_policy(policy, device=device)
+    live.constant_pace, live.pace_bias = False, pace_bias
+    actor = actor_class(policy)(live)
     configure_timing(actor, apm, look_ms)
     actor.configure_clock(ready['ticks_per_second'])
     actor.configure_ratings(rating, rating)
@@ -135,7 +160,9 @@ def main():
     modes.add_argument('--skirmish', action='store_true', help='Open the game with Neural AI available in Skirmish')
     modes.add_argument('--replay', type=Path, metavar='SESSION', help='Open a recorded session with its game data')
     modes.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
-    parser.add_argument('--build', type=Path, default=BUILD, help='Locally built engine executable')
+    parser.add_argument('--build', type=Path, help='Locally built engine executable (default: the playtest build)')
+    parser.add_argument('--training-engine', action='store_true',
+                        help='Play on the training build in the shared runtime (retail camera, no sound)')
     parser.add_argument('--checkpoint', type=Path, default=CHECKPOINT)
     parser.add_argument('--map', type=Path, default=DEFAULT_MAP)
     parser.add_argument('--faction', default='FactionChina', help='Human or Hard AI faction. Use an engine name or random.')
@@ -146,7 +173,10 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--device', default='cpu', help='Inference device: cpu, or cuda for the ROCm/CUDA build')
     parser.add_argument('--apm', type=float, help='Playing pace (evaluate_events --apm)')
+    parser.add_argument('--pace-bias', type=float, default=0.,
+                        help='Order rate x exp(bias) in every state (evaluate_events --pace-bias)')
     parser.add_argument('--look-ms', type=float, default=1000*LOOK_TICKS/60, help='Game time between the model\'s looks')
+    parser.add_argument('--windowed', action='store_true', help='--skirmish: run in a window (default fullscreen)')
     parser.add_argument('--trajectory', action='store_true', help='Save the full observation and action log')
     parser.add_argument('--decisions', action='store_true',
                         help='Open a console that prints each look: game time, P(act), no-op or the order, '
@@ -157,26 +187,29 @@ def main():
     if args.device != 'cpu':
         configure_gpu_cache()
     if args.worker:
-        skirmish_worker(args.checkpoint.resolve(), args.rating, args.device, args.apm, args.look_ms)
+        skirmish_worker(args.checkpoint.resolve(), args.rating, args.device, args.apm, args.look_ms, args.pace_bias)
         return
     if args.replay:
         session = args.replay.resolve()
         summary = json.loads((session/'summary.json').read_text(encoding='utf-8'))
-        engine = GAME/f"engine-headed-{summary['engine_sha256'][:16]}.exe"
+        name = f"engine-headed-{summary['engine_sha256'][:16]}.exe"
+        engine = next((g/name for g in (PLAYTEST_GAME, GAME) if (g/name).is_file()), GAME/name)
         if not engine.is_file() or _digest(engine) != summary['engine_sha256']:
             parser.error(f'The replay needs its recording engine at {engine}')
         profile = session/'profile'
         shutil.copy2(session/'episode.rep', profile/'Replays/episode.rep')
     else:
+        args.build = args.build or (BUILD if args.training_engine else PLAYTEST_BUILD)
         if not args.build.is_file() or not args.checkpoint.is_file():
             parser.error(f'Expected a local engine at {args.build} and a checkpoint at {args.checkpoint}')
-        engine = staged_engine(args.build.resolve())
+        engine = staged_engine(args.build.resolve(), GAME if args.training_engine else playtest_runtime())
         if args.skirmish:
             profile = isolation_profile(PROFILE, CACHE/'headed-play/skirmish-profile')
             os.environ['GENERALS_NEURAL_ACTOR'] = subprocess.list2cmdline([
                 sys.executable, '-B', str(Path(__file__).resolve()), '--worker',
                 '--checkpoint', str(args.checkpoint.resolve()), '--rating', str(args.rating), '--device', args.device,
-                '--look-ms', str(args.look_ms), *([] if args.apm is None else ['--apm', str(args.apm)])])
+                '--look-ms', str(args.look_ms), '--pace-bias', str(args.pace_bias),
+                *([] if args.apm is None else ['--apm', str(args.apm)])])
         else:
             if not args.map.is_file() or not 1 <= args.max_frames <= 3600000:
                 parser.error('A map file and a frame limit in 1..3600000 are required')
@@ -187,7 +220,7 @@ def main():
                 '--max-frames', str(args.max_frames), '--rating', str(args.rating), '--opponent-rating', str(args.rating),
                 '--faction', args.model_faction, '--bot-faction', args.faction,
                 '--opponent-kind', 'hard_ai' if args.watch else 'human'])
-            match.device, match.apm, match.look_ms = args.device, args.apm, args.look_ms
+            match.device, match.apm, match.look_ms, match.pace_bias = args.device, args.apm, args.look_ms, args.pace_bias
             match.rating_input = (args.checkpoint.resolve().parent/'RATING_INPUT').is_file()
             try:
                 evaluate(match, profile_source=PROFILE, write_trajectory=args.trajectory)
@@ -195,8 +228,8 @@ def main():
                 # The window can also close before an initial state is available.
                 print(f'Game closed. Session files are in {output.resolve()}', flush=True)
             return
-    subprocess.run([str(engine), '-win', '-quickstart', '-noshellmap'],
-                   cwd=GAME, env={**os.environ, PROFILE_ENV: str(profile)}, check=True)
+    subprocess.run([str(engine), *(['-win'] if args.windowed else []), '-quickstart', '-noshellmap'],
+                   cwd=engine.parent, env={**os.environ, PROFILE_ENV: str(profile)}, check=True)
 
 
 if __name__ == '__main__':

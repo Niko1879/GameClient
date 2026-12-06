@@ -46,6 +46,15 @@ Int GameMain()
 	TheFramePacer->enableFramesPerSecondLimit(TRUE);
 	TheGameEngine = CreateGameEngine();
 	TheGameEngine->init();
+#if defined(GENERALSAI_PLAYTEST)
+	// GeneralsAI playtest engine: headed play only. Exports, stats and simulations all run headless.
+	if (TheGlobalData->m_headless)
+	{
+		printf("ERROR: this is a playtest engine (GENERALSAI_PLAYTEST); it never runs headless (exports, simulations).\n");
+		fflush(stdout);
+		return 1;  // before any game runs
+	}
+#endif
 	if (GetEnvironmentVariableA("GENERALS_AI_USER_DATA", nullptr, 0))
 	{
 		printf("GeneralsAIProfile %s\n", TheGlobalData->getPath_UserData().str());

@@ -18,6 +18,27 @@ from replay_sequences import normalize_demonstration
 
 PLACEMENT_MODES = ('fast', 'full_mask')
 
+# Objects a script AI mod adds that the model never saw, read as the type it plays like, by the enemy's lobby
+# faction (None: unknown). Advanced AI (6 Dec 2026): its Chinook for supply drops (Side America, shown as 'Chinook')
+# is built from the vanilla, Laser and Superweapon supply centres; each general's own Chinook is a separate type.
+# Air Force never gets it; were it to, it maps to the regular AFG_ Chinook, not the AirF_ Combat Chinook.
+MOD_TYPE_ALIASES = {'AmericaVehicleChinookForDrops': {
+    None: 'AmericaVehicleChinook', 'FactionAmerica': 'AmericaVehicleChinook',
+    'FactionAmericaLaserGeneral': 'Lazr_AmericaVehicleChinook',
+    'FactionAmericaSuperWeaponGeneral': 'SupW_AmericaVehicleChinook',
+    'FactionAmericaAirForceGeneral': 'AFG_AmericaVehicleChinook'}}
+
+
+def alias_mod_types(observation, enemy_faction):
+    """The observation with MOD_TYPE_ALIASES applied to every entity (unchanged when none occurs)."""
+    def fix(entities):
+        if not any(e['type'] in MOD_TYPE_ALIASES for e in entities):
+            return entities
+        return [{**e, 'type': MOD_TYPE_ALIASES[e['type']].get(enemy_faction, MOD_TYPE_ALIASES[e['type']][None])}
+                if e['type'] in MOD_TYPE_ALIASES else e for e in entities]
+    return {**observation, 'own_entities': fix(observation['own_entities']),
+            'known_nonowned_entities': fix(observation['known_nonowned_entities'])}
+
 
 def command_vocabulary(command_catalog):
     """Canonical commands, general's promotions and upgrades from the native catalogue."""
@@ -174,6 +195,7 @@ class EventActor:
         self.home_position = None
         self.rate = 60
         self.enemy_identity = (0, 0)
+        self.enemy_faction = None
         self.counters = Counter()
         self.last = {}
         self.sent = []  # the last order_cleaning.LIVE_HISTORY sent orders, for the live guard
@@ -187,6 +209,7 @@ class EventActor:
     def configure_enemy(self, faction):
         """The opponent's native faction name, as a lobby shows it; None or a random pick is unknown."""
         self.enemy_identity = self.policy.encoder.identity.player_identity(faction)
+        self.enemy_faction = faction
         self.science.configure(faction)
 
     def configure_ratings(self, own=PLAY_RATING, opponent=PLAY_RATING):
@@ -252,6 +275,7 @@ class EventActor:
     def _encode(self, observation, terrain, frame):
         observation = normalize_demonstration({'frame': 0, 'hold_ticks': 0,
             'observation': observation}, self.rate)['observation']
+        observation = alias_mod_types(observation, self.enemy_faction)
         if self.home_position is None:
             self.home_position = initial_home(observation)
         encoded = self.policy.encoder.encode(observation, terrain, frame, home_position=self.home_position,

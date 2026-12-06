@@ -61,11 +61,14 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
             return policy
         return live_policy(policy, device=device or 'cpu')
 
-    checkpoint = read_document(args.checkpoint)
+    # Only the deployment is kept: the document's training sources (~280 MB of JSON, ~0.5 GB as objects) are not
+    # held for the whole game (6 Dec 2026: most of a game process's RAM).
+    deployment = read_document(args.checkpoint)['metadata']['deployment']
+    if args.mod_ini_crc is not None:  # a script AI mod's rules, declared by the caller (play_vs_hard_ai --mod)
+        deployment = {**deployment, 'engine_ini_crc': args.mod_ini_crc}
     policy = load(args.checkpoint, args.rating_input, getattr(args, 'inference_server', None))
     with GeneralsEnv(args.exe, log_path=output/'engine.log', headed=args.headed) as env:
         engine_sha256 = _digest(args.exe)
-        deployment = checkpoint['metadata']['deployment']
         if args.headed:
             # The explicitly chosen local engine includes the headed bridge.
             check_live_rules(env.metadata, deployment)
@@ -106,7 +109,9 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                               opponent_kind=args.opponent_kind,
                               opponent_faction=args.bot_faction, learning_side=args.learning_side,
                               record_replay=args.record_replay, policy_factions=policy_factions,
-                              on_transition=on_transition)
+                              on_transition=on_transition,
+                              # Both sides wait on the inference server at once (one network round trip per look).
+                              concurrent_sides=bool(getattr(args, 'inference_server', None)) and not args.headed)
         summary['side_stats'] = {player: s.result() for player, s in stats.items()}
         if args.headed and args.keep_window and not summary['truncated']:
             print('Match finished. Close the game window to return to the launcher.', flush=True)
@@ -165,6 +170,8 @@ def make_parser():
     parser.add_argument('--opponent-policy-faction', choices=chinas, default='FactionChina',
                         help='China general of the --opponent side in policy games')
     parser.add_argument('--seed', type=int, default=123)
+    parser.add_argument('--mod-ini-crc', type=int, help='Expect this live INI CRC instead of the deployment one: a '
+                        'declared INI mod (play_vs_hard_ai --mod); the engine itself must still match')
     parser.add_argument('--max-frames', type=int, default=36000)
     parser.add_argument('--ticks', type=int, default=6)
     parser.add_argument('--deterministic', action='store_true')

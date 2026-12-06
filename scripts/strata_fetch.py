@@ -82,6 +82,14 @@ class PageCache:
         return data
 
 
+def china_rating(row):
+    """The highest pre-match Overall rating among the row's China sides, or None (unrated or unreadable)."""
+    from replay_cleaning import listing_ratings
+    ratings = listing_ratings(row['text'], row['factions']) or []
+    values = [side.get('overall') for side, faction in zip(ratings, row['factions']) if faction in CHINA_SIDES]
+    return max((v for v in values if v is not None), default=None)
+
+
 def check(args, client):
     """Rebuild held matches' rows from their pages and compare factions (order) and parsed ratings with the
     crawler's stored listing rows."""
@@ -107,6 +115,9 @@ def main():
     parser.add_argument('--listing', required=True, help='JSON object {match_id: replay_url} (the IDs to fetch)')
     parser.add_argument('--output', type=Path, default=ROOT/'replays/strata-1500')
     parser.add_argument('--delay', type=float, default=2, help='Minimum seconds between requests (the crawler\'s)')
+    parser.add_argument('--min-china-rating', type=int,
+                        help='Download only when a China side\'s pre-match Overall rating reaches this (the API\'s '
+                             'min_elo needs both players to reach it); others are recorded as excluded')
     parser.add_argument('--check', type=int, help='Only rebuild this many held matches\' rows and compare')
     args = parser.parse_args()
     client = PageCache(Client(args.delay))
@@ -126,7 +137,13 @@ def main():
                 if row is None:
                     raise ValueError('Match page does not read as a 1v1 with two players')
                 archive.discover(row)
-                status = archive.harvest(client, row)
+                best = china_rating(row) if args.min_china_rating else None
+                if args.min_china_rating and (best is None or best < args.min_china_rating):
+                    # Recorded with its listing row (ratings kept for a lower floor later), never downloaded.
+                    archive.finish(match_id, 'excluded', error=f'China rating {best} below {args.min_china_rating}')
+                    status = 'below rating'
+                else:
+                    status = archive.harvest(client, row)
             except Exception as error:  # Recorded and retried on the next run, as the crawler does.
                 status = 'error'
                 if archive.db.execute('SELECT 1 FROM matches WHERE id=?', (match_id,)).fetchone():

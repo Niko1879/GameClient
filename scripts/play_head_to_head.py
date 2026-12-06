@@ -40,9 +40,10 @@ FPS = 60
 
 def games(seeds, maps=DEFAULT_MAPS):
     out = []
-    for name in maps:
-        m = list(MAPS).index(name)
-        for s in range(seeds):
+    # Seed outer, map inner: a run stopped early (DRAIN) has still played every map.
+    for s in range(seeds):
+        for name in maps:
+            m = list(MAPS).index(name)
             for side in (0, 1):
                 out.append(dict(name=f'm{m}-s{s}-a{side}', map=name, side=side, seed=902000+100*m+s))
     return out
@@ -83,6 +84,12 @@ def start_inference_servers(args, output, frozen):
     import secrets
     from inference_server import KEY_ENV
     os.environ[KEY_ENV] = secrets.token_hex(16)  # inherited by the servers and every game
+    if cycle.digest(frozen['a']) == cycle.digest(frozen['b']):
+        # Self-play: both sides of a game on one server, so their looks share each batch (frozen['b'] then names
+        # a's file). A server is one CPU thread for each look's heads and unpickling (6 Dec: ~170 looks/s at batch 7,
+        # idle 0.3%), so --servers N runs N of them and deals games out by worker slot.
+        frozen['b'] = frozen['a']
+        return {'pool': [start_inference_server(args, output, [frozen['a']], f'a{i}') for i in range(args.servers)]}
     return {key: start_inference_server(args, output, [frozen[key]], key) for key in ('a', 'b')}
 
 
@@ -152,6 +159,11 @@ def main():
     parser.add_argument('--inference-device', choices=('cpu', 'cuda'),
                         help='One batched inference server (inference_server.py) for every game, on this device (cuda = '
                              'the ROCm GPU): games load no weights or torch, so more fit; --device is then unused')
+    parser.add_argument('--servers', type=int, default=1,
+                        help='Self-play (A and B the same checkpoint) with --inference-device: inference servers to run')
+    parser.add_argument('--inference-address', action='append', default=[],
+                        help='Self-play on inference servers already running (HOST:PORT, repeatable; e.g. a cloud GPU '
+                             'through an SSH tunnel) serving the checkpoint; their key in GENERALS_INFERENCE_KEY')
     parser.add_argument('--trajectories', action='store_true',
                         help='Keep each game\'s full trajectory (games/<name>/episode.jsonl.gz, ~0.5 GB per 2 game minutes '
                              'before compression); by default the side stats are gathered during play and none is written')
@@ -216,9 +228,18 @@ def main():
     failures = {}  # game name -> failed attempts; a failed game is retried later, not fatal for the others
     running = {}  # slot -> (game, process, family, log, start)
     frames = str(round(args.minutes*60*FPS))
-    servers = start_inference_servers(args, output, frozen) if args.inference_device and todo else {}
+    if args.inference_address:
+        if cycle.digest(frozen['a']) != cycle.digest(frozen['b']):
+            raise SystemExit('--inference-address is for self-play (A and B the same checkpoint)')
+        frozen['b'] = frozen['a']
+        servers = {'pool': [(None, None, address) for address in args.inference_address]}
+    else:
+        servers = start_inference_servers(args, output, frozen) if args.inference_device and todo else {}
     try:
         while todo or running:
+            if todo and (output/'DRAIN').exists():
+                todo.clear()  # Finish the games under way, start no more (RL actors swapping checkpoints).
+                print(json.dumps({'event': 'draining', 'running': len(running)}), flush=True)
             available = tree().get('available_ram_bytes', 0)
             if available < STOP_RAM:
                 raise SystemExit('Under 1 GiB of RAM available; stopped. Rerun to continue.')
@@ -269,7 +290,9 @@ def main():
                 if not args.trajectories:
                     command += ['--no-trajectory']
                 if servers:
-                    command += ['--inference-server', servers['a'][2], '--opponent-inference-server', servers['b'][2]]
+                    a, b = ((servers['pool'][slot % len(servers['pool'])],)*2 if 'pool' in servers
+                            else (servers['a'], servers['b']))
+                    command += ['--inference-server', a[2], '--opponent-inference-server', b[2]]
                 if args.device:
                     command += ['--device', args.device]
                 if args.a_rating_input:
@@ -315,8 +338,9 @@ def main():
             if process.poll() is None:
                 process.kill()
             log.close()
-        for process, log, _ in servers.values():
-            process.kill(); process.wait(); log.close()
+        for process, log, _ in servers.get('pool') or servers.values():
+            if process is not None:  # not the --inference-address servers, which this run did not start
+                process.kill(); process.wait(); log.close()
     tally = {}
     for r in results.values():
         tally[r['outcome']] = tally.get(r['outcome'], 0)+1

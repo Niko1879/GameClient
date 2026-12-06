@@ -776,8 +776,6 @@ class NeuralPolicy:
         """parameters=False builds the encoder, masks and targets only (preparation and identities)."""
         if config.get('architecture') != ARCHITECTURE or config.get('network') not in (None, 'alphastar', 'memoryfree', 'paced', 'movement', 'deep'):
             raise ValueError('Unsupported policy architecture')
-        if config.get('network'):  # Temporary comparison networks: the import keeps 'network' out of feature keys.
-            import network_alphastar  # noqa: F401
         validate_production_scope(config)
         self.config, self.encoder = config, Encoder(config)
         self.kinds = KINDS
@@ -1384,13 +1382,20 @@ class NeuralPolicy:
                 mask[i] = obj in self._commands(e, kind)
         return mask
 
-    def exact_action_mask(self, encoded):
-        """action_mask narrowed to the objects some actor can use now (live play only)."""
-        mask = self.action_mask(encoded)
+    def exact_action_mask(self, encoded, mask=None):
+        """action_mask (computed, or this one's copy) narrowed to the objects some actor can use now (live play only)."""
+        mask = self.action_mask(encoded) if mask is None else mask.copy()
         for i in np.flatnonzero(mask & (self.actions[:, 1] >= 0)):
             k, obj = self.actions[i]
             mask[i] = bool(self.object_actors(encoded, KINDS[k], int(obj)).any())
         return mask
+
+    def live_mask(self, encoded):
+        """The action mask live play samples from: only objects some unit can use now (all of action_mask if none).
+        decide(live_mask=...) takes it precomputed, so an inference server's game processes work it out in parallel."""
+        mask = self.action_mask(encoded)
+        exact = self.exact_action_mask(encoded, mask)
+        return exact if exact.any() else mask
 
     # AlphaGenerals network (notes/plan.md Â§1), one observation at a time. torch_policy_v3 batches
     # the same equations; test_alphagenerals holds them equal.
@@ -1693,8 +1698,26 @@ class NeuralPolicy:
             top.append((' '.join(filter(None, (kind, name.replace('Command_', '').replace('China', '')))), float(p[i])))
         return top
 
-    def decide(self, encoded, memory=None, *, teacher=None, rng=None, deterministic=False, snapshots=None):
+    # The network calls decide_steps yields, as (method name, arguments): one at a time here; an inference server
+    # runs the same call for many looks at once (inference_server.Batched).
+    HEAD_CALLS = ('_unit_begin', '_unit_scores', '_unit_add', '_selection_summary', '_slot_logits', '_target_logits',
+                  '_angle_logits', '_location')
+
+    def decide(self, *args, **kwargs):
+        """decide_steps, with each network call it yields made here, one look at a time."""
+        steps, reply = self.decide_steps(*args, **kwargs), None
+        while True:
+            try:
+                name, call = steps.send(reply)
+            except StopIteration as done:
+                return done.value
+            reply = getattr(self, name)(*call)
+
+    def decide_steps(self, encoded, memory=None, *, teacher=None, rng=None, deterministic=False, snapshots=None,
+                     live_mask=None):
         """One look and the next core state: whether to act, the selected action, then its arguments.
+        A generator: it yields each head's network call (HEAD_CALLS) and is sent its result; decide() runs it.
+        Everything that reads per-look settings of self (the trunk, pace) runs before the first yield.
 
         memory is the core LSTM state from this player's previous committed row (None at a game's start).
         snapshots (live): how many no-op rows training would hold in the time since the last look (EventActor).
@@ -1702,6 +1725,7 @@ class NeuralPolicy:
         orders expected in that time, and the look acts with that probability (at most 1): the average pace is
         kept up to one order per look. None draws the training softmax. Acting or not is sampled at temperature 1 even when deterministic, if an rng is given:
         a look is far shorter than a human gap, so the likelier answer is nearly always not to act.
+        live_mask (live play): self.live_mask(encoded), when the caller worked it out already.
         Returns (actions, trace, next memory, value, log-probability, entropy)."""
         trunk = self._trunk(encoded, memory)
         config, trace = self.config, {}
@@ -1717,10 +1741,10 @@ class NeuralPolicy:
             logp, entropy = logp+lp, entropy+ent
             trace[name] = choice
             return choice
-        mask = self.action_mask(encoded)
-        if teacher is None:  # Live play: only objects some unit can use now.
-            exact = mask & self.exact_action_mask(encoded)
-            mask = exact if exact.any() else mask
+        if teacher is None:
+            mask = self.live_mask(encoded) if live_mask is None else live_mask
+        else:
+            mask = self.action_mask(encoded)
         noop, acting = self.action_index[(0, -1)], None
         if teacher is not None:
             action = draw('decision', self._action_logits(trunk), mask, self.action_choice(teacher))
@@ -1758,9 +1782,9 @@ class NeuralPolicy:
             actors &= self.object_actors(encoded, kind, obj)
         selected, limit = [], selection_limit(config, kind)
         selection = teacher['selection'] if teacher else None
-        unit = self._unit_begin(trunk, action)
+        unit = yield '_unit_begin', (trunk, action)
         for ordinal in range(limit):
-            scores, unit = self._unit_scores(trunk, unit)
+            scores, unit = yield '_unit_scores', (trunk, unit)
             available = self.selection_mask(encoded, kind, selected, actors)
             actor_mask = np.concatenate([available, [ordinal > 0]])
             actor_mask[selected] = False
@@ -1769,7 +1793,7 @@ class NeuralPolicy:
             if index == len(actors):
                 break
             selected.append(index)
-            unit = self._unit_add(trunk, unit, index)
+            unit = yield '_unit_add', (trunk, unit, index)
             available = self.selection_mask(encoded, kind, selected, actors)
             if not any(available[i] for i in range(len(actors)) if i not in selected):
                 break
@@ -1786,20 +1810,21 @@ class NeuralPolicy:
         if kind in ('build', 'train'):
             trace['template'] = obj
             result['template'] = self.production_native(encoded['entities'][selected[0]], kind, config['templates'][obj])
-        summary = self._selection_summary(trunk, selected)
+        summary = yield '_selection_summary', (trunk, selected)
         trunk['selected'] = selected  # The movement network's location head marks them on its map.
         if kind == 'cancel_production':
-            result['slot'] = draw('slot', self._slot_logits(trunk, action, summary), self.slot_mask(encoded, selected),
-                                  teacher.get('slot') if teacher else None)
+            logits = yield '_slot_logits', (trunk, action, summary)
+            result['slot'] = draw('slot', logits, self.slot_mask(encoded, selected), teacher.get('slot') if teacher else None)
         mode = command_target(config, trace)
         if mode == 'entity':
-            index = draw('target', self._target_logits(trunk, action, summary),
-                         self.target_mask(encoded, kind, selected, trace.get('command')), teacher.get('target') if teacher else None)
+            logits = yield '_target_logits', (trunk, action, summary)
+            index = draw('target', logits, self.target_mask(encoded, kind, selected, trace.get('command')),
+                         teacher.get('target') if teacher else None)
             result['target'] = encoded['entities'][index]['id']
         build_mask, placement_unavailable = None, False
         if kind == 'build':
-            angle = draw('angle', self._angle_logits(trunk, action), np.ones(config['angle_bins'], bool),
-                         teacher.get('angle') if teacher else None)
+            logits = yield '_angle_logits', (trunk, action)
+            angle = draw('angle', logits, np.ones(config['angle_bins'], bool), teacher.get('angle') if teacher else None)
             if config['placement_mode'] == 'full_mask':
                 from build_placement import mask_for
                 build_mask = mask_for(config, encoded, selected[0], obj, angle)
@@ -1820,7 +1845,7 @@ class NeuralPolicy:
                 from build_placement import categorical_masks, coarse_features
                 build_features = coarse_features(build_mask, n)
                 cell_mask, _ = categorical_masks(build_mask, n)
-            logits = self._location(trunk, action, summary, build_features)
+            logits = yield '_location', (trunk, action, summary, build_features)
             # One 256x256 distribution, drawn as its map cell and then the offset within it.
             cell = draw('cell', logits.logsumexp(1), cell_mask, teacher.get('cell') if teacher else None)
             if build_mask is not None:

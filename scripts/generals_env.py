@@ -8,6 +8,7 @@ from pathlib import Path
 import queue
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from time import perf_counter
 
 
@@ -34,6 +35,8 @@ class GeneralsEnv:
         self.done = True
         self.headed = headed
         self.request_id = 0
+        # One request at a time: with concurrent sides (run_episode), both actors may ask placement queries.
+        self.request_lock = threading.Lock()
         self.responses = queue.Queue()
         self.log = Path(log_path).open('w', encoding='utf-8') if log_path else None
         self.process = subprocess.Popen(
@@ -93,16 +96,17 @@ class GeneralsEnv:
         return response
 
     def _request(self, command, **payload):
-        self.request_id += 1
-        request = {'request_id': self.request_id, 'command': command, **payload}
-        try:
-            self.process.stdin.write(json.dumps(request, allow_nan=False) + '\n')
-            self.process.stdin.flush()
-        except (BrokenPipeError, OSError):
-            if self.process.poll() == 0:
-                raise EngineClosed('Game window closed') from None
-            raise EnvironmentError('Engine process is unavailable') from None
-        return self._response(self.request_id, wait_while_paused=self.headed and command == 'step')
+        with self.request_lock:
+            self.request_id += 1
+            request = {'request_id': self.request_id, 'command': command, **payload}
+            try:
+                self.process.stdin.write(json.dumps(request, allow_nan=False) + '\n')
+                self.process.stdin.flush()
+            except (BrokenPipeError, OSError):
+                if self.process.poll() == 0:
+                    raise EngineClosed('Game window closed') from None
+                raise EnvironmentError('Engine process is unavailable') from None
+            return self._response(self.request_id, wait_while_paused=self.headed and command == 'step')
 
     def reset(self, map_path, *, seed=1, max_frames=36000, starting_cash=10000,
               opponent_kind='policy', opponent_faction='random', learning_side=0, record_replay=False,
@@ -193,8 +197,12 @@ def placement_options(policies):
 
 def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, trajectory=None,
                 opponent_kind='policy', opponent_faction='random', learning_side=0, record_replay=False,
-                policy_factions=None, on_transition=None):
+                policy_factions=None, on_transition=None, concurrent_sides=False):
     """Each policy implements reset(), act(observation, map_features, frame) and feedback().
+
+    concurrent_sides: the controlled players act in parallel threads (each actor's state, rng and connection are its
+    own; engine requests take turns). For policies on an inference server: one side encodes while the other waits on
+    the network, instead of every look paying both round trips in turn (6 Dec 2026: a cloud GPU ~60 ms away).
 
     Reward is terminal win/loss only; timeout is truncation with zero reward. on_transition(observations,
     next_observations, next_frame, feedback, actions) sees every step, also without a trajectory file.
@@ -224,6 +232,7 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
             policy.placement_query = lambda builder, template, angle, bins, player=player: env.placement(
                 player, builder, template, angle, bins)
     stream = Path(trajectory).open('w', encoding='utf-8') if trajectory else None
+    sides = None
     def write(record):
         if stream:
             stream.write(json.dumps(record, allow_nan=False) + '\n')
@@ -242,14 +251,20 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
                 warm_up = getattr(getattr(policy, 'policy', None), 'warm_up', None)
                 if warm_up is not None:
                     warm_up(policy, state['observations'][str(p)], map_features, state['frame'])
+        sides = ThreadPoolExecutor(len(policies)) if concurrent_sides and len(policies) > 1 else None
         while not env.done:
             actions = {}
-            for p, policy in zip(env.controlled_players, policies):
-                before = policy.counters['decisions']
-                start = perf_counter()
-                actions[p] = policy.act(state['observations'][str(p)], map_features, state['frame'])
-                if getattr(env, 'headed', False) and policy.counters['decisions'] != before:
-                    decision_ms.append((perf_counter()-start)*1000)
+            if sides:
+                acting = {p: sides.submit(policy.act, state['observations'][str(p)], map_features, state['frame'])
+                          for p, policy in zip(env.controlled_players, policies)}
+                actions = {p: future.result() for p, future in acting.items()}
+            else:
+                for p, policy in zip(env.controlled_players, policies):
+                    before = policy.counters['decisions']
+                    start = perf_counter()
+                    actions[p] = policy.act(state['observations'][str(p)], map_features, state['frame'])
+                    if getattr(env, 'headed', False) and policy.counters['decisions'] != before:
+                        decision_ms.append((perf_counter()-start)*1000)
             advance = step_ticks(policies, state['frame'], ticks, env.metadata['ticks_per_second'])
             try:
                 successor = env.step(actions, ticks=advance, placement=placement)
@@ -287,5 +302,7 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
         write({'record': 'footer', 'completed': not closed, **summary})
         return summary
     finally:
+        if sides:
+            sides.shutdown()
         if stream:
             stream.close()

@@ -93,6 +93,15 @@ if(RTS_BUILD_GENERALS)
     add_subdirectory(Generals)
 endif()
 
+# GeneralsAI playtest engine (preset win32-vcpkg-playtest): headed play against the model only, never exports or
+# simulations (it refuses -headless). GENERALS_ONLINE is set only under GeneralsMD/Code/GameEngine, so the device code
+# moved to Core (W3DView: GeneralsOnline's aspect-scaled camera) builds as retail; this sets it there too.
+option(GENERALSAI_PLAYTEST "Playtest-only engine: GeneralsOnline camera in the device code; refuses -headless" OFF)
+if(GENERALSAI_PLAYTEST AND TARGET z_gameenginedevice AND TARGET z_gameengine)
+    target_compile_definitions(z_gameenginedevice PRIVATE GENERALS_ONLINE)
+    target_compile_definitions(z_gameengine PRIVATE GENERALSAI_PLAYTEST)
+endif()
+
 option(RTS_REPLAY_PROBE_SYMBOLS "Write a linker map for local replay crash diagnosis" OFF)
 if(RTS_REPLAY_PROBE_SYMBOLS AND MSVC AND TARGET z_generals)
     target_link_options(z_generals PRIVATE /MAP)

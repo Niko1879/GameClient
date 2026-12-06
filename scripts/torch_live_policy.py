@@ -42,9 +42,20 @@ class TorchLivePolicy(NeuralPolicy):
         out = model.encode_batch([encoded])
         core, state = model.core(out['core_input'][:, None], torch.zeros((1, 1), dtype=torch.bool, device=model.device),
                                  self.initial_state() if state is None else state)
-        return {'core': core[:, 0], 'state': state, 'value': Tensor(float(model.values(core[:, 0])[0])),
+        return {'core': core[:, 0], 'state': state, **self.first_heads(core[:, 0])[0],
                 'keys': out['keys'], 'features': out['features'], 'map': out['map'],
                 'pixels': out['pixels'], 'real': out['real']}
+
+    def first_heads(self, core):
+        """Per row of a batch of core outputs, what every look needs before it acts or not: the value, the action
+        logits and the raw pace (paced networks), on the CPU with one transfer for the whole batch."""
+        from generals_policy import paced_network
+        model = self.model
+        logits = model.action_logits(core).float().cpu()
+        values = model.values(core).float().cpu()
+        pace = model.pace(core).float().cpu().reshape(len(core)) if paced_network(self.config) else None
+        return [{'value': Tensor(float(values[i])), 'action_logits': logits[i],
+                 'pace': None if pace is None else float(pace[i])} for i in range(len(core))]
 
     def _action(self, action):
         return self.model.indices([action])
@@ -54,16 +65,15 @@ class TorchLivePolicy(NeuralPolicy):
         # never drawn: pace switched off for network='paced', a forced constant rate for any other policy.
         if getattr(self, 'constant_pace', False):
             return 0.
-        from generals_policy import paced_network
-        if not paced_network(self.config):
+        if trunk['pace'] is None:  # not a paced network
             return None
         # pace_bias (evaluate_events --pace-bias): a play-time shift of log(orders/s); multiplies the order rate by
         # exp(bias) in every state, keeping the pace head's rises and falls (user, 2 Dec 2026: the APM input is a
         # weak pace control and an out-of-range input changes what the model does).
-        return float(self.model.pace(trunk['core'])[0])+getattr(self, 'pace_bias', 0.)
+        return trunk['pace']+getattr(self, 'pace_bias', 0.)
 
     def _action_logits(self, trunk):
-        return self.model.action_logits(trunk['core'])[0]
+        return trunk['action_logits']
 
     def _unit_begin(self, trunk, action):
         model = self.model

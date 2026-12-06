@@ -1,0 +1,336 @@
+"""Hard AI benchmark: one checkpoint against Hard AI, a fixed 96-game set (RL milestone 1's yardstick, 6 Dec 2026).
+
+The set: every one of the 12 AI generals (named per game: the engine's 'random' always gives Superweapon General)
+x 2 maps x both start positions x 2 seeds. Hard AI runs the --scripts SkirmishScripts.scb (default: the user's fixed
+scripts in the repo root), copied into this run's own runtime (the shipped file is hard-linked to many runtimes and
+is never touched).
+--mod DIR plays a script AI mod instead (e.g. the repo root's 'advanced AI'): DIR/INI/** is copied over the run
+runtime's Data/INI (loose files override the .big archives) and DIR/SkirmishScripts.scb replaces the scripts. Its INIs
+change rules for both sides, not only the AI.
+
+A game that reaches the time limit is decided by the hand critic (.cache/rl/critic.json, critic.py's per-minute-band
+logistic on value_metrics' differences): the replay is played back headless with -exportStats on the same runtime and
+the critic's win probability at the last 10 s snapshot picks the winner (p >= 0.5: ours). results.json keeps the
+engine outcome, the critic's probability and the verdict.
+
+Rerun to continue: finished games are kept. Refuses to start a game below 3 GiB available, stops below 1 GiB.
+
+  python -B scripts/play_vs_hard_ai.py --checkpoint X.npz --output DIR [--parallel 24] [--rating-input]
+  python -B scripts/play_vs_hard_ai.py judge GAME_DIR CRITIC   (internal: one time-limit game's stats + critic)
+"""
+import argparse
+import gzip
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'scripts'))
+for name in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+    os.environ[name] = '1'
+
+FACTIONS = ('FactionAmerica', 'FactionChina', 'FactionGLA', 'FactionAmericaLaserGeneral', 'FactionChinaTankGeneral',
+            'FactionGLAToxinGeneral', 'FactionAmericaAirForceGeneral', 'FactionChinaInfantryGeneral',
+            'FactionGLADemolitionGeneral', 'FactionAmericaSuperWeaponGeneral', 'FactionChinaNukeGeneral',
+            'FactionGLAStealthGeneral')
+MAPS = ('[RANK] TD NoBugsCars ZH v1', 'Tournament Desert')
+SEEDS = 2
+FPS = 60
+START_RAM, STOP_RAM = 3*1024**3, 1024**3
+
+
+def games():
+    """The fixed set, ordered so any prefix is balanced: each block of 12 has every general once, and the blocks
+    rotate map and side."""
+    out = []
+    for block in range(len(MAPS)*2*SEEDS):
+        m, side, s = block % len(MAPS), (block//len(MAPS)) % 2, block//(2*len(MAPS))
+        for f, faction in enumerate(FACTIONS):
+            out.append(dict(name=f'{faction[7:]}-m{m}-a{side}-s{s}', map=MAPS[m], side=side, faction=faction,
+                            seed=904000+1000*m+100*f+s))
+    return out
+
+
+def judge(folder, critic_path):
+    """A time-limit game: -exportStats playback of its replay on this run's runtime, then the critic's last p for
+    our player. Writes folder/judgement.json."""
+    import numpy as np
+    import value_metrics as vm
+    import replay_conversion as rc
+    from engine_runtime import PROFILE_ENV, disable_power_throttling, isolation_profile
+    from scheduled_capture import run_engine
+    disable_power_throttling()
+    folder = Path(folder).resolve()
+    output = folder.parents[1]
+    game = next(g for g in games() if g['name'] == folder.name)
+    # value_metrics.play_one's header parser refuses AI slots; its playback is only this. The game was recorded on
+    # this run's runtime with no data pack, so it plays back there as is (same engine, same Hard AI scripts).
+    profile = output/'judge-profiles'/folder.name
+    isolation_profile(ROOT/'replay-runtime/gameplay-profile', profile, maps=[game['map']])
+    replays = profile/'Replays'
+    for old in replays.iterdir():
+        old.unlink()
+    shutil.copy2(folder/'episode.rep', replays/'episode.rep')
+    os.environ[PROFILE_ENV] = str(profile)
+    code = run_engine([str(output/'runtime'/rc.ENGINE.name), '-headless', '-replay', 'episode.rep', '-exportStats'],
+                      cwd=output/'runtime', log_path=profile/'engine.log', timeout=1800,
+                      creationflags=subprocess.CREATE_NO_WINDOW)
+    written = list(replays.glob('*.gz'))
+    if len(written) != 1:
+        raise SystemExit(f'stats playback: exit {code}, {len(written)} stats files; see {profile/"engine.log"}')
+    stats_path = output/'stats'/f'{folder.name}.json.gz'
+    stats_path.parent.mkdir(exist_ok=True)
+    shutil.move(str(written[0]), stats_path)
+    shutil.rmtree(profile, ignore_errors=True)
+    stats = json.load(gzip.open(stats_path))
+    summary = json.loads((folder/'summary.json').read_text(encoding='utf-8'))
+    # Stats index = engine player - 1 (header slot s plays as engine player s+2, critic.py); our side is an AgentN.
+    ours = summary['controlled_players'][0]-1
+    players = stats['players']
+    names = {p['index']: p.get('displayName') for p in players}
+    if not str(names.get(ours, '')).startswith('Agent'):
+        raise SystemExit(f'our stats index {ours} is not an agent: stats players {names}')
+    # game_rows maps stats players to slots by display name; key them by stats index instead.
+    rows = vm.game_rows(stats, -1, names)
+    if not rows:
+        raise SystemExit(f'critic rows empty: stats players {names}')
+    a, b = sorted(names)
+    model = json.loads(Path(critic_path).read_text())
+    row = rows[-2] if ours == a else rows[-1]  # rows come in pairs per snapshot: (a vs b), (b vs a)
+
+    band = next(b_ for b_ in model['bands'] if b_['lo'] <= row['minute'] < b_['hi'] or b_ is model['bands'][-1])
+    z = (np.array([row[m] for m in model['metrics']], dtype=float)-band['mu'])/band['sd']
+    p = float(1/(1+np.exp(-np.clip(np.dot(z, band['w'][:-1])+band['w'][-1], -30, 30))))
+    result = dict(p_ours=round(p, 4), minute=row['minute'], our_index=ours, stats_players=names,
+                  metrics={m: row[m] for m in model['metrics']})
+    (folder/'judgement.json').write_text(json.dumps(result, indent=1))
+    print(json.dumps(result), flush=True)
+
+
+def outcome(folder):
+    summary = json.loads((folder/'summary.json').read_text(encoding='utf-8'))
+    reward = summary['rewards'][str(summary['controlled_players'][0])]
+    if summary['truncated']:
+        return summary, 'time limit'
+    return summary, 'win' if reward > 0 else 'loss' if reward < 0 else 'draw'
+
+
+def tally(results):
+    count = {}
+    for r in results.values():
+        count[r['verdict']] = count.get(r['verdict'], 0)+1
+    by = {}
+    for r in results.values():
+        by.setdefault(r['game']['faction'][7:], []).append(r['verdict'][0])
+    return dict(games=len(results), verdicts=count, by_faction={k: ''.join(sorted(v)) for k, v in sorted(by.items())})
+
+
+def main():
+    if sys.argv[1:2] == ['judge']:
+        return judge(sys.argv[2], sys.argv[3])
+    import cycle_runtime as cycle
+    from engine_runtime import PROFILE_ENV, disable_power_throttling, isolation_profile, preflight
+    from pipeline_resources import tree
+    import run_prepared_training as runner
+    from play_head_to_head import MAPS as MAP_SHA, start_inference_server
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--checkpoint', required=True)
+    parser.add_argument('--output', required=True)
+    parser.add_argument('--parallel', type=int, default=24)
+    parser.add_argument('--judges', type=int, default=2, help='Time-limit stats playbacks at once')
+    parser.add_argument('--minutes', type=float, default=25)
+    parser.add_argument('--scripts', help="Hard AI's SkirmishScripts.scb (default: --mod's, else the repo root's)")
+    parser.add_argument('--mod', help='A script AI mod folder: INI/ overrides and SkirmishScripts.scb')
+    parser.add_argument('--critic', default=str(ROOT/'.cache/rl/critic.json'))
+    parser.add_argument('--rating', type=float, default=2500)
+    parser.add_argument('--opponent-rating', type=float, default=2500, help='Rating input for the Hard AI side')
+    parser.add_argument('--rating-input', action='store_true', help='The model was trained with the rating input')
+    parser.add_argument('--apm', type=float, default=50)
+    parser.add_argument('--pace-bias', type=float, default=0.85)
+    parser.add_argument('--look-ms', type=float, default=500)
+    parser.add_argument('--inference-device', choices=('cpu', 'cuda'), default='cuda')
+    parser.add_argument('--limit', type=int, help='Play only the first N games of the set (smoke tests)')
+    args = parser.parse_args()
+    mod = Path(args.mod).resolve() if args.mod else None
+    if args.scripts is None:
+        args.scripts = str(mod/'SkirmishScripts.scb' if mod else ROOT/'SkirmishScripts.scb')
+    mod_files = sorted(p for p in (mod/'INI').rglob('*') if p.is_file()) if mod else []
+    disable_power_throttling()
+    if (Path(args.checkpoint).parent/'RATING_INPUT').exists() != args.rating_input:
+        raise SystemExit('Pass --rating-input exactly when the checkpoint has a RATING_INPUT marker')
+    output = Path(args.output).resolve()
+    (output/'logs').mkdir(parents=True, exist_ok=True)
+    frozen = output/'checkpoint.npz'
+    if not frozen.exists():
+        shutil.copy2(args.checkpoint, frozen)
+    meta = dict(checkpoint=str(Path(args.checkpoint).resolve()), checkpoint_sha256=cycle.digest(frozen),
+                engine_sha256=cycle.digest(runner.ENGINE), scripts_sha256=cycle.digest(args.scripts),
+                critic_sha256=cycle.digest(args.critic), minutes=args.minutes, rating=args.rating,
+                opponent_rating=args.opponent_rating, rating_input=args.rating_input, apm=args.apm,
+                pace_bias=args.pace_bias, look_ms=args.look_ms,
+                **({'mod_ini_sha256': {p.relative_to(mod).as_posix(): cycle.digest(p) for p in mod_files}} if mod else {}))
+    previous = cycle.load(output/'meta.json')
+    if previous and 'mod_ini_crc' in previous:  # read from the first preflight; checked again after this one
+        meta['mod_ini_crc'] = previous['mod_ini_crc']
+    if previous and previous != meta:
+        raise SystemExit('Output directory holds a different setup; use a new --output')
+    cycle.save(output/'meta.json', meta)
+
+    runtime = output/'runtime'
+    if not runtime.exists():
+        keep = lambda d, names: [n for n in names if n.lower().endswith(('.exe', '.log', '.dmp', '.tmp', '.jsonl'))
+                                 and n != runner.ENGINE.name]
+        shutil.copytree(runner.ENGINE.parent, runtime, copy_function=cycle.clone_file, ignore=keep)
+        target = runtime/'Data/Scripts/SkirmishScripts.scb'
+        target.unlink()  # break the hard link before writing: never touch the shared original
+        shutil.copyfile(args.scripts, target)
+        for path in mod_files:
+            destination = runtime/'Data'/path.relative_to(mod)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.unlink(missing_ok=True)  # a cloned file may be a hard link to the shared original
+            shutil.copyfile(path, destination)
+    assert cycle.digest(runtime/'Data/Scripts/SkirmishScripts.scb') == meta['scripts_sha256']
+    for name, digest in meta.get('mod_ini_sha256', {}).items():
+        assert cycle.digest(runtime/'Data'/name) == digest, name
+    engine = runtime/runner.ENGINE.name
+    profiles = []
+    for slot in range(args.parallel):
+        profile = output/f'profile-{slot}'
+        if not (profile/'Maps').is_dir():
+            isolation_profile(ROOT/'replay-runtime/gameplay-profile', profile, maps=list(MAPS))
+        for name in MAPS:
+            assert cycle.digest(profile/'Maps'/name/(name+'.map')) == MAP_SHA[name]
+        profiles.append(profile)
+    preflight(engine, profiles[0], output/'logs'/'preflight.log', 120)
+    if mod:  # the mod's rules have their own INI CRC: read it from the handshake and pin it for this run
+        import re
+        crc = int(re.search(r'"engine_ini_crc":\s*(\d+)', (output/'logs'/'preflight.log').read_text(
+            encoding='utf-8', errors='replace')).group(1))
+        if meta.setdefault('mod_ini_crc', crc) != crc:
+            raise SystemExit('The mod runtime INI CRC changed since this run started')
+        cycle.save(output/'meta.json', meta)
+
+    results_path = output/'results.json'
+    results = {r['game']['name']: r for r in (cycle.load(results_path) or [])}
+    todo = [g for g in games()[:args.limit] if g['name'] not in results]
+    failures, running, judging, waiting = {}, {}, {}, []
+    frames = str(round(args.minutes*60*FPS))
+    server = None
+    if todo:
+        import secrets
+        from inference_server import KEY_ENV
+        os.environ[KEY_ENV] = secrets.token_hex(16)
+        server = start_inference_server(args, output, [frozen], 'a')
+
+    def record(game, folder, summary, engine_outcome, judgement=None):
+        verdict = engine_outcome if judgement is None else ('win' if judgement['p_ours'] >= 0.5 else 'loss')
+        results[game['name']] = dict(game=game, outcome=engine_outcome, verdict=verdict,
+                                     minutes=round(summary['frame']/FPS/60, 2),
+                                     **({'critic': judgement} if judgement else {}),
+                                     side_stats=summary.get('side_stats'))
+        cycle.save(results_path, sorted(results.values(), key=lambda r: r['game']['name']))
+        print(json.dumps({'event': 'finished', 'game': game['name'], 'outcome': engine_outcome, 'verdict': verdict,
+                          **({'p_ours': judgement['p_ours']} if judgement else {}),
+                          'minutes': results[game['name']]['minutes']}), flush=True)
+
+    try:
+        while todo or running or judging or waiting:
+            if todo and (output/'DRAIN').exists():
+                todo.clear()
+                print(json.dumps({'event': 'draining', 'running': len(running)}), flush=True)
+            if tree().get('available_ram_bytes', 0) < STOP_RAM:
+                raise SystemExit('Under 1 GiB of RAM available; stopped. Rerun to continue.')
+            for slot in range(args.parallel):
+                if slot in running or not todo or tree().get('available_ram_bytes', 0) < START_RAM:
+                    continue
+                game = todo.pop(0)
+                folder = output/'games'/game['name']
+                if folder.exists():
+                    shutil.rmtree(folder)
+                folder.parent.mkdir(exist_ok=True)
+                profile = profiles[slot]
+                for stale in (profile/'Replays').glob('00000000*.rep'):
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
+                command = [sys.executable, '-B', str(ROOT/'scripts/evaluate_events.py'),
+                           '--checkpoint', str(frozen), '--exe', str(engine),
+                           '--map', str(profile/'Maps'/game['map']/(game['map']+'.map')),
+                           '--opponent-kind', 'hard_ai', '--bot-faction', game['faction'],
+                           '--learning-side', str(game['side']), '--seed', str(game['seed']),
+                           '--max-frames', frames, '--ticks', '6', '--output', str(folder),
+                           '--rating', str(args.rating), '--opponent-rating', str(args.opponent_rating),
+                           '--apm', str(args.apm), '--pace-bias', str(args.pace_bias), '--look-ms', str(args.look_ms),
+                           '--record-replay', '--no-trajectory', '--inference-server', server[2],
+                           *(['--mod-ini-crc', str(meta['mod_ini_crc'])] if mod else [])]
+                if args.rating_input:
+                    command += ['--rating-input']
+                os.environ[PROFILE_ENV] = str(profile.resolve())
+                log = (output/'logs'/(game['name']+'.log')).open('w', encoding='utf-8')
+                process, family = runner.spawn_owned_python(command, log)
+                running[slot] = (game, process, family, log, time.monotonic())
+                print(json.dumps({'event': 'started', 'game': game['name'], 'slot': slot}), flush=True)
+                time.sleep(2)
+            for slot, (game, process, family, log, start) in list(running.items()):
+                if process.poll() is None:
+                    continue
+                family.close()
+                log.close()
+                del running[slot]
+                folder = output/'games'/game['name']
+                if process.returncode or not (folder/'summary.json').exists():
+                    failures[game['name']] = failures.get(game['name'], 0)+1
+                    print(json.dumps({'event': 'game_failed', 'game': game['name'],
+                                      'attempt': failures[game['name']], 'log': log.name}), flush=True)
+                    if failures[game['name']] < 3:
+                        todo.append(game)
+                    continue
+                summary, engine_outcome = outcome(folder)
+                if engine_outcome == 'time limit':
+                    waiting.append(game)
+                else:
+                    record(game, folder, summary, engine_outcome)
+            while waiting and len(judging) < args.judges:
+                game = waiting.pop(0)
+                folder = output/'games'/game['name']
+                log = (output/'logs'/(game['name']+'.judge.log')).open('w', encoding='utf-8')
+                process, family = runner.spawn_owned_python(
+                    [sys.executable, '-B', str(ROOT/'scripts/play_vs_hard_ai.py'), 'judge', str(folder), args.critic], log)
+                judging[game['name']] = (game, process, family, log)
+            for name, (game, process, family, log) in list(judging.items()):
+                if process.poll() is None:
+                    continue
+                family.close()
+                log.close()
+                del judging[name]
+                folder = output/'games'/name
+                summary, engine_outcome = outcome(folder)
+                if process.returncode or not (folder/'judgement.json').exists():
+                    print(json.dumps({'event': 'judge_failed', 'game': name, 'log': log.name}), flush=True)
+                    record(game, folder, summary, engine_outcome)  # verdict stays 'time limit'
+                else:
+                    record(game, folder, summary, engine_outcome, json.loads((folder/'judgement.json').read_text()))
+            time.sleep(3)
+    finally:
+        for game, process, family, log, start in running.values():
+            family.close()
+            if process.poll() is None:
+                process.kill()
+            log.close()
+        for game, process, family, log in judging.values():
+            family.close()
+            if process.poll() is None:
+                process.kill()
+            log.close()
+        if server is not None:
+            server[0].kill(); server[0].wait(); server[1].close()
+    print(json.dumps({'event': 'all_games_done', **tally(results), 'results': str(results_path)}), flush=True)
+
+
+if __name__ == '__main__':
+    main()

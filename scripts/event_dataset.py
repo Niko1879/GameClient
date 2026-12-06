@@ -272,6 +272,9 @@ class EventDataset:
         # The acting player's own pace: the true value for reporting, the input unless blanked.
         pace = episode_apm(episode)
         shown = None if pace is None or apm_blanked(entry['match_key'], episode['player']) else pace
+        if 'apm_input' in entry:
+            # Self-play (RL) games: the APM input the policy was given in play, not its measured pace (6 Dec 2026).
+            shown = entry['apm_input']
         # Not stored in the shard: run_prepared_training.selection adds both players' identities from the
         # replay; a row's enemy is the one that is not its own (mixed vanilla/Tank/Nuke matches, 13 Nov 2026).
         identities = [tuple(i) for i in (entry.get('faction_identities') or ())]

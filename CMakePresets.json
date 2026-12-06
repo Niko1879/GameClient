@@ -159,6 +159,14 @@
             }
         },
         {
+            "name": "win32-vcpkg-playtest",
+            "inherits": "win32-vcpkg",
+            "displayName": "Windows 32bit VCPKG Playtest (headed play only; never exports or simulations)",
+            "cacheVariables": {
+                "GENERALSAI_PLAYTEST": "ON"
+            }
+        },
+        {
             "name": "win32-vcpkg-profile",
             "inherits": "win32-vcpkg",
             "displayName": "Windows 32bit VCPKG Profile",
