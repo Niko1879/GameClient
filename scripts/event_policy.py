@@ -29,13 +29,19 @@ MOD_TYPE_ALIASES = {'AmericaVehicleChinookForDrops': {
     'FactionAmericaAirForceGeneral': 'AFG_AmericaVehicleChinook'}}
 
 
+def mod_type_aliases(enemy_faction):
+    """{mod type: vocabulary type} against this enemy faction (live play and event_ingest.prepare_batch)."""
+    return {name: by_faction.get(enemy_faction, by_faction[None]) for name, by_faction in MOD_TYPE_ALIASES.items()}
+
+
 def alias_mod_types(observation, enemy_faction):
     """The observation with MOD_TYPE_ALIASES applied to every entity (unchanged when none occurs)."""
+    aliases = mod_type_aliases(enemy_faction)
+
     def fix(entities):
-        if not any(e['type'] in MOD_TYPE_ALIASES for e in entities):
+        if not any(e['type'] in aliases for e in entities):
             return entities
-        return [{**e, 'type': MOD_TYPE_ALIASES[e['type']].get(enemy_faction, MOD_TYPE_ALIASES[e['type']][None])}
-                if e['type'] in MOD_TYPE_ALIASES else e for e in entities]
+        return [{**e, 'type': aliases[e['type']]} if e['type'] in aliases else e for e in entities]
     return {**observation, 'own_entities': fix(observation['own_entities']),
             'known_nonowned_entities': fix(observation['known_nonowned_entities'])}
 

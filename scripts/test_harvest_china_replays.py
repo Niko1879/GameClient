@@ -137,6 +137,17 @@ class HarvestTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "active humans"):
             h.parse_replay(replay((3, 4, 8)))
 
+    def test_ai_slot_rejected_unless_allowed(self):
+        # The slot list our games against Advanced AI record (6 Dec 2026): Agent0 China vs a Hard USA AI.
+        data = replay().replace(b"HPlayer1,0,0,TT,-1,4,-1,-1,1", b"CH,1,2,1,-1")
+        with self.assertRaisesRegex(ValueError, "AI slot"):
+            h.parse_replay(data)
+        players = h.parse_replay(data, allow_ai=True)["players"]
+        self.assertEqual([p["name"] for p in players], ["Player0", "AI1"])
+        self.assertEqual((players[1]["ai"], players[1]["slot"], players[1]["header_faction"], players[1]["team"]),
+                         ("H", 1, "USA", -1))
+        self.assertNotIn("ai", players[0])
+
     def test_versions_are_required_not_guessed_from_release_names(self):
         self.assertEqual(h.advertised_version("<span>Game Version:</span><b>216b3eea</b>")[0], "216B3EEA")
         with self.assertRaises(ValueError):

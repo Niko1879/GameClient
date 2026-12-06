@@ -160,8 +160,10 @@ def parse_page(markup):
     return parser
 
 
-def parse_replay(data):
-    """Parse the retail-compatible header using Recorder.cpp's field layout."""
+def parse_replay(data, allow_ai=False):
+    """Parse the retail-compatible header using Recorder.cpp's field layout.
+
+    allow_ai: accept skirmish AI slots (players with an 'ai' difficulty letter) in the 1v1."""
     if not data.startswith(b"GENREP") or len(data) < 40:
         raise ValueError("Download is not a GENREP replay")
     p = 6
@@ -222,7 +224,18 @@ def parse_replay(data):
             slot += 1
             continue
         if slots[cursor] == "C":
-            raise ValueError("Replay contains an AI slot; expected human 1v1")
+            # Skirmish AI: C<difficulty>,<color>,<template>,<start>,<team>. Only our own games against the AI
+            # (RL, play_vs_hard_ai) are read with allow_ai; harvested replays must be human 1v1s.
+            ai = re.compile(r"C([A-Z]),(-?\d+),(-?\d+),(-?\d+),(-?\d+):").match(slots, cursor)
+            if not allow_ai or not ai:
+                raise ValueError("Replay contains an AI slot; expected human 1v1")
+            cursor = ai.end()
+            template = int(ai.group(3))
+            players.append({"slot": slot, "name": f"AI{slot}", "template_id": template,
+                            "header_faction": TEMPLATES.get(template, "Unknown"),
+                            "team": int(ai.group(5)), "ai": ai.group(1)})
+            slot += 1
+            continue
         match = human.match(slots, cursor)
         if not match:
             raise ValueError("Malformed human replay slot")

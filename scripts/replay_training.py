@@ -376,7 +376,8 @@ def export(args):
     require(user_data.is_dir(), "User-data directory missing")
     # Use the same parser as the harvesting pipeline, including Random headers.
     from harvest_china_replays import parse_replay, replay_release_exclusion
-    replay_header = parse_replay(replay.read_bytes())
+    # allow_ai: our own games against the skirmish AI (RL); every other export is a human 1v1.
+    replay_header = parse_replay(replay.read_bytes(), allow_ai=getattr(args, 'allow_ai', False))
     exclusion = replay_release_exclusion(replay_header['exe_crc'])
     require(exclusion is None, exclusion)
     require(not replay_header["desync"], "Replay header marks a desync")

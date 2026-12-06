@@ -23,7 +23,8 @@ def message_names():
 
 def binary_commands(path):
     data = Path(path).read_bytes()
-    header = parse_replay(data)
+    # Only the stream offset is read here: who may play (human 1v1, or against the AI) is the exporter's check.
+    header = parse_replay(data, allow_ai=True)
     position = header['commands_offset']
     widths = (4, 4, 1, 4, 4, 4, 12, 8, 16, 4, 2)
     while position < len(data):

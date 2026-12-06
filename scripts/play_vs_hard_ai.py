@@ -16,6 +16,7 @@ engine outcome, the critic's probability and the verdict.
 Rerun to continue: finished games are kept. Refuses to start a game below 3 GiB available, stops below 1 GiB.
 
   python -B scripts/play_vs_hard_ai.py --checkpoint X.npz --output DIR [--parallel 24] [--rating-input]
+  python -B scripts/play_vs_hard_ai.py parallel FILE N   (set a running collector's game count; see --parallel-file)
   python -B scripts/play_vs_hard_ai.py judge GAME_DIR CRITIC   (internal: one time-limit game's stats + critic)
 """
 import argparse
@@ -129,9 +130,33 @@ def tally(results):
     return dict(games=len(results), verdicts=count, by_faction={k: ''.join(sorted(v)) for k, v in sorted(by.items())})
 
 
+def set_parallel(path, count):
+    """The live game count of a collector (play_vs_hard_ai parallel FILE N)."""
+    if count < 0:
+        raise SystemExit('Game count must be 0 or more')
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(path.name+'.part')
+    part.write_text(f'{count}\n')
+    os.replace(part, path)
+
+
+def read_parallel(path, previous):
+    """The file's game count; the previous one while it is missing or mid-edit (a hand edit can be anything)."""
+    try:
+        count = int(Path(path).read_text().strip())
+    except (OSError, ValueError):
+        return previous
+    if count != previous:
+        print(json.dumps({'event': 'parallel', 'games': count, 'was': previous}), flush=True)
+    return max(0, count)
+
+
 def main():
     if sys.argv[1:2] == ['judge']:
         return judge(sys.argv[2], sys.argv[3])
+    if sys.argv[1:2] == ['parallel']:
+        return set_parallel(sys.argv[2], int(sys.argv[3]))
     import cycle_runtime as cycle
     from engine_runtime import PROFILE_ENV, disable_power_throttling, isolation_profile, preflight
     from pipeline_resources import tree
@@ -140,7 +165,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--checkpoint', required=True)
     parser.add_argument('--output', required=True)
-    parser.add_argument('--parallel', type=int, default=24)
+    parser.add_argument('--parallel', type=int, default=24,
+                        help='Games at once; with --parallel-file, only its starting value when the file is missing')
+    parser.add_argument('--parallel-file', help='Live game count, reread every few seconds (default OUTPUT/parallel.txt): '
+                        'raising it starts games at once, lowering it lets running games finish and starts no new ones')
     parser.add_argument('--judges', type=int, default=2, help='Time-limit stats playbacks at once')
     parser.add_argument('--minutes', type=float, default=25)
     parser.add_argument('--scripts', help="Hard AI's SkirmishScripts.scb (default: --mod's, else the repo root's)")
@@ -197,15 +225,22 @@ def main():
     for name, digest in meta.get('mod_ini_sha256', {}).items():
         assert cycle.digest(runtime/'Data'/name) == digest, name
     engine = runtime/runner.ENGINE.name
-    profiles = []
-    for slot in range(args.parallel):
-        profile = output/f'profile-{slot}'
-        if not (profile/'Maps').is_dir():
-            isolation_profile(ROOT/'replay-runtime/gameplay-profile', profile, maps=list(MAPS))
-        for name in MAPS:
-            assert cycle.digest(profile/'Maps'/name/(name+'.map')) == MAP_SHA[name]
-        profiles.append(profile)
-    preflight(engine, profiles[0], output/'logs'/'preflight.log', 120)
+    profiles = {}
+
+    def profile_for(slot):
+        """Slot's private profile, made when the slot first plays (the game count can rise while running)."""
+        if slot not in profiles:
+            profile = output/f'profile-{slot}'
+            if not (profile/'Maps').is_dir():
+                isolation_profile(ROOT/'replay-runtime/gameplay-profile', profile, maps=list(MAPS))
+            for name in MAPS:
+                assert cycle.digest(profile/'Maps'/name/(name+'.map')) == MAP_SHA[name]
+            profiles[slot] = profile
+        return profiles[slot]
+    parallel_file = Path(args.parallel_file).resolve() if args.parallel_file else output/'parallel.txt'
+    if not parallel_file.exists():
+        set_parallel(parallel_file, args.parallel)
+    preflight(engine, profile_for(0), output/'logs'/'preflight.log', 120)
     if mod:  # the mod's rules have their own INI CRC: read it from the handshake and pin it for this run
         import re
         crc = int(re.search(r'"engine_ini_crc":\s*(\d+)', (output/'logs'/'preflight.log').read_text(
@@ -237,6 +272,7 @@ def main():
                           **({'p_ours': judgement['p_ours']} if judgement else {}),
                           'minutes': results[game['name']]['minutes']}), flush=True)
 
+    wanted = read_parallel(parallel_file, args.parallel)
     try:
         while todo or running or judging or waiting:
             if todo and (output/'DRAIN').exists():
@@ -244,15 +280,17 @@ def main():
                 print(json.dumps({'event': 'draining', 'running': len(running)}), flush=True)
             if tree().get('available_ram_bytes', 0) < STOP_RAM:
                 raise SystemExit('Under 1 GiB of RAM available; stopped. Rerun to continue.')
-            for slot in range(args.parallel):
-                if slot in running or not todo or tree().get('available_ram_bytes', 0) < START_RAM:
+            wanted = read_parallel(parallel_file, wanted)
+            for slot in range(wanted):
+                # A count, not slot numbers: after lowering it, games in higher slots finish before new ones start.
+                if slot in running or not todo or len(running) >= wanted or tree().get('available_ram_bytes', 0) < START_RAM:
                     continue
                 game = todo.pop(0)
                 folder = output/'games'/game['name']
                 if folder.exists():
                     shutil.rmtree(folder)
                 folder.parent.mkdir(exist_ok=True)
-                profile = profiles[slot]
+                profile = profile_for(slot)
                 for stale in (profile/'Replays').glob('00000000*.rep'):
                     try:
                         stale.unlink()

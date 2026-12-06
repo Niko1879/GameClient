@@ -36,11 +36,25 @@ def check_vocabulary(frozen, observed):
         raise ValueError('Frozen event vocabulary does not cover this batch: '+json.dumps(missing))
 
 
+def _aliased(rows, aliases):
+    """Rows with entity types renamed: what live play does to a mod's types (event_policy.alias_mod_types)."""
+    for row in rows:
+        if 'observation' in row:
+            row = {**row, 'observation': {**row['observation'], **{key: [
+                {**e, 'type': aliases[e['type']]} if e['type'] in aliases else e for e in row['observation'][key]]
+                for key in ('own_entities', 'known_nonowned_entities')}}}
+        yield row
+
+
 def prepare_batch(dataset, output, config_path, *, action_catalog, minimum_ram=1024**3, workers=4,
-                  manifest_name='dataset.json', flat=False, catalog=None):
+                  manifest_name='dataset.json', flat=False, catalog=None, type_aliases=None):
+    """type_aliases: {mod type: vocabulary type}, applied to every row before encoding, as live play applies
+    event_policy.MOD_TYPE_ALIASES (our games against a script AI mod; RL, 6 Dec 2026). One process only."""
     from replay_loading import load_replays
     if type(workers) is not int or workers < 1:
         raise ValueError('Positive preparation worker count required')
+    if type_aliases and workers != 1:
+        raise ValueError('Type aliases are applied in this process: use one worker')
     input_path, output = Path(dataset).resolve(), Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     config = json.loads(Path(config_path).read_text())
@@ -72,6 +86,9 @@ def prepare_batch(dataset, output, config_path, *, action_catalog, minimum_ram=1
         if config['placement_mode'] == 'full_mask' and proof['audit'].get('placement_mode') != 'full_mask':
             raise ValueError('Full-mask preparation requires full-mask exports')
         games, observed, sources = load_replays([entry['trajectory']])
+        if type_aliases:
+            games = [{**game, 'rows': _aliased(game['rows'], type_aliases)} for game in games]
+            observed = {**observed, 'types': {type_aliases.get(t, t) for t in observed['types']}}
         if entry['split'] == 'train':
             check_vocabulary(config, observed)
         path = Path(entry['trajectory']).resolve()

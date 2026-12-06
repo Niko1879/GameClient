@@ -78,6 +78,21 @@ class IngestTests(unittest.TestCase):
                                                   manifest_name='batch-a.json', **options), first)
             load.assert_not_called()
 
+    def test_type_aliases_rename_entities_as_live_play_does(self):
+        from event_policy import alias_mod_types, mod_type_aliases
+        observation = {'own_entities': [{'id': 1, 'type': 'ChinaTankBattleMaster'}],
+                       'known_nonowned_entities': [{'id': 2, 'type': 'AmericaVehicleChinookForDrops'}], 'frame': 9}
+        rows = [{'frame': 9, 'observation': observation}, {'frame': 10}]  # light quiet rows carry none
+        aliases = mod_type_aliases('FactionAmericaLaserGeneral')
+        aliased = list(ingest._aliased(rows, aliases))
+        self.assertEqual(aliased[0]['observation'], alias_mod_types(observation, 'FactionAmericaLaserGeneral'))
+        self.assertEqual(aliased[0]['observation']['known_nonowned_entities'][0]['type'], 'Lazr_AmericaVehicleChinook')
+        self.assertEqual(aliased[1], {'frame': 10})
+        self.assertEqual(observation['known_nonowned_entities'][0]['type'], 'AmericaVehicleChinookForDrops')
+        with self.assertRaisesRegex(ValueError, 'one worker'):
+            ingest.prepare_batch(self.root/'none.json', self.root/'out', 'unused', action_catalog=None, workers=2,
+                                 type_aliases=aliases)
+
     def test_exports_from_another_observation_version_are_rejected(self):
         next(iter(self.proofs.values()))['audit']['observation_policy_version'] = 5
         with self.assertRaisesRegex(ValueError, 'different observation version'):
