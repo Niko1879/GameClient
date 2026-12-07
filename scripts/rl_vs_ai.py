@@ -55,9 +55,10 @@ CONFIG = dict(
     # Advantages: GAE over the critic's 10 s snapshots (train_events.RowWeights); 0.9 blames ~1-2 min before a value
     # drop (a lost last dozer), 1.0 is result minus value spread over the whole game.
     gae_lambda=0.9,
-    # Learner: one constant-LR pass over each update's games, fresh AdamW (train_events defaults: weight decay 0.1,
+    # Learner: constant-LR epochs over each update's games, fresh AdamW (train_events defaults: weight decay 0.1,
     # clip 5), bf16, all head weights 1; human rows per game and their weight are the anchor.
-    lr=3e-5, epochs=1, human_per_game=0.5, human_weight=1.0, lanes=96, unroll=64, reader_processes=8,
+    # The pilot (4 Dec: 2e-5, 1 epoch, ~110 steps over 5 updates) left the policy and validation NLL unmoved.
+    lr=1e-4, epochs=2, human_per_game=0.5, human_weight=1.0, lanes=96, unroll=64, reader_processes=8,
     max_gpu_mib=16000)
 
 
@@ -409,6 +410,7 @@ def loop(run):
                         state['pid'] = start_collector(run, config, state, j)
                         save(run/'state.json', state)
                     time.sleep(60)
+                config = load(run/'config.json')  # learner settings may change between updates
                 summary = build_update(run, config, j+1)
                 log(run, event='built', **summary, playing=tally(run/f'c{j}'))
                 upload_update(run, j+1)
