@@ -295,6 +295,45 @@ def load_block(stored, text, count, raw_size, crc, flags, strings, schemas, chec
         return ObjectView(frame, 0, observation=True)
 
 
+class LiveObservationStream:
+    """Live self-play's observations (7 Dec 2026): the engine's TrainingObservationBinary writes each look as a
+    GOBS1 block of one stream per episode, the direct capture's encoding of the observation the replay export
+    writes. The string and field-layout dictionaries grow across looks, so every state's bytes are read in order."""
+
+    def __init__(self):
+        self.strings, self.schemas, self.started = [], Layouts(), False
+        self.scan = json.JSONDecoder().raw_decode
+
+    def read(self, data):
+        """{player_index: observation as ordinary Python values} for one state's bytes."""
+        import io
+        stream = io.BytesIO(data)
+        if not self.started:
+            if stream.read(8) != MAGIC:
+                raise ValueError('Live observation stream lacks its signature')
+            self.started = True
+        observations = {}
+        while header := stream.read(BLOCK.size):
+            magic, meta_size, count, raw_size, stored_size, crc, flags = BLOCK.unpack(header)
+            if magic != b'BLK1' or flags not in (0, 1) or raw_size != count*9 or not count:
+                raise ValueError('Invalid live observation block')
+            text = stream.read(meta_size)
+            decoded = text.decode('utf-8')
+            envelope, end = self.scan(decoded)
+            if end != len(decoded):
+                raise ValueError('Invalid live observation envelope')
+            self.strings.extend(envelope['strings'])
+            for layout in envelope['schemas']:
+                self.schemas.append({self.strings[i]: k for k, i in enumerate(layout)})
+            record = envelope['record']
+            stored = stream.read(stored_size)
+            if record.get('record') != 'sample' or len(stored) != stored_size:
+                raise ValueError('Invalid live observation record')
+            view = load_block(stored, text, count, raw_size, crc, flags, self.strings, self.schemas, False)
+            observations[record['player_index']] = materialize(view)
+        return observations
+
+
 def trim_export(source, destination, last_frame, crc_comparisons):
     """Turn a CRC-diverged export into a finished one ending at `last_frame`.
 

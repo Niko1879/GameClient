@@ -30,6 +30,12 @@ OUTPUT/DRAIN: start no more games, finish the running ones. OUTPUT/DONE is writt
 
 Stats playback runs the run's own copy of the stats engine (value_metrics.BUILD, the local build: same game logic as
 the pinned engine plus the stats exporter's builder counts, 7 Dec 2026), pinned in meta.json.
+
+--observation-format binary (default, 7 Dec 2026): games run on that same copy, which sends each look's observation
+as the replay export's binary encoding instead of a JSON tree (about half of a live engine's CPU went to the JSON).
+It must be one of replay_bootstrap.LIVE_ENGINES, each checked equal to the JSON observations over whole games
+(--observation-format both). The action catalogue, the export and so the training rows stay on the pinned engine;
+a replay's export replays it there, checking the game logic's CRCs. json: the pinned engine, as before.
 """
 import argparse
 import gzip
@@ -314,6 +320,9 @@ def main():
     parser.add_argument('--look-ms', type=float, default=500)
     parser.add_argument('--inference-device', choices=('cpu', 'cuda'), default='cuda')
     parser.add_argument('--limit', type=int, help='Play only the first N games of the set (smoke tests)')
+    parser.add_argument('--observation-format', choices=('binary', 'json', 'both'), default='binary',
+                        help='binary/both: games on the run\'s copy of the local build (a LIVE_ENGINES entry); '
+                             'both checks every binary observation against the JSON one')
     args = parser.parse_args()
     mod = Path(args.mod).resolve() if args.mod else None
     if args.scripts is None:
@@ -339,20 +348,22 @@ def main():
                                                  else vm.BUILD),
                 minutes=args.minutes, rating=args.rating,
                 opponent_rating=args.opponent_rating, rating_input=args.rating_input, apm=args.apm,
-                pace_bias=args.pace_bias, look_ms=args.look_ms,
+                pace_bias=args.pace_bias, look_ms=args.look_ms, observation_format=args.observation_format,
                 **({'mod_ini_sha256': {p.relative_to(mod).as_posix(): cycle.digest(p) for p in mod_files}} if mod else {}),
                 **({'training': args.training, 'export': args.export} if args.training is not None else {}))
     previous = cycle.load(output/'meta.json')
     if previous and 'mod_ini_crc' in previous:  # read from the first preflight; checked again after this one
         meta['mod_ini_crc'] = previous['mod_ini_crc']
     # The critic only labels time limits here (RL refits it between updates): not part of a run's identity.
-    same = lambda m: {k: v for k, v in m.items() if k != 'critic_sha256'}
+    # Nor is the observation encoding: the same observations, checked equal (a collection may switch on resume).
+    same = lambda m: {k: v for k, v in m.items() if k not in ('critic_sha256', 'observation_format')}
     if previous and same(previous) != same(meta):
         raise SystemExit('Output directory holds a different setup; use a new --output')
     cycle.save(output/'meta.json', meta)
 
     runtime = make_runtime(output, meta, args.scripts, mod)
-    engine = runtime/runner.ENGINE.name
+    engine = runtime/runner.ENGINE.name  # the pinned engine: preflight, action catalogue
+    live_engine = engine if args.observation_format == 'json' else runtime/STATS_EXE
     profiles = {}
 
     def profile_for(slot):
@@ -442,7 +453,8 @@ def main():
                     except OSError:
                         pass
                 command = [sys.executable, '-B', str(ROOT/'scripts/evaluate_events.py'),
-                           '--checkpoint', str(frozen), '--exe', str(engine),
+                           '--checkpoint', str(frozen), '--exe', str(live_engine),
+                           '--observation-format', args.observation_format,
                            '--map', str(profile/'Maps'/game['map']/(game['map']+'.map')),
                            '--opponent-kind', 'hard_ai', '--bot-faction', game['faction'],
                            '--learning-side', str(game['side']), '--seed', str(game['seed']),

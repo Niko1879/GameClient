@@ -87,9 +87,21 @@ def check_live_rules(metadata, deployment):
     require(metadata['ticks_per_second'] == deployment['ticks_per_second'], 'Live rate differs from declared deployment')
 
 
+# Live-play builds of a pinned engine: {build sha256: pinned engine sha256}. Each sends the pinned engine's
+# observations (checked equal over whole games: play_vs_hard_ai --observation-format both) with the same game logic
+# (its replays export on the pinned engine with every recorded CRC check passing).
+LIVE_ENGINES = {
+    # 7 Dec 2026, binary live observations (TrainingObservationBinary) + builder counts: 2 games vs Advanced AI,
+    # 19,316 + 31,244 observations equal; both replays exported on the pinned engine, CRCs passing.
+    '2775ee043bfe65fa36200a04c7b45b19b4813dd1da06959e387f6927b674731b':
+        '2a01799282a560d083acc6ac524e40fe2c9c2658d3cf3dae517c2a3d0e0e9105',
+}
+
+
 def check_live_provenance(metadata, executable_sha256, deployment):
-    """Check the pinned engine as well as its gameplay rules."""
-    require(executable_sha256 == deployment['engine_sha256'], 'Live executable differs from declared deployment')
+    """Check the pinned engine (or a LIVE_ENGINES build of it) as well as its gameplay rules."""
+    require(LIVE_ENGINES.get(executable_sha256, executable_sha256) == deployment['engine_sha256'],
+            'Live executable differs from declared deployment')
     check_live_rules(metadata, deployment)
 
 

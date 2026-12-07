@@ -44,6 +44,10 @@ void TrainingObserveValidation(Int playerIndex, const std::string &feedback);
 class SpecialPowerTemplate;
 void TrainingObserveSpecialPower(const Object *source, const SpecialPowerTemplate *power, const Coord3D *target);
 std::string TrainingObservationJSON(Int playerIndex);
+// The same observation as GOBS1 bytes of the episode's stream (scripts/binary_replay.py LiveObservationStream).
+std::string TrainingObservationBinary(Int playerIndex);
+// For the parity check: the JSON observation, leaving the look's template_stats delta to the binary one.
+std::string TrainingObservationJSONCheck(Int playerIndex);
 std::string TrainingMapJSON();
 std::string TrainingTemplateCatalogJSON();
 Bool TrainingHasAttackMoveCommand(Object *object);

@@ -55,6 +55,10 @@ bool botSlots[2] = {false, false};
 Json episodeSetup;
 Json pendingReset, lastFeedback = Json::array();
 std::vector<GameMessage *> pendingCRCs;
+// Per episode (reset's observation_format): "json" (TrainingObservationJSON), "binary" (TrainingObservationBinary's
+// GOBS1 stream, base64 in "observation_stream"; headless only, as every state must reach the client in order to
+// keep the stream's dictionaries) or "both" (the parity check: scripts/generals_env.py compares them).
+std::string observationFormat = "json";
 struct LeaveEpisode {};
 struct CloseEnvironment {};
 
@@ -322,16 +326,43 @@ void identifyPlayers()
 }
 bool controlledSlot(int slot) { return !botSlots[slot] && slot != humanSlot; }
 
+std::string base64(const std::string &bytes)
+{
+    static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string text;
+    text.reserve((bytes.size()+2)/3*4);
+    size_t i = 0;
+    for (; i+2 < bytes.size(); i += 3) {
+        const unsigned v = (static_cast<unsigned char>(bytes[i]) << 16) | (static_cast<unsigned char>(bytes[i+1]) << 8)
+            | static_cast<unsigned char>(bytes[i+2]);
+        text += digits[v >> 18]; text += digits[(v >> 12) & 63]; text += digits[(v >> 6) & 63]; text += digits[v & 63];
+    }
+    if (i < bytes.size()) {
+        const bool two = i+1 < bytes.size();
+        const unsigned v = (static_cast<unsigned char>(bytes[i]) << 16) | (two ? static_cast<unsigned char>(bytes[i+1]) << 8 : 0);
+        text += digits[v >> 18]; text += digits[(v >> 12) & 63];
+        text += two ? digits[(v >> 6) & 63] : '='; text += '=';
+    }
+    return text;
+}
+
 Json state()
 {
     identifyPlayers();
     bool dead[2];
-    Json observations = Json::object(), rewards = Json::object();
+    Json observations = Json::object(), rewards = Json::object(), streamPlayers = Json::array();
+    std::string stream;
     for (int slot = 0; slot < 2; ++slot) {
         const int i = playerIndices[slot];
         dead[slot] = ThePlayerList->getNthPlayer(i)->isPlayerDead();
-        if (!actorJob || controlledSlot(slot))
-            observations[std::to_string(i)] = Json::parse(TrainingObservationJSON(i));
+        if (actorJob && !controlledSlot(slot)) continue;
+        if (observationFormat != "binary")
+            observations[std::to_string(i)] = Json::parse(observationFormat == "both" ? TrainingObservationJSONCheck(i)
+                                                                                         : TrainingObservationJSON(i));
+        if (observationFormat != "json") {
+            stream += TrainingObservationBinary(i);
+            streamPlayers.push_back(i);
+        }
     }
     const bool terminated = dead[0] || dead[1];
     const bool truncated = !terminated && TheGameLogic->getFrame() >= maxFrames;
@@ -342,6 +373,10 @@ Json state()
                      {"observations", observations}, {"rewards", rewards},
                      {"terminated", terminated}, {"truncated", truncated},
                      {"action_feedback", lastFeedback}};
+    if (observationFormat != "json") {
+        response["observation_stream"] = base64(stream);
+        response["observation_stream_players"] = std::move(streamPlayers);
+    }
     response["controlled_players"] = Json::array();
     if (headed) response["action_frame"] = actionFrame;
     for (int slot = 0; slot < 2; ++slot)
@@ -439,6 +474,10 @@ void reset(const Json &request)
     require(!map.empty(), "Map is required");
     const Json recordReplay = request.value("record_replay", Json(false));
     require(recordReplay.is_boolean(), "record_replay must be a boolean");
+    const std::string format = request.value("observation_format", std::string("json"));
+    require(format == "json" || format == "binary" || format == "both", "observation_format must be json, binary or both");
+    require(format == "json" || !headed, "Headed play drops states while the model decides: JSON observations only");
+    observationFormat = format;
     stopRecording();
     if (TheGameLogic->isInGame()) TheGameLogic->clearGameData(FALSE);
     // The isolated profile's Last Replay; the client renames it per episode.

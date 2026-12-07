@@ -26,8 +26,16 @@ class GeneralsEnv:
     reset() and step() return a joint state; each policy is handed only
     state['observations'][str(player)]. A headed engine continues to simulate
     while a policy decides and validates the resulting action at execution time.
+
+    observation_format (headless only): 'json', 'binary' (the engine's GOBS1 stream, binary_replay
+    LiveObservationStream: no JSON tree per look, 7 Dec 2026) or 'both' (each binary observation is checked equal to
+    the JSON one, then used: the parity check).
     """
-    def __init__(self, executable, *, timeout=60, log_path=None, headed=False):
+    def __init__(self, executable, *, timeout=60, log_path=None, headed=False, observation_format='json'):
+        if observation_format not in ('json', 'binary', 'both') or (headed and observation_format != 'json'):
+            raise ValueError('observation_format: json, binary or both; headed play takes json')
+        self.observation_format = observation_format
+        self.stream = None
         self.executable = Path(executable).resolve()
         self.timeout = timeout
         self.players = []
@@ -125,7 +133,13 @@ class GeneralsEnv:
                                max_frames=max_frames, starting_cash=starting_cash,
                                opponent_kind=opponent_kind, opponent_faction=opponent_faction,
                                learning_side=learning_side, record_replay=record_replay,
-                               **({'policy_factions': list(policy_factions)} if policy_factions else {}))
+                               **({'policy_factions': list(policy_factions)} if policy_factions else {}),
+                               **({'observation_format': self.observation_format}
+                                  if self.observation_format != 'json' else {}))
+        if self.observation_format != 'json':
+            from binary_replay import LiveObservationStream
+            self.stream = LiveObservationStream()
+        self._decode(result)
         self.players = result['players']
         self.controlled_players = result['controlled_players']
         self.done = result['terminated'] or result['truncated']
@@ -141,8 +155,29 @@ class GeneralsEnv:
         if not set(actions).issubset(map(str, self.controlled_players)):
             raise ValueError('Unknown controlled player')
         result = self._request('step', actions=actions, ticks=ticks, **(placement or {}))
+        self._decode(result)
         self.done = result['terminated'] or result['truncated']
         return result
+
+    def _decode(self, state):
+        """Binary formats: the state's observations from its bytes of the episode's stream."""
+        if self.observation_format == 'json':
+            return
+        if 'observation_stream' not in state:
+            raise EnvironmentError('The engine sent no binary observations (an engine without them?)')
+        import base64
+        decoded = self.stream.read(base64.b64decode(state.pop('observation_stream')))
+        if sorted(decoded) != sorted(state.pop('observation_stream_players')):
+            raise EnvironmentError('Binary observations differ from their declared players')
+        decoded = {str(p): o for p, o in decoded.items()}
+        if self.observation_format == 'both':
+            for player, observation in decoded.items():
+                difference = first_difference(state['observations'][player], observation)
+                if difference:
+                    raise EnvironmentError(f"Binary observation of player {player} at frame {state['frame']} "
+                                           f"differs from JSON at {difference}")
+            self.compared = getattr(self, 'compared', 0)+len(decoded)
+        state['observations'] = decoded
 
     def placement(self, player, builder, template, angle_index, bins):
         if self.done or player not in self.controlled_players:
@@ -180,6 +215,23 @@ class GeneralsEnv:
 
     def __exit__(self, *exception):
         self.close()
+
+
+def first_difference(a, b, path='observation'):
+    """The first path where two decoded observations differ (values and types: True is not 1), else None. Key order
+    is not compared: the JSON writer orders some objects differently from the direct capture (whose order the
+    training rows have)."""
+    if type(a) is not type(b):
+        return f'{path}: {type(a).__name__} {a!r:.80} vs {type(b).__name__} {b!r:.80}'
+    if isinstance(a, dict):
+        if a.keys() != b.keys():
+            return f'{path}: keys {sorted(set(a) ^ set(b))}'
+        return next((d for k in a if (d := first_difference(a[k], b[k], f'{path}.{k}'))), None)
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return f'{path}: length {len(a)} vs {len(b)}'
+        return next((d for i, (x, y) in enumerate(zip(a, b)) if (d := first_difference(x, y, f'{path}[{i}]'))), None)
+    return None if a == b else f'{path}: {a!r:.80} vs {b!r:.80}'
 
 
 def placement_options(policies):

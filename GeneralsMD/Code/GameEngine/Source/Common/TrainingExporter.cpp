@@ -63,6 +63,7 @@
 #include <memory>
 #include <array>
 #include <optional>
+#include <sstream>
 #include <cstdint>
 #include <algorithm>
 #include <cstring>
@@ -152,6 +153,11 @@ std::array<unsigned, MAX_PLAYER_COUNT> observedSightingRemovals{}, temporarySigh
 std::array<std::optional<unsigned>, MAX_PLAYER_COUNT> lastSample, lastCommand;
 std::array<Json, MAX_PLAYER_COUNT> submissions, validations;
 std::array<Json, MAX_PLAYER_COUNT> liveObservations;
+// Live self-play's binary observations (TrainingObservationBinary): one GOBS1 stream per episode, its string and
+// field-layout dictionaries growing across looks as in an export file.
+std::ostringstream liveBinaryStream;
+std::unique_ptr<training_binary::Writer<Json>> liveBinaryWriter;
+training_binary::Buffer liveBinaryBuffer;
 std::array<std::vector<unsigned>, MAX_PLAYER_COUNT> replaySelection;
 std::array<std::array<std::vector<unsigned>, 10>, MAX_PLAYER_COUNT> replayTeams;
 constexpr double placementTau = 6.2831853071795864769;
@@ -1631,6 +1637,8 @@ void TrainingObservationReset()
     observedSightingRemovals.fill(0); temporarySightingsForgotten.fill(0);
     submissions.fill(Json()); validations.fill(Json());
     liveObservations.fill(Json());
+    liveBinaryWriter.reset();
+    liveBinaryBuffer.clear();
     observationLookups.commandSets.clear(); observationLookups.docks.clear();
     std::fill(retainedTemplates.begin(), retainedTemplates.end(), RetainedTemplate{});
     std::fill(effectTemplates.begin(), effectTemplates.end(), std::make_pair(static_cast<const ThingTemplate *>(nullptr), static_cast<int>(EFFECT_NONE)));
@@ -1829,6 +1837,38 @@ std::string TrainingObservationJSON(Int index)
     Json &snapshot = liveObservations.at(index);
     snapshot = observation(player, TheGameLogic->getFrame(), std::move(snapshot));
     return snapshot.dump();
+}
+// The parity check (self-play observation_format "both"): the JSON observation, then the arms catalogue's
+// per-player counters rewound, so the binary observation of the same look reports the same template_stats delta.
+std::string TrainingObservationJSONCheck(Int index)
+{
+    const size_t weapons = armsCatalog.weaponsSent.at(index), armors = armsCatalog.armorsSent.at(index);
+    std::string text = TrainingObservationJSON(index);
+    armsCatalog.weaponsSent[index] = weapons;
+    armsCatalog.armorsSent[index] = armors;
+    return text;
+}
+// The same observation as the replay export's direct capture writes it (7 Dec 2026): no JSON tree is built, dumped
+// and parsed again per look, which was about half of a live engine's CPU. Returns this look's bytes of the
+// episode's stream (the stream signature first, after TrainingObservationReset); the reader keeps the dictionaries.
+std::string TrainingObservationBinary(Int index)
+{
+    Player *player = ThePlayerList->getNthPlayer(index);
+    if (!player) throw std::runtime_error("Unknown observation player");
+    if (!liveBinaryWriter) {
+        liveBinaryStream.str(std::string());
+        liveBinaryStream.clear();
+        liveBinaryWriter = std::make_unique<training_binary::Writer<Json>>(liveBinaryStream);
+    }
+    const unsigned frame = TheGameLogic->getFrame();
+    static const Json noActions = Json::array();  // replay placement masks only (fullPlacementMask): never live
+    directObservation(*liveBinaryWriter, player, frame, noActions, liveBinaryBuffer);
+    Json record = Json::object();
+    record["record"] = "sample"; record["player_index"] = index; record["frame"] = frame;
+    liveBinaryWriter->write(record, &liveBinaryBuffer);
+    std::string bytes = liveBinaryStream.str();
+    liveBinaryStream.str(std::string());
+    return bytes;
 }
 std::string TrainingMapJSON() { return mapFeatures().dump(); }
 namespace {
@@ -2107,7 +2147,7 @@ void TrainingExporterCapturePreCommands()
             assembly.stop();
             // Replay selection bookkeeping is needed only for full-grid export.
             if (binaryFormat && observed)
-                directObservation(p, frame, sample["actions"], pendingDirectBuffers[i]);
+                directObservation(*binaryWriter, p, frame, sample["actions"], pendingDirectBuffers[i]);
             else if (binaryFormat) {
                 directSightingUpdate(p, frame);
                 pendingDirectBuffers[i].clear();

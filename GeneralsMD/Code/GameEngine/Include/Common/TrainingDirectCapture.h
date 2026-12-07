@@ -445,10 +445,12 @@ void directSightingUpdate(Player *player, unsigned frame)
     observeObjects(player, frame, [](Object *) {});
 }
 
-void directObservation(Player *player, unsigned frame, const Json &actions, DirectBuffer &buffer)
+// writer: the export file's, or live self-play's per-episode stream (TrainingObservationBinary).
+void directObservation(training_binary::Writer<Json> &writer, Player *player, unsigned frame, const Json &actions,
+                       DirectBuffer &buffer)
 {
     ExportTimer timer(EXPORT_DIRECT_OBSERVATION);
-    DirectOutput out{*binaryWriter, buffer};
+    DirectOutput out{writer, buffer};
     out.writer.begin(buffer);
     const char *names[] = {"player", "own_entities", "known_nonowned_entities", "visibility_grid",
         "observation_policy_version", "last_submission", "last_validation", "template_stats",

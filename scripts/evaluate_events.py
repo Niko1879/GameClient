@@ -67,7 +67,8 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
     if args.mod_ini_crc is not None:  # a script AI mod's rules, declared by the caller (play_vs_hard_ai --mod)
         deployment = {**deployment, 'engine_ini_crc': args.mod_ini_crc}
     policy = load(args.checkpoint, args.rating_input, getattr(args, 'inference_server', None))
-    with GeneralsEnv(args.exe, log_path=output/'engine.log', headed=args.headed) as env:
+    with GeneralsEnv(args.exe, log_path=output/'engine.log', headed=args.headed,
+                     observation_format=getattr(args, 'observation_format', 'json')) as env:
         engine_sha256 = _digest(args.exe)
         if args.headed:
             # The explicitly chosen local engine includes the headed bridge.
@@ -113,6 +114,8 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                               # Both sides wait on the inference server at once (one network round trip per look).
                               concurrent_sides=bool(getattr(args, 'inference_server', None)) and not args.headed)
         summary['side_stats'] = {player: s.result() for player, s in stats.items()}
+        if getattr(env, 'compared', 0):  # --observation-format both: each one equal to its JSON observation
+            summary['binary_observations_checked'] = env.compared
         if args.headed and args.keep_window and not summary['truncated']:
             print('Match finished. Close the game window to return to the launcher.', flush=True)
             env.process.wait()
@@ -153,6 +156,9 @@ def make_parser():
     parser.add_argument('--device', help='Torch inference device (cuda = the ROCm/CUDA GPU, cpu); default: headless '
                         'games use the NumPy policy, headed games cuda')
     parser.add_argument('--keep-window', action='store_true', help='Keep a headed game open after victory or defeat')
+    parser.add_argument('--observation-format', choices=('json', 'binary', 'both'), default='json',
+                        help="Headless: the engine's observation encoding (generals_env.GeneralsEnv); binary needs an "
+                             'engine with TrainingObservationBinary (replay_bootstrap.LIVE_ENGINES)')
     parser.add_argument('--inference-server', metavar='HOST:PORT',
                         help='Decide on inference_server.py (batched across games; key in GENERALS_INFERENCE_KEY): this '
                              'process only encodes, and loads no weights or torch')
