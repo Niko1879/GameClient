@@ -61,6 +61,10 @@ CONFIG = dict(
     # The critic is refitted at every update on our games against this AI (+ critic_games), alone: a human-fit
     # critic read the AI's normal early lead as our mistake and u1 unlearned its economy (7 Dec; rl_critic.py).
     critic_games=['.cache/vs-ai/v16-advanced-ai'],
+    # ...of which the critic sees only the last critic_window collections (critic_games first, then this run's in
+    # order): a critic fitted on an older, weaker policy's games lags an improving one (ai1 u5/u6: advantages
+    # leaned +0.04-0.08, then the win rate fell 46% -> 33%).
+    critic_window=3,
     # No update is trained when its mean advantage in any of the first 10 minutes (>= 200 snapshots) is beyond this.
     max_minute_advantage=0.15,
     # Overnight guards (the loop stops, draining the collection): human validation NLL above nll_baseline (u0's,
@@ -187,6 +191,9 @@ sha256sum ~/rl/ckpt/u0/weights.npz
     finally:
         ssh(run, 'rm -f ~/.rclone/rclone.conf', check=False)
     remote = ssh(run, 'sha256sum ~/rl/ckpt/u0/weights.npz').split()[0]
+    if remote != digest(run/'ckpt/u0/weights.npz'):  # a run from another start (init --checkpoint): send it
+        scp(run, run/'ckpt/u0/weights.npz', 'REMOTE:rl/ckpt/u0/weights.npz')
+        remote = ssh(run, 'sha256sum ~/rl/ckpt/u0/weights.npz').split()[0]
     if remote != digest(run/'ckpt/u0/weights.npz'):
         raise SystemExit('u0 on the GPU differs from the local u0')
     missing = ssh(run, """cd ~/rl && .venv/bin/python - <<'EOF'
@@ -301,8 +308,8 @@ def build_update(run, config, j):
     from generals_policy import NeuralPolicy
     used = set(load(run/'used.json', []))
     # Refit the critic on every game against the AI so far (values for this update's games come from it).
-    rl_critic.fit(rl_critic.CRITIC, [ROOT/g for g in config['critic_games']]
-                  + [c for c in collections(run) if (c/'results.json').exists()], ai_only=True)
+    sources = [ROOT/g for g in config['critic_games']] + [c for c in collections(run) if (c/'results.json').exists()]
+    rl_critic.fit(rl_critic.CRITIC, sources[-config['critic_window']:], ai_only=True)
     critic = load(rl_critic.CRITIC)
     games = exported_games(run, used)
     identity = NeuralPolicy(load(BASE/'human.json')['config'], parameters=False).encoder.identity
