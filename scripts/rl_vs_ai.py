@@ -102,19 +102,20 @@ def ssh_args(run):
 
 
 def ssh(run, script, check=True, stdin=None):
-    """Run a bash script there; stdout as text."""
+    """Run a bash script there; stdout as text (stderr, where vast's login banner goes, only in errors)."""
     result = subprocess.run(ssh_args(run)+['bash -s'], input=(stdin or script).encode(), capture_output=True)
-    out = result.stdout.decode(errors='replace')+result.stderr.decode(errors='replace')
+    out = result.stdout.decode(errors='replace')
     if check and result.returncode:
-        raise RuntimeError(f'ssh failed ({result.returncode}): {out[-2000:]}')
+        raise RuntimeError(f'ssh failed ({result.returncode}): {(out+result.stderr.decode(errors="replace"))[-2000:]}')
     return out
 
 
 def scp(run, source, destination):
     host, port = ssh_base(run)
+    remote = lambda path: str(path).replace('REMOTE:', f'root@{host}:')  # either side may be the GPU's
     subprocess.run(['scp', '-q', '-i', KEY, '-P', port, '-o', 'StrictHostKeyChecking=accept-new',
-                    *([str(s) for s in source] if isinstance(source, list) else [str(source)]),
-                    destination.replace('REMOTE:', f'root@{host}:')], check=True)
+                    *[remote(s) for s in (source if isinstance(source, list) else [source])],
+                    remote(destination)], check=True)
 
 
 def push_code(run):
@@ -137,6 +138,8 @@ def setup(run):
     scp(run, BASE/'human.json', 'REMOTE:/root/rl/human.json')
     print(ssh(run, f"""set -euo pipefail
 cd ~/rl
+# torch.compile's Triton builds its launcher with a C compiler (runtime images have none)
+command -v gcc >/dev/null || {{ apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc libc6-dev; }} >/dev/null
 command -v uv >/dev/null || python3 -m pip install -q uv 2>/dev/null || pip install -q uv
 export PATH=$HOME/.local/bin:$PATH
 if [ ! -x .venv/bin/python ]; then
@@ -261,10 +264,15 @@ def tally(folder):
     return dict(games=len(results), **count)
 
 
+def collections(run):
+    """The collection folders cJ in order (not their cJ.log files)."""
+    return sorted((p for p in run.glob('c[0-9]*') if p.is_dir() and p.name[1:].isdigit()), key=lambda p: int(p.name[1:]))
+
+
 def exported_games(run, used):
     """Every exported game not used by an update yet: (collection folder, game folder, post)."""
     out = []
-    for collection in sorted(run.glob('c[0-9]*'), key=lambda p: int(p.name[1:])):
+    for collection in collections(run):
         if not collection.is_dir():
             continue
         for folder in sorted((collection/'games').glob('*')) if (collection/'games').exists() else []:
@@ -300,12 +308,12 @@ def build_update(run, config, j):
         stats = json.load(gzip.open(collection/'stats'/f'{folder.name}.json.gz'))
         values = rl_critic.series(stats, ours-1, critic)
         if summary['truncated']:
-            reward = 2*values[-1][1]-1 if config['time_limit_reward'] == 'critic' else 0.0
+            reward = float(2*values[-1][1]-1) if config['time_limit_reward'] == 'critic' else 0.0
         else:
             reward = float(summary['rewards'][str(ours)])
         advantages[post['match_key']] = {str(ours): dict(reward=reward, frames=[f for f, _ in values],
                                                           values=[p for _, p in values])}
-        rows.append(dict(game=f'{collection.name}/{folder.name}', faction=game['faction'][7:], reward=round(reward, 3),
+        rows.append(dict(game=f'{collection.name}/{folder.name}', faction=game['faction'][7:], reward=round(float(reward), 3),
                          truncated=summary['truncated'], minutes=round(summary['frame']/3600, 2), rows=post['rows']))
     out = run/'updates'/f'u{j}'
     out.mkdir(parents=True, exist_ok=True)
@@ -423,7 +431,7 @@ def loop(run):
 
 
 def status(run):
-    for collection in sorted(run.glob('c[0-9]*'), key=lambda p: int(p.name[1:])):
+    for collection in collections(run):
         if collection.is_dir():
             print(collection.name, json.dumps(tally(collection)), 'DONE' if (collection/'DONE').exists() else '')
     for update in sorted((run/'updates').glob('u*'), key=lambda p: int(p.name[1:])) if (run/'updates').exists() else []:

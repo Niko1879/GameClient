@@ -43,7 +43,7 @@ def main(update):
     rl = json.loads(rl_doc.read_text())['entries']
     train = [e for e in human['entries'] if e['split'] == 'train']
     validation = [e for e in human['entries'] if e['split'] == 'validation']
-    sample = random.Random(settings['seed']).sample(train, min(len(train), settings['human_per_game']*len(rl)))
+    sample = random.Random(settings['seed']).sample(train, min(len(train), round(settings['human_per_game']*len(rl))))
     for entry in sample+validation:
         link = data/entry['path']
         if not link.exists():
