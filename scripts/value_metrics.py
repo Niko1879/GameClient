@@ -123,6 +123,14 @@ ECONOMY = BUILDERS + ('SupplyTruck', 'Chinook', 'InfantryHacker', 'SupplyHelix')
 STEP_SECONDS, WINDOW_SECONDS, FPS = 10, 60, 60
 METRICS = ('income', 'army', 'structures', 'damage', 'damage_rate', 'kills', 'can_build', 'xp', 'cash')
 BINS = ((0, 3), (3, 6), (6, 10), (10, 15), (15, 60))
+# "Dozer hunted" (user, 7 Dec 2026): the meta sells the command centre early, so losing every builder locks a player
+# out of building for good (GLA can still train workers at a supply stash). Per side, not differences, from the
+# stats engine's counted builders/builderSources series (present since 7 Dec; absent in older stats files):
+# builders (dozers, workers; 0, 1, 2, 3+), has a builder source, one builder left and no source (one kill from
+# lockout), locked out (neither): each step of a dozer hunt gets its own weight (user, 7 Dec).
+BUILDER_CAP = 3
+BUILDER_FEATURES = ('my_builders', 'my_builder_source', 'my_last_builder', 'my_locked_out',
+                    'their_builders', 'their_builder_source', 'their_last_builder', 'their_locked_out')
 
 
 def _is(name, parts):
@@ -191,10 +199,17 @@ def game_rows(stats, winner_slot, header_names):
                 damage=s['damageValue'][i], damage_rate=(s['damageValue'][i]-s['damageValue'][j]),
                 kills=killed, can_build=float(builders > 0 or centres > 0), xp=points[-1] if points else 0,
                 cash=s['money'][i])
+        builder = {}
+        for idx, s in series.items():
+            if 'builders' in s:
+                count, source = s['builders'][i], s['builderSources'][i]
+                builder[idx] = (min(count, BUILDER_CAP), float(source > 0), float(count == 1 and source == 0),
+                                float(count == 0 and source == 0))
         a, b = sorted(value)
         for me, them in ((a, b), (b, a)):
+            extra = dict(zip(BUILDER_FEATURES, builder[me]+builder[them])) if builder else {}
             rows.append(dict(minute=t/FPS/60, won=float(slot[me] == winner_slot),
-                             **{m: value[me][m]-value[them][m] for m in METRICS}))
+                             **{m: value[me][m]-value[them][m] for m in METRICS}, **extra))
     return rows
 
 

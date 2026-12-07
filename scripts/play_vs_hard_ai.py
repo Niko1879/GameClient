@@ -26,6 +26,10 @@ OUTPUT/DRAIN: start no more games, finish the running ones. OUTPUT/DONE is writt
   python -B scripts/play_vs_hard_ai.py --checkpoint X.npz --output DIR [--parallel 24] [--rating-input]
   python -B scripts/play_vs_hard_ai.py parallel FILE N   (set a running collector's game count; see --parallel-file)
   python -B scripts/play_vs_hard_ai.py post GAME_DIR CRITIC   (internal: one game's post-game job)
+  python -B scripts/play_vs_hard_ai.py restat OUTPUT [--mod DIR] [--workers 8]   (stats again, current stats engine)
+
+Stats playback runs the run's own copy of the stats engine (value_metrics.BUILD, the local build: same game logic as
+the pinned engine plus the stats exporter's builder counts, 7 Dec 2026), pinned in meta.json.
 """
 import argparse
 import gzip
@@ -51,7 +55,8 @@ SEEDS = 2
 FPS = 60
 START_RAM, STOP_RAM = 3*1024**3, 1024**3
 TRAINING_SEED, TRAINING_MATCH_ID = 3_000_000, 9_100_000_000
-DEFAULT_CRITIC = ROOT/'.cache/rl-ai/critic-human.json'
+DEFAULT_CRITIC = ROOT/'.cache/rl-ai/critic.json'
+STATS_EXE = 'engine-stats.exe'
 
 
 def games():
@@ -101,7 +106,7 @@ def post(folder, critic_path):
     os.environ[PROFILE_ENV] = str(profile)
     os.environ['GENERALS_AI_USER_DATA'] = str(profile)
     started = time.time()
-    code = run_engine([str(runtime/rc.ENGINE.name), '-headless', '-replay', 'episode.rep', '-exportStats'],
+    code = run_engine([str(runtime/STATS_EXE), '-headless', '-replay', 'episode.rep', '-exportStats'],
                       cwd=runtime, log_path=profile/'engine.log', timeout=1800, creationflags=subprocess.CREATE_NO_WINDOW)
     written = list(replays.glob('*.gz'))
     if len(written) != 1:
@@ -172,6 +177,64 @@ def export_rows(folder, game, profile, output, meta):
                 export_seconds=round(time.time()-started, 1))
 
 
+def make_runtime(output, meta, scripts, mod):
+    """OUTPUT/runtime: the pinned engine's runtime with the AI's scripts, the mod's INI overrides and the stats
+    engine, each checked against meta.json."""
+    import cycle_runtime as cycle
+    import run_prepared_training as runner
+    import value_metrics as vm
+    runtime = output/'runtime'
+    if not runtime.exists():
+        keep = lambda d, names: [n for n in names if n.lower().endswith(('.exe', '.log', '.dmp', '.tmp', '.jsonl'))
+                                 and n != runner.ENGINE.name]
+        shutil.copytree(runner.ENGINE.parent, runtime, copy_function=cycle.clone_file, ignore=keep)
+        target = runtime/'Data/Scripts/SkirmishScripts.scb'
+        target.unlink()  # break the hard link before writing: never touch the shared original
+        shutil.copyfile(scripts, target)
+        for path in (sorted(p for p in (mod/'INI').rglob('*') if p.is_file()) if mod else []):
+            destination = runtime/'Data'/path.relative_to(mod)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.unlink(missing_ok=True)  # a cloned file may be a hard link to the shared original
+            shutil.copyfile(path, destination)
+    if not (runtime/STATS_EXE).exists():
+        shutil.copy2(vm.BUILD, runtime/STATS_EXE)
+    assert cycle.digest(runtime/'Data/Scripts/SkirmishScripts.scb') == meta['scripts_sha256']
+    for name, digest in meta.get('mod_ini_sha256', {}).items():
+        assert cycle.digest(runtime/'Data'/name) == digest, name
+    assert cycle.digest(runtime/STATS_EXE) == meta['stats_engine_sha256'], 'the stats engine changed since this run began'
+    return runtime
+
+
+def restat(output, mod, workers):
+    """Stats (and critic series) again for every game of a run, on the current stats engine: post jobs without the
+    export. For runs made before the stats engine had builder counts (the v16 benchmarks)."""
+    import cycle_runtime as cycle
+    import value_metrics as vm
+    from concurrent.futures import ThreadPoolExecutor
+    output = Path(output).resolve()
+    meta = json.loads((output/'meta.json').read_text(encoding='utf-8'))
+    meta.update(stats_engine_sha256=cycle.digest(vm.BUILD), export=False)
+    shutil.rmtree(output/'runtime', ignore_errors=True)  # rebuilt with this stats engine
+    (output/'meta.json').write_text(json.dumps(meta, indent=2))
+    scripts = mod/'SkirmishScripts.scb' if mod else ROOT/'SkirmishScripts.scb'
+    make_runtime(output, meta, scripts, mod)
+    by_name = {g['name']: g for g in games()}
+    folders = [f for f in sorted((output/'games').glob('*')) if (f/'episode.rep').exists() and (f/'summary.json').exists()]
+    for folder in folders:
+        if not (folder/'game.json').exists():
+            (folder/'game.json').write_text(json.dumps(by_name[folder.name]))
+    critic = str(DEFAULT_CRITIC if DEFAULT_CRITIC.exists() else ROOT/'.cache/rl-ai/critic-human.json')
+
+    def one(folder):
+        with (output/'logs'/f'{folder.name}.restat.log').open('w', encoding='utf-8') as log:
+            return folder.name, subprocess.run([sys.executable, '-B', str(ROOT/'scripts/play_vs_hard_ai.py'), 'post',
+                                                str(folder), critic], stdout=log, stderr=subprocess.STDOUT,
+                                               creationflags=subprocess.CREATE_NO_WINDOW).returncode
+    with ThreadPoolExecutor(workers) as pool:
+        failed = [name for name, code in pool.map(one, folders) if code]
+    print(json.dumps({'games': len(folders), 'failed': failed}))
+
+
 def outcome(folder):
     summary = json.loads((folder/'summary.json').read_text(encoding='utf-8'))
     reward = summary['rewards'][str(summary['controlled_players'][0])]
@@ -217,6 +280,10 @@ def main():
         return post(sys.argv[2], sys.argv[3])
     if sys.argv[1:2] == ['parallel']:
         return set_parallel(sys.argv[2], int(sys.argv[3]))
+    if sys.argv[1:2] == ['restat']:
+        rest = sys.argv[3:]
+        mod = Path(rest[rest.index('--mod')+1]).resolve() if '--mod' in rest else None
+        return restat(sys.argv[2], mod, int(rest[rest.index('--workers')+1]) if '--workers' in rest else 8)
     import cycle_runtime as cycle
     from engine_runtime import PROFILE_ENV, disable_power_throttling, isolation_profile, preflight
     from pipeline_resources import tree
@@ -252,6 +319,7 @@ def main():
     if args.scripts is None:
         args.scripts = str(mod/'SkirmishScripts.scb' if mod else ROOT/'SkirmishScripts.scb')
     mod_files = sorted(p for p in (mod/'INI').rglob('*') if p.is_file()) if mod else []
+    import value_metrics as vm
     if args.export and args.training is None:
         raise SystemExit('--export is for training games (--training): the fixed set has no match IDs')
     disable_power_throttling()
@@ -265,7 +333,11 @@ def main():
         shutil.copy2(args.checkpoint, frozen)
     meta = dict(checkpoint=str(Path(args.checkpoint).resolve()), checkpoint_sha256=cycle.digest(frozen),
                 engine_sha256=cycle.digest(runner.ENGINE), scripts_sha256=cycle.digest(args.scripts),
-                critic_sha256=cycle.digest(args.critic), minutes=args.minutes, rating=args.rating,
+                critic_sha256=cycle.digest(args.critic),
+                # The run's own copy once made (a later local rebuild does not change a run under way).
+                stats_engine_sha256=cycle.digest(output/'runtime'/STATS_EXE if (output/'runtime'/STATS_EXE).exists()
+                                                 else vm.BUILD),
+                minutes=args.minutes, rating=args.rating,
                 opponent_rating=args.opponent_rating, rating_input=args.rating_input, apm=args.apm,
                 pace_bias=args.pace_bias, look_ms=args.look_ms,
                 **({'mod_ini_sha256': {p.relative_to(mod).as_posix(): cycle.digest(p) for p in mod_files}} if mod else {}),
@@ -277,22 +349,7 @@ def main():
         raise SystemExit('Output directory holds a different setup; use a new --output')
     cycle.save(output/'meta.json', meta)
 
-    runtime = output/'runtime'
-    if not runtime.exists():
-        keep = lambda d, names: [n for n in names if n.lower().endswith(('.exe', '.log', '.dmp', '.tmp', '.jsonl'))
-                                 and n != runner.ENGINE.name]
-        shutil.copytree(runner.ENGINE.parent, runtime, copy_function=cycle.clone_file, ignore=keep)
-        target = runtime/'Data/Scripts/SkirmishScripts.scb'
-        target.unlink()  # break the hard link before writing: never touch the shared original
-        shutil.copyfile(args.scripts, target)
-        for path in mod_files:
-            destination = runtime/'Data'/path.relative_to(mod)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.unlink(missing_ok=True)  # a cloned file may be a hard link to the shared original
-            shutil.copyfile(path, destination)
-    assert cycle.digest(runtime/'Data/Scripts/SkirmishScripts.scb') == meta['scripts_sha256']
-    for name, digest in meta.get('mod_ini_sha256', {}).items():
-        assert cycle.digest(runtime/'Data'/name) == digest, name
+    runtime = make_runtime(output, meta, args.scripts, mod)
     engine = runtime/runner.ENGINE.name
     profiles = {}
 

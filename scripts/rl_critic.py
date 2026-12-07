@@ -1,13 +1,16 @@
 """The hand-crafted critic (results.md "Handcrafted value metrics vs outcome", 2 Dec 2026; moved from the RL pilot).
 
-A logistic regression on value_metrics' METRICS differences (me - opponent), one per game-minute band
-(value_metrics.BINS). It is the RL baseline (each row's advantage is the game's reward minus 2p-1 at the latest
-10 s snapshot) and play_vs_hard_ai's judge of time-limit games.
+A logistic regression per game-minute band (value_metrics.BINS) on value_metrics' differences (me - opponent) and
+each side's builder state (value_metrics.BUILDER_FEATURES: "dozer hunted", user 7 Dec 2026: after the meta early
+command-centre sell, losing every builder locks a player out of building for good). It is the RL baseline and
+advantage source (rl_vs_ai.py) and play_vs_hard_ai's judge of time-limit games.
 
-  python -B scripts/rl_critic.py fit-human OUT.json   # the 1,958 GO 1500+ games' stats (.cache/value-metrics)
+  python -B scripts/rl_critic.py fit OUT.json [--ai RUN_DIR ...]
 
-The human fit sees Hard AI's bonus money only through cash and what it buys (not moneyEarned); a refit on games
-against the AI is the fix once there are enough of them.
+fit: the 1,958 GO 1500+ human games' stats (.cache/value-metrics/stats, regenerated 7 Dec with builder counts) plus
+every decided game of the given play_vs_hard_ai runs (their stats/ and results.json; time limits have no true label
+and are left out). Games against the AI are where lockouts happen: humans rarely get dozer hunted early. Prints each
+band's fit and the mean win probability around our lockouts in the AI games (it should collapse).
 """
 import gzip
 import json
@@ -19,13 +22,21 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'scripts'))
 HUMAN_CRITIC = ROOT/'.cache/rl-ai/critic-human.json'
+CRITIC = ROOT/'.cache/rl-ai/critic.json'
 
 
-def fit(data):
+def features():
+    import value_metrics as vm
+    # can_build counted builders and centres from build/kill events: it missed sells, so it is replaced by the
+    # counted builder features.
+    return [m for m in vm.METRICS if m != 'can_build']+list(vm.BUILDER_FEATURES)
+
+
+def fit_rows(data, names):
     """Rows of value_metrics.game_rows (with 'won') -> the per-band model."""
     import value_metrics as vm
     minute = np.array([r['minute'] for r in data]); y = np.array([r['won'] for r in data])
-    x = np.array([[r[m] for m in vm.METRICS] for r in data], dtype=float)
+    x = np.array([[r[m] for m in names] for r in data], dtype=float)
     bands = []
     for lo, hi in vm.BINS:
         band = (minute >= lo) & (minute < hi)
@@ -34,10 +45,10 @@ def fit(data):
         loss, auc = vm._score((x[band]-mu)/sd, y[band], w)
         bands.append(dict(lo=lo, hi=hi, mu=mu.tolist(), sd=sd.tolist(), w=w.tolist(), rows=int(band.sum()),
                           train_log_loss=round(loss, 3), train_auc=round(auc, 3)))
-    return dict(metrics=list(vm.METRICS), bands=bands)
+    return dict(metrics=list(names), bands=bands)
 
 
-def fit_human(out):
+def human_rows():
     import value_metrics as vm
     from harvest_china_replays import parse_replay
     work = ROOT/'.cache/value-metrics'
@@ -50,14 +61,76 @@ def fit_human(out):
             continue
         names = {p['slot']: p['name'] for p in parse_replay(Path(sources[key]).read_bytes())['players']}
         data.extend(vm.game_rows(json.load(gzip.open(path)), winners[key], names))
-    model = fit(data)
+    return data
+
+
+def ai_games(run):
+    """(stats, our stats index, won) for every decided game of a play_vs_hard_ai run with stats."""
+    out = []
+    for r in json.loads((Path(run)/'results.json').read_text()):
+        stats_path = Path(run)/'stats'/f"{r['game']['name']}.json.gz"
+        if r['outcome'] not in ('win', 'loss') or not stats_path.exists():
+            continue
+        stats = json.load(gzip.open(stats_path))
+        ours = next(p['index'] for p in stats['players'] if str(p.get('displayName', '')).startswith('Agent'))
+        out.append((stats, ours, r['outcome'] == 'win'))
+    return out
+
+
+def ai_rows(games):
+    import value_metrics as vm
+    data = []
+    for stats, ours, won in games:
+        names = {p['index']: p.get('displayName') for p in stats['players']}
+        other = next(i for i in names if i != ours)
+        data.extend(vm.game_rows(stats, ours if won else other, names))
+    return data
+
+
+def fit(out, runs):
+    names = features()
+    human = human_rows()
+    missing = sum(names[-1] not in r for r in human)
+    if missing:
+        raise SystemExit(f'{missing} human rows lack builder features: regenerate .cache/value-metrics/stats')
+    games = [g for run in runs for g in ai_games(run)]
+    model = fit_rows(human+ai_rows(games), names)
+    model['fit'] = dict(human_rows=len(human), ai_games=len(games), runs=[str(r) for r in runs])
     Path(out).write_text(json.dumps(model, indent=1))
-    print(json.dumps([{k: b[k] for k in ('lo', 'hi', 'rows', 'train_log_loss', 'train_auc')} for b in model['bands']]))
+    for b in model['bands']:
+        print(json.dumps({k: b[k] for k in ('lo', 'hi', 'rows', 'train_log_loss', 'train_auc')}),
+              {m: round(w, 2) for m, w in zip(names, b['w'])})
+    lockout_check(games, model)
 
 
-def probability(model, minute, features):
+def lockout_check(games, model):
+    """Our win probability (AI games) in the minute before and after each stage of a dozer hunt: down to the last
+    builder with no command centre or stash, then locked out (neither). It should step down, then collapse."""
+    stages = {'last_builder': lambda b, s: b == 1 and s == 0, 'locked_out': lambda b, s: b == 0 and s == 0}
+    report = {}
+    for stage, test in stages.items():
+        before, after, games_at, won = [], [], 0, 0
+        for stats, ours, outcome in games:
+            mine = {p['index']: p for p in stats['timeSeries']['players']}[ours]
+            iv = stats['game']['snapshotInterval']
+            at = next((k*iv for k in range(len(mine['builders']))
+                       if k*iv > 600 and test(mine['builders'][k], mine['builderSources'][k])), None)
+            if at is None:
+                continue
+            s = series(stats, ours, model)
+            games_at += 1
+            won += outcome
+            before += [p for f, p in s if at-3600 <= f < at]
+            after += [p for f, p in s if at <= f < at+3600]
+        if games_at:
+            report[stage] = dict(games=games_at, won=won, mean_p_minute_before=round(float(np.mean(before)), 3),
+                                 mean_p_minute_after=round(float(np.mean(after)), 3))
+    print(json.dumps(report))
+
+
+def probability(model, minute, values):
     band = next(b for b in model['bands'] if b['lo'] <= minute < b['hi'] or b is model['bands'][-1])
-    z = (np.asarray(features, dtype=float)-band['mu'])/band['sd']
+    z = (np.asarray(values, dtype=float)-band['mu'])/band['sd']
     logit = float(np.dot(z, band['w'][:-1])+band['w'][-1])
     return 1/(1+np.exp(-np.clip(logit, -30, 30)))
 
@@ -71,12 +144,16 @@ def series(stats, ours, model):
     a, b = sorted(names)
     if ours not in (a, b):
         raise ValueError(f'stats index {ours} not among {names}')
+    missing = [m for m in model['metrics'] if rows and m not in rows[0]]
+    if missing:
+        raise ValueError(f'stats lack {missing}: played back on an engine without builder counts?')
     return [[round(row['minute']*3600), round(probability(model, row['minute'], [row[m] for m in model['metrics']]), 4)]
             for k, row in enumerate(rows) if (a, b)[k % 2] == ours]
 
 
 if __name__ == '__main__':
-    if sys.argv[1] == 'fit-human':
-        fit_human(sys.argv[2])
+    if sys.argv[1:2] == ['fit']:
+        args = sys.argv[3:]
+        fit(sys.argv[2], args[args.index('--ai')+1:] if '--ai' in args else [])
     else:
         raise SystemExit(__doc__)

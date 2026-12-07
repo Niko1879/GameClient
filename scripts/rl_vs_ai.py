@@ -9,9 +9,10 @@ Collection cJ plays checkpoint uJ (u0 = the supervised model) on the rented GPU'
 tunnel (servers for uJ on port set J % 2, so the next checkpoint's servers start while the last games of the one
 before finish). After collect_minutes and at least min_games exported games, update u(J+1) is built from every
 exported game not used yet (games of cJ and the late finishers of c(J-1)): each of our rows weighs its advantage, the
-game's reward (+1 win, -1 loss; a time limit 2p-1 with p the critic's last value) minus the critic's 2p-1 at the
-latest 10 s snapshot (REINFORCE with a baseline on every head, train_events.RowWeights), plus human anchor rows at
-human_weight. The learner (rl_learner.py) trains it there while cJ keeps playing; then cJ drains and c(J+1) starts on
+GAE advantage over the critic's 10 s snapshots (gae_lambda; the game's reward +1 win, -1 loss, a time limit 2p-1
+with p the critic's last value, closes the series; train_events.RowWeights, every head), plus human anchor rows at
+human_weight. The critic (rl_critic.py, .cache/rl-ai/critic.json) sees each side's builders and command centre, so
+being dozer hunted shows as a value collapse where it happens. The learner (rl_learner.py) trains it there while cJ keeps playing; then cJ drains and c(J+1) starts on
 the new weights. Each collection's results.json is that checkpoint's win rate against the AI (same settings as the
 benchmark, fresh seeds).
 
@@ -51,6 +52,9 @@ CONFIG = dict(
     collect_minutes=60, min_games=60, post_workers=2, servers=2,
     # Reward: a time limit scores 2p-1 with p the critic's last value ('critic'), or 0 ('zero').
     time_limit_reward='critic',
+    # Advantages: GAE over the critic's 10 s snapshots (train_events.RowWeights); 0.9 blames ~1-2 min before a value
+    # drop (a lost last dozer), 1.0 is result minus value spread over the whole game.
+    gae_lambda=0.9,
     # Learner: one constant-LR pass over each update's games, fresh AdamW (train_events defaults: weight decay 0.1,
     # clip 5), bf16, all head weights 1; human rows per game and their weight are the anchor.
     lr=3e-5, epochs=1, human_per_game=0.5, human_weight=1.0, lanes=96, unroll=64, reader_processes=8,
@@ -272,8 +276,12 @@ def exported_games(run, used):
 
 def build_update(run, config, j):
     """updates/uJ: rl.json (dataset entries), advantages.json, settings.json, shards.txt, summary.json."""
+    import gzip
+    import rl_critic
     from generals_policy import NeuralPolicy
     used = set(load(run/'used.json', []))
+    # Values from the current critic (refits apply to every game not used yet), not the post-game series.
+    critic = load(rl_critic.CRITIC)
     games = exported_games(run, used)
     identity = NeuralPolicy(load(BASE/'human.json')['config'], parameters=False).encoder.identity
     china = list(identity.player_identity('FactionChina'))
@@ -289,12 +297,14 @@ def build_update(run, config, j):
         entries.append(dict(entry, split='train', apm_input=float(config['apm']),
                             ratings={str(ours): rated(config['rating']), str(post['ai_player']): rated(config['opponent_rating'])},
                             faction_identities=[china, list(identity.player_identity(game['faction']))]))
+        stats = json.load(gzip.open(collection/'stats'/f'{folder.name}.json.gz'))
+        values = rl_critic.series(stats, ours-1, critic)
         if summary['truncated']:
-            reward = 2*post['p_ours']-1 if config['time_limit_reward'] == 'critic' else 0.0
+            reward = 2*values[-1][1]-1 if config['time_limit_reward'] == 'critic' else 0.0
         else:
             reward = float(summary['rewards'][str(ours)])
-        advantages[post['match_key']] = {str(ours): dict(reward=reward, frames=[f for f, _ in post['series']],
-                                                          values=[p for _, p in post['series']])}
+        advantages[post['match_key']] = {str(ours): dict(reward=reward, frames=[f for f, _ in values],
+                                                          values=[p for _, p in values])}
         rows.append(dict(game=f'{collection.name}/{folder.name}', faction=game['faction'][7:], reward=round(reward, 3),
                          truncated=summary['truncated'], minutes=round(summary['frame']/3600, 2), rows=post['rows']))
     out = run/'updates'/f'u{j}'
@@ -303,14 +313,15 @@ def build_update(run, config, j):
     save(out/'advantages.json', advantages)
     save(out/'settings.json', dict(init=f'ckpt/u{j-1}/weights.npz', seed=j,
                                    **{k: config[k] for k in ('lr', 'epochs', 'human_per_game', 'human_weight', 'lanes',
-                                                             'unroll', 'reader_processes', 'max_gpu_mib')}))
+                                                             'unroll', 'reader_processes', 'max_gpu_mib',
+                                                             'gae_lambda')}))
     (out/'shards.txt').write_text('\n'.join(shards))
     wins = sum(r['reward'] > 0 for r in rows)
     summary = dict(update=f'u{j}', games=len(rows), wins=wins, win_rate=round(wins/max(1, len(rows)), 3),
                    time_limits=sum(r['truncated'] for r in rows), rows=sum(r['rows'] for r in rows),
                    mean_minutes=round(sum(r['minutes'] for r in rows)/max(1, len(rows)), 2),
                    collections=sorted({r['game'].split('/')[0] for r in rows}))
-    save(out/'summary.json', dict(summary, games_list=rows))
+    save(out/'summary.json', dict(summary, critic_sha256=digest(rl_critic.CRITIC), games_list=rows))
     save(run/'used.json', sorted(used | set(advantages)))
     return summary
 

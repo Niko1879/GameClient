@@ -109,6 +109,11 @@ struct PlayerSnapshotData
 	Int moneyEarned;
 	Int moneySpent;
 	Real damageValue;  // GeneralsAI: cumulative value-weighted damage dealt (StatsExporterRecordDamage)
+	// GeneralsAI (7 Dec 2026, the RL critic's "dozer hunted" input): live builders (dozers, GLA workers) and
+	// finished structures that train them (command centres, GLA supply stashes; not under construction or sold).
+	// Counted, not derived from events: a sold command centre leaves no kill event.
+	Int builders;
+	Int builderSources;
 };
 
 struct PlayerStateData
@@ -266,6 +271,21 @@ static void initPlayerMapping()
 
 //-----------------------------------------------------------------------------
 
+struct BuilderCount { Int builders; Int sources; };
+
+static void countBuilders(Object *obj, void *userData)
+{
+	BuilderCount *count = static_cast<BuilderCount *>(userData);
+	if (obj == nullptr || obj->isEffectivelyDead())
+		return;
+	const char *name = obj->getTemplate()->getName().str();
+	if (obj->isKindOf(KINDOF_DOZER) || strstr(name, "InfantryWorker") != nullptr)
+		++count->builders;
+	else if ((obj->isKindOf(KINDOF_COMMANDCENTER) || strstr(name, "SupplyStash") != nullptr)
+			&& !obj->testStatus(OBJECT_STATUS_UNDER_CONSTRUCTION) && !obj->testStatus(OBJECT_STATUS_SOLD))
+		++count->sources;
+}
+
 void StatsExporterCollectSnapshot()
 {
 	if (ThePlayerList == nullptr || TheGameLogic == nullptr)
@@ -306,6 +326,10 @@ void StatsExporterCollectSnapshot()
 		pd.moneyEarned = sk->getTotalMoneyEarned();
 		pd.moneySpent = sk->getTotalMoneySpent();
 		pd.damageValue = s_state.damageValueDealt[i];
+		BuilderCount count = { 0, 0 };
+		player->iterateObjects(countBuilders, &count);
+		pd.builders = count.builders;
+		pd.builderSources = count.sources;
 
 		// Detect state changes and emit events
 		{
@@ -729,6 +753,8 @@ static ordered_json buildTimeSeriesJson()
 		ordered_json moneyEarned = ordered_json::array();
 		ordered_json moneySpent = ordered_json::array();
 		ordered_json damageValue = ordered_json::array();
+		ordered_json builders = ordered_json::array();
+		ordered_json builderSources = ordered_json::array();
 
 		for (size_t s = 0; s < s_state.snapshots.size(); ++s)
 		{
@@ -736,12 +762,16 @@ static ordered_json buildTimeSeriesJson()
 			moneyEarned.push_back(s_state.snapshots[s].players[pi].moneyEarned);
 			moneySpent.push_back(s_state.snapshots[s].players[pi].moneySpent);
 			damageValue.push_back(s_state.snapshots[s].players[pi].damageValue);
+			builders.push_back(s_state.snapshots[s].players[pi].builders);
+			builderSources.push_back(s_state.snapshots[s].players[pi].builderSources);
 		}
 
 		p["money"] = money;
 		p["moneyEarned"] = moneyEarned;
 		p["moneySpent"] = moneySpent;
 		p["damageValue"] = damageValue;
+		p["builders"] = builders;
+		p["builderSources"] = builderSources;
 		playersArr.push_back(p);
 	}
 

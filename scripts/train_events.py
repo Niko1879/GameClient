@@ -53,20 +53,35 @@ SELECT_ON = {'all': None, '1400+': ('by_rating', ('1400-1700', '1700+')), 'vanil
 
 
 class RowWeights:
-    """--advantages (RL, 6 Dec 2026): each training row's loss weight. A self-play row's weight is its advantage,
-    the game's result for that player (+1 win, -1 loss, 0 time limit) minus the critic's value 2p-1 at the latest
-    critic snapshot at or before the row's frame (0 before the first); with every head's term in the row's loss,
-    that is REINFORCE with a baseline on the whole action. Any other row (human data, the anchor) weighs
-    human_weight. The file: {"human_weight": w, "games": {match_key: {player: {"reward": R, "frames": [...],
-    "values": [p, ...]}}}}. Validation is unweighted."""
+    """--advantages (RL, 6 Dec 2026): each training row's loss weight. A game row's weight is its advantage at the
+    latest critic snapshot at or before the row's frame; with every head's term in the row's loss, that is a policy
+    gradient with a baseline on the whole action. Any other row (human data, the anchor) weighs human_weight.
+    The file: {"human_weight": w, "gae_lambda": l, "games": {match_key: {player: {"reward": R, "frames": [...],
+    "values": [p, ...]}}}}. Validation is unweighted.
+
+    Advantages are GAE over the critic's snapshots (7 Dec: credit where the value moves, e.g. at the loss of the
+    last dozer): with v_k = 2p_k-1, v_-1 = 0 before the first snapshot and v_K = R at the end, the residual
+    d_k = v_(k+1)-v_k and A_k = d_k + l*A_(k+1) (no discount: games are short). l = 1 (the default) gives R-v_k,
+    the pilot's REINFORCE with a baseline."""
 
     def __init__(self, path):
         document = json.loads(Path(path).read_text(encoding='utf-8'))
         self.human = float(document['human_weight'])
-        self.games = {key: {str(player): (float(side['reward']), np.asarray(side['frames'], dtype=np.int64),
-                                          2*np.asarray(side['values'], dtype=np.float64)-1)
+        self.gae_lambda = float(document.get('gae_lambda', 1.0))
+        self.games = {key: {str(player): self.advantages(float(side['reward']), side['frames'], side['values'])
                             for player, side in players.items()}
                       for key, players in document['games'].items()}
+
+    def advantages(self, reward, frames, values):
+        """(frames, A): A[0] applies before the first snapshot, A[k+1] from snapshot k's frame on."""
+        v = np.concatenate([[0.], 2*np.asarray(values, dtype=np.float64)-1, [reward]])
+        delta = v[1:]-v[:-1]
+        a = np.zeros(len(delta))
+        running = 0.
+        for k in range(len(delta)-1, -1, -1):
+            running = delta[k]+self.gae_lambda*running
+            a[k] = running
+        return np.asarray(frames, dtype=np.int64), a
 
     def __call__(self, rows):
         weights = np.full(len(rows), self.human, dtype=np.float32)
@@ -74,9 +89,8 @@ class RowWeights:
             game = self.games.get(row.get('match_key'))
             if game is None:
                 continue
-            reward, frames, values = game[str(row['player'])]
-            at = int(np.searchsorted(frames, row['frame'], side='right'))-1
-            weights[i] = reward-(values[at] if at >= 0 else 0.)
+            frames, a = game[str(row['player'])]
+            weights[i] = a[int(np.searchsorted(frames, row['frame'], side='right'))]
         return weights
 
 
