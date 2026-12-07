@@ -9,8 +9,8 @@ import numpy as np
 from train_events import RowWeights
 
 
-def weights(gae_lambda, reward=-1., values=(.6, .6, .1, .1)):
-    document = {'human_weight': .5, 'games': {'pgo:1': {'2': {'reward': reward, 'frames': [600, 1200, 1800, 2400],
+def weights(gae_lambda, reward=-1., values=(.6, .6, .1, .1), **extra):
+    document = {'human_weight': .5, **extra, 'games': {'pgo:1': {'2': {'reward': reward, 'frames': [600, 1200, 1800, 2400],
                                                                'values': list(values)}}}}
     if gae_lambda is not None:
         document['gae_lambda'] = gae_lambda
@@ -39,6 +39,13 @@ class RowWeightTests(unittest.TestCase):
         w = weights(.5)
         self.assertAlmostEqual(float(w[2]), -1.+.5*(0.+.5*-.2), places=6)
         self.assertAlmostEqual(float(w[1]), 0.+.5*float(w[2]), places=6)
+
+    def test_awr_weights_are_positive_capped_exponentials(self):
+        signed = weights(0.)
+        awr = weights(0., weighting='awr', awr_beta=.25, awr_max=3.)
+        np.testing.assert_allclose(awr[:5], np.minimum(np.exp(signed[:5]/.25), 3.), rtol=1e-6)
+        self.assertTrue((awr[:5] > 0).all())
+        self.assertAlmostEqual(float(awr[5]), .5)  # human rows keep human_weight
 
 
 if __name__ == '__main__':

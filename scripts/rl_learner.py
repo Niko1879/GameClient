@@ -51,7 +51,9 @@ def main(update):
     (data/'dataset.json').write_text(json.dumps({**header, 'entries': sample+validation+rl}))
     advantages = json.loads((u/'advantages.json').read_text())
     (u/'weights.json').write_text(json.dumps({'human_weight': settings['human_weight'],
-                                              'gae_lambda': settings['gae_lambda'], 'games': advantages}))
+                                              'gae_lambda': settings['gae_lambda'], 'weighting': settings['weighting'],
+                                              'awr_beta': settings['awr_beta'], 'awr_max': settings['awr_max'],
+                                              'games': advantages}))
     command = [python, '-B', str(HOME/'code/train_events.py'), 'train',
                '--dataset', str(data/'dataset.json'), '--output', str(u/'run'), '--init', str(HOME/settings['init']),
                '--advantages', str(u/'weights.json'), '--device', 'cuda', '--epochs', str(settings['epochs']),

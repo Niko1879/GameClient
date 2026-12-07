@@ -62,12 +62,21 @@ class RowWeights:
     Advantages are GAE over the critic's snapshots (7 Dec: credit where the value moves, e.g. at the loss of the
     last dozer): with v_k = 2p_k-1, v_-1 = 0 before the first snapshot and v_K = R at the end, the residual
     d_k = v_(k+1)-v_k and A_k = d_k + l*A_(k+1) (no discount: games are short). l = 1 (the default) gives R-v_k,
-    the pilot's REINFORCE with a baseline."""
+    the pilot's REINFORCE with a baseline.
+
+    "weighting": "awr" (7 Dec: the signed weights' LR band was too narrow for this model: 3e-5 barely moved it,
+    6e-5 drifted human validation NLL +11% in 37 steps) gives each game row min(exp(A/awr_beta), awr_max)
+    instead: advantage-weighted regression, never pushing probability away from an action."""
 
     def __init__(self, path):
         document = json.loads(Path(path).read_text(encoding='utf-8'))
         self.human = float(document['human_weight'])
         self.gae_lambda = float(document.get('gae_lambda', 1.0))
+        self.weighting = document.get('weighting', 'pg')
+        if self.weighting not in ('pg', 'awr'):
+            raise ValueError(f'Unknown weighting {self.weighting}')
+        self.awr_beta = float(document.get('awr_beta', 0.25))
+        self.awr_max = float(document.get('awr_max', 3.0))
         self.games = {key: {str(player): self.advantages(float(side['reward']), side['frames'], side['values'])
                             for player, side in players.items()}
                       for key, players in document['games'].items()}
@@ -90,7 +99,8 @@ class RowWeights:
             if game is None:
                 continue
             frames, a = game[str(row['player'])]
-            weights[i] = a[int(np.searchsorted(frames, row['frame'], side='right'))]
+            advantage = a[int(np.searchsorted(frames, row['frame'], side='right'))]
+            weights[i] = min(np.exp(advantage/self.awr_beta), self.awr_max) if self.weighting == 'awr' else advantage
         return weights
 
 

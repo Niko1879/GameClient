@@ -55,6 +55,9 @@ CONFIG = dict(
     # Advantages: GAE over the critic's 10 s snapshots (train_events.RowWeights); 0.9 blames ~1-2 min before a value
     # drop (a lost last dozer), 1.0 is result minus value spread over the whole game.
     gae_lambda=0.9,
+    # Row weights (train_events.RowWeights): 'awr' = min(exp(A/awr_beta), awr_max), all positive (7 Dec: signed
+    # 'pg' weights barely moved the policy at LR 3e-5 and drifted NLL +11% at 6e-5).
+    weighting='awr', awr_beta=0.25, awr_max=3.0,
     # The critic is refitted at every update on our games against this AI (+ critic_games), alone: a human-fit
     # critic read the AI's normal early lead as our mistake and u1 unlearned its economy (7 Dec; rl_critic.py).
     critic_games=['.cache/vs-ai/v16-advanced-ai'],
@@ -333,7 +336,7 @@ def build_update(run, config, j):
     save(out/'settings.json', dict(init=f'ckpt/u{j-1}/weights.npz', seed=j,
                                    **{k: config[k] for k in ('lr', 'epochs', 'human_per_game', 'human_weight', 'lanes',
                                                              'unroll', 'reader_processes', 'max_gpu_mib',
-                                                             'gae_lambda')}))
+                                                             'gae_lambda', 'weighting', 'awr_beta', 'awr_max')}))
     (out/'shards.txt').write_text('\n'.join(shards))
     wins = sum(r['reward'] > 0 for r in rows)
     summary = dict(update=f'u{j}', games=len(rows), wins=wins, win_rate=round(wins/max(1, len(rows)), 3),
