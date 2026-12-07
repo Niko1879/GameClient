@@ -162,8 +162,8 @@ def main():
     parser.add_argument('--servers', type=int, default=1,
                         help='Self-play (A and B the same checkpoint) with --inference-device: inference servers to run')
     parser.add_argument('--inference-address', action='append', default=[],
-                        help='Self-play on inference servers already running (HOST:PORT, repeatable; e.g. a cloud GPU '
-                             'through an SSH tunnel) serving the checkpoint; their key in GENERALS_INFERENCE_KEY')
+                        help='Inference servers already running (HOST:PORT, repeatable; e.g. a cloud GPU through an '
+                             'SSH tunnel), each serving both checkpoints; their key in GENERALS_INFERENCE_KEY')
     parser.add_argument('--trajectories', action='store_true',
                         help='Keep each game\'s full trajectory (games/<name>/episode.jsonl.gz, ~0.5 GB per 2 game minutes '
                              'before compression); by default the side stats are gathered during play and none is written')
@@ -229,9 +229,10 @@ def main():
     running = {}  # slot -> (game, process, family, log, start)
     frames = str(round(args.minutes*60*FPS))
     if args.inference_address:
-        if cycle.digest(frozen['a']) != cycle.digest(frozen['b']):
-            raise SystemExit('--inference-address is for self-play (A and B the same checkpoint)')
-        frozen['b'] = frozen['a']
+        # Games name models by sha256, so one server can hold both checkpoints (inference_server --checkpoint A
+        # --checkpoint B; 7 Dec: u4 vs v16 on the rented GPU).
+        if cycle.digest(frozen['a']) == cycle.digest(frozen['b']):
+            frozen['b'] = frozen['a']
         servers = {'pool': [(None, None, address) for address in args.inference_address]}
     else:
         servers = start_inference_servers(args, output, frozen) if args.inference_device and todo else {}
