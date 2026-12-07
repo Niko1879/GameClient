@@ -55,6 +55,14 @@ CONFIG = dict(
     # Advantages: GAE over the critic's 10 s snapshots (train_events.RowWeights); 0.9 blames ~1-2 min before a value
     # drop (a lost last dozer), 1.0 is result minus value spread over the whole game.
     gae_lambda=0.9,
+    # The critic is refitted at every update on our games against this AI (+ critic_games), alone: a human-fit
+    # critic read the AI's normal early lead as our mistake and u1 unlearned its economy (7 Dec; rl_critic.py).
+    critic_games=['.cache/vs-ai/v16-advanced-ai'],
+    # No update is trained when its mean advantage in any of the first 10 minutes (>= 200 snapshots) is beyond this.
+    max_minute_advantage=0.15,
+    # Overnight guards (the loop stops, draining the collection): human validation NLL above nll_baseline (u0's,
+    # measured) by more than max_nll_rise, or a collection of >= 60 games winning less than stop_win_rate.
+    nll_baseline=8.438, max_nll_rise=0.05, stop_win_rate=0.15,
     # Learner: constant-LR epochs over each update's games, fresh AdamW (train_events defaults: weight decay 0.1,
     # clip 5), bf16, all head weights 1; human rows per game and their weight are the anchor.
     # The pilot (4 Dec: 2e-5, 1 epoch, ~110 steps over 5 updates) left the policy and validation NLL unmoved.
@@ -289,7 +297,9 @@ def build_update(run, config, j):
     import rl_critic
     from generals_policy import NeuralPolicy
     used = set(load(run/'used.json', []))
-    # Values from the current critic (refits apply to every game not used yet), not the post-game series.
+    # Refit the critic on every game against the AI so far (values for this update's games come from it).
+    rl_critic.fit(rl_critic.CRITIC, [ROOT/g for g in config['critic_games']]
+                  + [c for c in collections(run) if (c/'results.json').exists()], ai_only=True)
     critic = load(rl_critic.CRITIC)
     games = exported_games(run, used)
     identity = NeuralPolicy(load(BASE/'human.json')['config'], parameters=False).encoder.identity
@@ -330,7 +340,13 @@ def build_update(run, config, j):
                    time_limits=sum(r['truncated'] for r in rows), rows=sum(r['rows'] for r in rows),
                    mean_minutes=round(sum(r['minutes'] for r in rows)/max(1, len(rows)), 2),
                    collections=sorted({r['game'].split('/')[0] for r in rows}))
+    profile = rl_critic.advantage_profile(advantages, config['gae_lambda'])
+    summary['minute_advantage'] = {m: mean for m, (n, mean, _) in profile.items() if m < 10}
     save(out/'summary.json', dict(summary, critic_sha256=digest(rl_critic.CRITIC), games_list=rows))
+    biased = {m: mean for m, (n, mean, _) in profile.items() if m < 10 and n >= 200
+              and abs(mean) > config['max_minute_advantage']}
+    if biased:
+        raise SystemExit(f'u{j}: critic biased against our play at minutes {biased} (mean advantage); not trained')
     save(run/'used.json', sorted(used | set(advantages)))
     return summary
 
@@ -382,6 +398,8 @@ def loop(run):
     """state: j (the collection playing uJ) and phase: serve -> collect -> train -> next."""
     config = load(run/'config.json')
     state = load(run/'state.json') or dict(j=0, phase='serve', key=secrets.token_hex(16))
+    if state['phase'] == 'drifted':
+        raise SystemExit(f"u{state['j']+1} drifted (log.jsonl): decide, then set state.json's phase back to 'serve'")
     tunnel = Tunnel(run, config)
     try:
         while True:
@@ -411,6 +429,12 @@ def loop(run):
                         save(run/'state.json', state)
                     time.sleep(60)
                 config = load(run/'config.json')  # learner settings may change between updates
+                playing = tally(run/f'c{j}')
+                played = playing.get('win', 0)+playing.get('loss', 0)
+                if j >= 1 and played >= 60 and playing.get('win', 0)/played < config['stop_win_rate']:
+                    (run/f'c{j}'/'DRAIN').touch()
+                    log(run, event='stopped', note=f'u{j} collapsed: {playing}; c{j} drains')
+                    return
                 summary = build_update(run, config, j+1)
                 log(run, event='built', **summary, playing=tally(run/f'c{j}'))
                 upload_update(run, j+1)
@@ -421,6 +445,13 @@ def loop(run):
                 train(run, j+1)
                 result = fetch(run, j+1)
                 log(run, event='updated', seconds=round(time.time()-started), **result)
+                if result['validation_nll'] > config['nll_baseline']*(1+config['max_nll_rise']):
+                    (run/f'c{j}'/'DRAIN').touch()
+                    state = dict(state, phase='drifted')
+                    save(run/'state.json', state)
+                    log(run, event='stopped', note=f"u{j+1} drifted: validation NLL {result['validation_nll']}; "
+                                                    f"not served; c{j} drains")
+                    return
                 (run/f'c{j}'/'DRAIN').touch()
                 log(run, event='drain', collection=f'c{j}', result=tally(run/f'c{j}'))
                 state = dict(state, j=j+1, phase='serve')

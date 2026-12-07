@@ -345,7 +345,9 @@ def main():
     previous = cycle.load(output/'meta.json')
     if previous and 'mod_ini_crc' in previous:  # read from the first preflight; checked again after this one
         meta['mod_ini_crc'] = previous['mod_ini_crc']
-    if previous and previous != meta:
+    # The critic only labels time limits here (RL refits it between updates): not part of a run's identity.
+    same = lambda m: {k: v for k, v in m.items() if k != 'critic_sha256'}
+    if previous and same(previous) != same(meta):
         raise SystemExit('Output directory holds a different setup; use a new --output')
     cycle.save(output/'meta.json', meta)
 

@@ -5,12 +5,17 @@ each side's builder state (value_metrics.BUILDER_FEATURES: "dozer hunted", user 
 command-centre sell, losing every builder locks a player out of building for good). It is the RL baseline and
 advantage source (rl_vs_ai.py) and play_vs_hard_ai's judge of time-limit games.
 
-  python -B scripts/rl_critic.py fit OUT.json [--ai RUN_DIR ...]
+  python -B scripts/rl_critic.py fit OUT.json [--ai-only] [--ai RUN_DIR ...]
 
 fit: the 1,958 GO 1500+ human games' stats (.cache/value-metrics/stats, regenerated 7 Dec with builder counts) plus
 every decided game of the given play_vs_hard_ai runs (their stats/ and results.json; time limits have no true label
 and are left out). Games against the AI are where lockouts happen: humans rarely get dozer hunted early. Prints each
 band's fit and the mean win probability around our lockouts in the AI games (it should collapse).
+
+--ai-only (7 Dec, after u1 collapsed): fit on the AI games alone. A human-fit critic reads the cheating AI's
+normal early lead (it spends ~2x by minute 2) as our mistake: its value fell 0.55 -> 0.29 in minutes 1-2 of nearly
+every game, GAE blamed the opener (mean advantage -0.48 at minute 1, 91% negative), and u1 unlearned its economy
+(1 win in 142). The RL critic must know what is normal against this opponent.
 """
 import gzip
 import json
@@ -32,19 +37,35 @@ def features():
     return [m for m in vm.METRICS if m != 'can_build']+list(vm.BUILDER_FEATURES)
 
 
+L2_GRID = (1e-3, 1e1, 1e2, 1e3, 1e4, 1e5)
+
+
 def fit_rows(data, names):
-    """Rows of value_metrics.game_rows (with 'won') -> the per-band model."""
+    """Rows of value_metrics.game_rows (with 'won' and 'game') -> the per-band model. Each band's L2 penalty is
+    chosen by 5-fold cross-validation over whole games (7 Dec: on ~250 AI games the later bands are separable, and
+    an unpenalised fit gave p of 0 or 1 with weights up to 24)."""
+    import hashlib
     import value_metrics as vm
     minute = np.array([r['minute'] for r in data]); y = np.array([r['won'] for r in data])
     x = np.array([[r[m] for m in names] for r in data], dtype=float)
+    fold = np.array([int(hashlib.sha256(str(r['game']).encode()).hexdigest(), 16) % 5 for r in data])
     bands = []
     for lo, hi in vm.BINS:
         band = (minute >= lo) & (minute < hi)
         mu, sd = x[band].mean(0), x[band].std(0)+1e-9
-        w = vm._fit((x[band]-mu)/sd, y[band])
-        loss, auc = vm._score((x[band]-mu)/sd, y[band], w)
-        bands.append(dict(lo=lo, hi=hi, mu=mu.tolist(), sd=sd.tolist(), w=w.tolist(), rows=int(band.sum()),
-                          train_log_loss=round(loss, 3), train_auc=round(auc, 3)))
+        z = (x-mu)/sd
+        held = {}
+        for l2 in L2_GRID:
+            total = 0.
+            for k in range(5):
+                tr, te = band & (fold != k), band & (fold == k)
+                total += vm._score(z[te], y[te], vm._fit(z[tr], y[tr], l2=l2))[0]*te.sum()
+            held[l2] = total/band.sum()
+        l2 = min(held, key=held.get)
+        w = vm._fit(z[band], y[band], l2=l2)
+        loss, auc = vm._score(z[band], y[band], w)
+        bands.append(dict(lo=lo, hi=hi, mu=mu.tolist(), sd=sd.tolist(), w=w.tolist(), rows=int(band.sum()), l2=l2,
+                          held_out_log_loss=round(held[l2], 3), train_log_loss=round(loss, 3), train_auc=round(auc, 3)))
     return dict(metrics=list(names), bands=bands)
 
 
@@ -60,7 +81,7 @@ def human_rows():
         if key not in winners or key not in sources:
             continue
         names = {p['slot']: p['name'] for p in parse_replay(Path(sources[key]).read_bytes())['players']}
-        data.extend(vm.game_rows(json.load(gzip.open(path)), winners[key], names))
+        data.extend(dict(r, game=key) for r in vm.game_rows(json.load(gzip.open(path)), winners[key], names))
     return data
 
 
@@ -80,16 +101,16 @@ def ai_games(run):
 def ai_rows(games):
     import value_metrics as vm
     data = []
-    for stats, ours, won in games:
+    for g, (stats, ours, won) in enumerate(games):
         names = {p['index']: p.get('displayName') for p in stats['players']}
         other = next(i for i in names if i != ours)
-        data.extend(vm.game_rows(stats, ours if won else other, names))
+        data.extend(dict(r, game=f'ai{g}') for r in vm.game_rows(stats, ours if won else other, names))
     return data
 
 
-def fit(out, runs):
+def fit(out, runs, ai_only=False):
     names = features()
-    human = human_rows()
+    human = [] if ai_only else human_rows()
     missing = sum(names[-1] not in r for r in human)
     if missing:
         raise SystemExit(f'{missing} human rows lack builder features: regenerate .cache/value-metrics/stats')
@@ -98,7 +119,7 @@ def fit(out, runs):
     model['fit'] = dict(human_rows=len(human), ai_games=len(games), runs=[str(r) for r in runs])
     Path(out).write_text(json.dumps(model, indent=1))
     for b in model['bands']:
-        print(json.dumps({k: b[k] for k in ('lo', 'hi', 'rows', 'train_log_loss', 'train_auc')}),
+        print(json.dumps({k: b[k] for k in ('lo', 'hi', 'rows', 'l2', 'held_out_log_loss', 'train_log_loss', 'train_auc')}),
               {m: round(w, 2) for m, w in zip(names, b['w'])})
     lockout_check(games, model)
 
@@ -128,6 +149,21 @@ def lockout_check(games, model):
     print(json.dumps(report))
 
 
+def advantage_profile(games, gae_lambda):
+    """{minute: (snapshots, mean advantage, share negative)} for an update's RowWeights games document. A critic
+    biased against our normal play shows as a minute whose mean is far from 0 (u1: -0.48 at minute 1)."""
+    from train_events import RowWeights
+    table = RowWeights.__new__(RowWeights)
+    table.gae_lambda = gae_lambda
+    by = {}
+    for sides in games.values():
+        for side in sides.values():
+            frames, a = table.advantages(float(side['reward']), side['frames'], side['values'])
+            for f, adv in zip(frames, a[1:]):
+                by.setdefault(int(f//3600), []).append(adv)
+    return {m: (len(v), round(float(np.mean(v)), 3), round(float(np.mean(np.array(v) < 0)), 2)) for m, v in sorted(by.items())}
+
+
 def probability(model, minute, values):
     band = next(b for b in model['bands'] if b['lo'] <= minute < b['hi'] or b is model['bands'][-1])
     z = (np.asarray(values, dtype=float)-band['mu'])/band['sd']
@@ -154,6 +190,6 @@ def series(stats, ours, model):
 if __name__ == '__main__':
     if sys.argv[1:2] == ['fit']:
         args = sys.argv[3:]
-        fit(sys.argv[2], args[args.index('--ai')+1:] if '--ai' in args else [])
+        fit(sys.argv[2], args[args.index('--ai')+1:] if '--ai' in args else [], ai_only='--ai-only' in args)
     else:
         raise SystemExit(__doc__)
