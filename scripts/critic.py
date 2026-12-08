@@ -161,6 +161,20 @@ def critic_from_policy(reference, *, device='cpu', dtype=None):
     return _module()(reference, widened, device=device, dtype=dtype or torch.float32)
 
 
+def load_critic(path, *, device='cpu', init=None):
+    """(critic in eval mode, reference policy, metadata) from critic_train's critic.npz / critic-best.npz. init: the
+    policy checkpoint it was copied from, when the recorded one (metadata 'init') is not at that path here."""
+    import torch
+    arrays = np.load(path)
+    metadata = json.loads(arrays['metadata'].item())
+    model, reference, _ = build_critic(init or metadata['init'], device=device)
+    with torch.no_grad():
+        for name, parameter in model.trunk.weights.items():
+            parameter.copy_(torch.as_tensor(arrays['p_'+name]))
+    model.head.load_state_dict({key[2:]: torch.as_tensor(arrays[key]) for key in arrays.files if key.startswith('h_')})
+    return model.eval(), reference, metadata
+
+
 class _Spec:
     """What training_preparation.encode_values needs of a model, without one (data-loader workers)."""
     def __init__(self, reference, dtype):

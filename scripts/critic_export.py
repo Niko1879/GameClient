@@ -16,6 +16,12 @@ rows are skipped. Stop: create STOP in the output folder (workers finish their r
 
     python -B scripts/critic_export.py run --workers 18 [--limit N]
     python -B scripts/critic_export.py status
+    python -B scripts/critic_export.py ai --runs .cache/rl-ai/ai1/c5 ... [--workers 12]
+
+ai (8 Dec 2026): the decided games of play_vs_hard_ai / rl_vs_ai collections (our policy against Advanced AI) on a
+runtime with the Advanced AI mod's INI and skirmish scripts, into .cache/critic-export-ai/games/<run>~<game>.jsonl.gz;
+done.jsonl rows add run, game, outcome and our_player (the engine player index, as the snapshots' player_index).
+For comparing the learned critic with the hand-crafted one (critic_compare.py) and a later fine-tune on AI games.
 """
 import argparse
 import json
@@ -31,6 +37,8 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'scripts'))
 OUT = ROOT/'.cache/critic-export'
+AI_OUT = ROOT/'.cache/critic-export-ai'
+MOD = ROOT/'advanced AI/community-patch-port'
 PIPELINE = '4c927b2108e33e49a6d1b6bd1bf90bd0575f728c69cd951d8b01ef19457c22b2'
 INTERVAL_MS = 10_000
 TIMEOUT = 2400
@@ -44,8 +52,24 @@ def matches():
     return [dict(match_key=k, replay_sha256=s, source=p) for k, s, p in rows]
 
 
-def finished():
-    path = OUT/'done.jsonl'
+def ai_matches(runs):
+    """Decided games of the given collections with a replay: (key, source, outcome, our_player, ...)."""
+    jobs = []
+    for run in runs:
+        run = Path(run).resolve()
+        label = '-'.join(run.relative_to(ROOT/'.cache').parts[1:]) if run.is_relative_to(ROOT/'.cache') else run.name
+        for r in json.loads((run/'results.json').read_text(encoding='utf-8')):
+            source = run/'games'/r['game']['name']/'episode.rep'
+            if r['outcome'] not in ('win', 'loss') or not source.exists():
+                continue
+            jobs.append(dict(match_key=f"{label}~{r['game']['name']}", replay_sha256=f"{label}~{r['game']['name']}",
+                             source=str(source), run=str(run), game=r['game']['name'], outcome=r['outcome'],
+                             our_player=r['critic']['our_player'], match_id=r['game']['match_id']))
+    return jobs
+
+
+def finished(out=OUT):
+    path = out/'done.jsonl'
     if not path.exists():
         return {}
     rows = {}
@@ -92,6 +116,35 @@ def export_one(job, runtime, profile, work):
     return dict(status='exported', bytes=(OUT/'games'/(job['replay_sha256']+'.jsonl.gz')).stat().st_size, **kept)
 
 
+def export_ai_one(job, runtime, profile, work):
+    """Play one of our games against Advanced AI (allow_ai, the mod runtime, its map staged in a fresh profile)."""
+    import replay_conversion as rc
+    from engine_runtime import isolation_profile
+    from harvest_china_replays import parse_replay
+    from replay_training import export, ExportPlaybackError
+    source = Path(job['source'])
+    header = parse_replay(source.read_bytes(), allow_ai=True)
+    shutil.rmtree(profile, ignore_errors=True)
+    isolation_profile(ROOT/'replay-runtime/gameplay-profile', profile, maps=[header['map']])
+    replay = profile/'Replays'/'episode.rep'
+    shutil.copy2(source, replay)
+    (profile/'Replays'/'episode.json').write_text(json.dumps({'match_id': job['match_id']}))
+    if work.exists():
+        shutil.rmtree(work)
+    try:
+        proof = export(SimpleNamespace(
+            exe=runtime/rc.ENGINE.name, replay=replay, output=work, user_data=profile, data_pack=None, interval_ms=INTERVAL_MS, timeout=TIMEOUT,
+            ticks_per_second=60, storage='binary', placement_mode='fast', audit_level='integrity', quiet_capture='all',
+            capture_policy=None, replay_logic='current', engine_session=None, allow_ai=True, all_players=True))
+    except ExportPlaybackError as error:
+        return dict(status='rejected', error=str(error)[:300])
+    destination = AI_OUT/'games'/(job['replay_sha256']+'.jsonl.gz')
+    kept = snapshots(Path(proof['trajectory']), destination, header['exe_crc'])
+    shutil.rmtree(work, ignore_errors=True)
+    return dict(status='exported', bytes=destination.stat().st_size, run=job['run'], game=job['game'],
+                outcome=job['outcome'], our_player=job['our_player'], **kept)
+
+
 def snapshots(trajectory, destination, exe_crc):
     """Keep the header, the map and every player's 10 s snapshot (frame % cadence == 0: all players share those
     frames, so ours and the opponent's pair up), gzip JSON lines; the per-decision samples are dropped."""
@@ -119,14 +172,14 @@ def snapshots(trajectory, destination, exe_crc):
     return dict(snapshots=counts, minutes=round(frames/ticks/60, 1))
 
 
-def worker(slot, jobs, results):
+def worker(slot, jobs, results, ai=False):
     for name in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
         os.environ[name] = '1'
     import replay_conversion as rc
     from engine_runtime import clone_file, disable_power_throttling, isolation_profile
     from replay_training import file_sha256
     disable_power_throttling()
-    directory = OUT/'workers'/str(slot)
+    directory = (AI_OUT if ai else OUT)/'workers'/str(slot)
     directory.mkdir(parents=True, exist_ok=True)
     runtime, profile = directory/'runtime', directory/'profile'
     if not runtime.exists():
@@ -134,9 +187,20 @@ def worker(slot, jobs, results):
             return [n for n in names if (Path(n).suffix.lower() == '.exe' and n != rc.ENGINE.name)
                     or Path(n).suffix.lower() in ('.log', '.dmp', '.tmp')]
         shutil.copytree(rc.ENGINE.parent, runtime, copy_function=clone_file, ignore=ignore)
+        if ai:  # Advanced AI: the mod's skirmish scripts and INI over the engine's (as play_vs_hard_ai's runtime)
+            scripts = runtime/'Data/Scripts/SkirmishScripts.scb'
+            scripts.unlink()
+            shutil.copyfile(MOD/'SkirmishScripts.scb', scripts)
+            for path in (MOD/'INI').rglob('*'):
+                if path.is_file():
+                    target = runtime/'Data'/path.relative_to(MOD)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.unlink(missing_ok=True)
+                    shutil.copyfile(path, target)
     if file_sha256(runtime/rc.ENGINE.name) != rc.ENGINE_SHA:
         raise ValueError('staged engine differs')
-    isolation_profile(ROOT/'replay-runtime/profile', profile, maps=[])
+    if not ai:
+        isolation_profile(ROOT/'replay-runtime/profile', profile, maps=[])
     os.environ['GENERALS_AI_USER_DATA'] = str(profile)
     while True:
         job = jobs.get()
@@ -144,7 +208,7 @@ def worker(slot, jobs, results):
             return
         start = time.time()
         try:
-            row = export_one(job, runtime, profile, directory/'work')
+            row = (export_ai_one if ai else export_one)(job, runtime, profile, directory/'work')
         except Exception as error:  # noqa: BLE001 - recorded per replay, the run continues
             row = dict(status='failed', error=repr(error)[:300])
         results.put(dict(match_key=job['match_key'], replay_sha256=job['replay_sha256'], replay=job['source'],
@@ -152,15 +216,17 @@ def worker(slot, jobs, results):
 
 
 def run(args):
-    OUT.mkdir(parents=True, exist_ok=True)
-    (OUT/'STOP').unlink(missing_ok=True)
-    done = finished()
-    todo = [m for m in matches() if m['replay_sha256'] not in done]
+    ai = args.command == 'ai'
+    out = AI_OUT if ai else OUT
+    out.mkdir(parents=True, exist_ok=True)
+    (out/'STOP').unlink(missing_ok=True)
+    done = finished(out)
+    todo = [m for m in (ai_matches(args.runs) if ai else matches()) if m['replay_sha256'] not in done]
     if args.limit:
         todo = todo[:args.limit]
     print(f'{len(done)} done, {len(todo)} to export, {args.workers} workers', flush=True)
     jobs, results = mp.Queue(), mp.Queue()
-    procs = [mp.Process(target=worker, args=(i, jobs, results), daemon=True) for i in range(args.workers)]
+    procs = [mp.Process(target=worker, args=(i, jobs, results, ai), daemon=True) for i in range(args.workers)]
     for p in procs:
         p.start()
     queued = 0
@@ -168,13 +234,13 @@ def run(args):
         jobs.put(job)
         queued += 1
     received = 0
-    with open(OUT/'done.jsonl', 'a', encoding='utf-8') as log:
+    with open(out/'done.jsonl', 'a', encoding='utf-8') as log:
         while received < queued:
             row = results.get()
             received += 1
             log.write(json.dumps(row)+'\n')
             log.flush()
-            if queued < len(todo) and not (OUT/'STOP').exists():
+            if queued < len(todo) and not (out/'STOP').exists():
                 jobs.put(todo[queued])
                 queued += 1
     for _ in procs:
@@ -197,11 +263,12 @@ def status():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('run', 'status'))
+    parser.add_argument('command', choices=('run', 'status', 'ai'))
     parser.add_argument('--workers', type=int, default=12)
     parser.add_argument('--limit', type=int)
+    parser.add_argument('--runs', nargs='+', default=[], help='ai: play_vs_hard_ai / rl_vs_ai collection folders')
     args = parser.parse_args()
-    run(args) if args.command == 'run' else status()
+    run(args) if args.command in ('run', 'ai') else status()
 
 
 if __name__ == '__main__':
