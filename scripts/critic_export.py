@@ -17,11 +17,14 @@ rows are skipped. Stop: create STOP in the output folder (workers finish their r
     python -B scripts/critic_export.py run --workers 18 [--limit N]
     python -B scripts/critic_export.py status
     python -B scripts/critic_export.py ai --runs .cache/rl-ai/ai1/c5 ... [--workers 12]
+    python -B scripts/critic_export.py ai-labels --runs .cache/rl-ai/ai1/c0 ... --output LABELS.jsonl
 
 ai (8 Dec 2026): the decided games of play_vs_hard_ai / rl_vs_ai collections (our policy against Advanced AI) on a
 runtime with the Advanced AI mod's INI and skirmish scripts, into .cache/critic-export-ai/games/<run>~<game>.jsonl.gz;
 done.jsonl rows add run, game, outcome and our_player (the engine player index, as the snapshots' player_index).
 For comparing the learned critic with the hand-crafted one (critic_compare.py) and a later fine-tune on AI games.
+ai-labels: critic_train's labels file for the exported games of the given runs only (so held-out test runs stay out):
+won = {our_player: 1/0, the AI: 0/1}.
 """
 import argparse
 import json
@@ -66,6 +69,18 @@ def ai_matches(runs):
                              source=str(source), run=str(run), game=r['game']['name'], outcome=r['outcome'],
                              our_player=r['critic']['our_player'], match_id=r['game']['match_id']))
     return jobs
+
+
+def ai_labels(runs, output):
+    keep = {str(Path(run).resolve()) for run in runs}
+    rows = [row for row in finished(AI_OUT).values() if row['status'] == 'exported' and row.get('run') in keep]
+    with open(output, 'w', encoding='utf-8') as stream:
+        for row in sorted(rows, key=lambda r: r['match_key']):
+            ours, won = row['our_player'], int(row['outcome'] == 'win')
+            other, = [int(i) for i in row['snapshots'] if int(i) != ours]
+            stream.write(json.dumps(dict(match_key=row['match_key'], replay_sha256=row['replay_sha256'],
+                                         won={str(ours): won, str(other): 1-won}))+'\n')
+    print(f'{len(rows)} labelled games ({sum(r["outcome"] == "win" for r in rows)} wins) -> {output}')
 
 
 def finished(out=OUT):
@@ -118,10 +133,9 @@ def export_one(job, runtime, profile, work):
 
 def export_ai_one(job, runtime, profile, work):
     """Play one of our games against Advanced AI (allow_ai, the mod runtime, its map staged in a fresh profile)."""
-    import replay_conversion as rc
     from engine_runtime import isolation_profile
     from harvest_china_replays import parse_replay
-    from replay_training import export, ExportPlaybackError
+    from replay_training import ExportPlaybackError
     source = Path(job['source'])
     header = parse_replay(source.read_bytes(), allow_ai=True)
     shutil.rmtree(profile, ignore_errors=True)
@@ -129,20 +143,32 @@ def export_ai_one(job, runtime, profile, work):
     replay = profile/'Replays'/'episode.rep'
     shutil.copy2(source, replay)
     (profile/'Replays'/'episode.json').write_text(json.dumps({'match_id': job['match_id']}))
-    if work.exists():
-        shutil.rmtree(work)
+    destination = AI_OUT/'games'/(job['replay_sha256']+'.jsonl.gz')
     try:
-        proof = export(SimpleNamespace(
-            exe=runtime/rc.ENGINE.name, replay=replay, output=work, user_data=profile, data_pack=None, interval_ms=INTERVAL_MS, timeout=TIMEOUT,
-            ticks_per_second=60, storage='binary', placement_mode='fast', audit_level='integrity', quiet_capture='all',
-            capture_policy=None, replay_logic='current', engine_session=None, allow_ai=True, all_players=True))
+        kept = ai_snapshots(runtime, profile, replay, destination, header['exe_crc'], work)
     except ExportPlaybackError as error:
         return dict(status='rejected', error=str(error)[:300])
-    destination = AI_OUT/'games'/(job['replay_sha256']+'.jsonl.gz')
-    kept = snapshots(Path(proof['trajectory']), destination, header['exe_crc'])
-    shutil.rmtree(work, ignore_errors=True)
     return dict(status='exported', bytes=destination.stat().st_size, run=job['run'], game=job['game'],
                 outcome=job['outcome'], our_player=job['our_player'], **kept)
+
+
+def ai_snapshots(runtime, profile, replay, destination, exe_crc, work):
+    """Both players' 10 s snapshots of a game against the AI (the replay staged in profile/Replays with its
+    episode.json, runtime: the AI mod's runtime) into destination; {snapshots per player, minutes}. Also the RL
+    post-game job's critic pass (play_vs_hard_ai --critic-snapshots)."""
+    import replay_conversion as rc
+    from replay_training import export
+    if work.exists():
+        shutil.rmtree(work)
+    proof = export(SimpleNamespace(
+        exe=runtime/rc.ENGINE.name, replay=replay, output=work, user_data=profile, data_pack=None, interval_ms=INTERVAL_MS,
+        timeout=TIMEOUT, ticks_per_second=60, storage='binary', placement_mode='fast', audit_level='integrity',
+        quiet_capture='all', capture_policy=None, replay_logic='current', engine_session=None, allow_ai=True,
+        all_players=True))
+    try:
+        return snapshots(Path(proof['trajectory']), destination, exe_crc)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def snapshots(trajectory, destination, exe_crc):
@@ -263,11 +289,14 @@ def status():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('run', 'status', 'ai'))
+    parser.add_argument('command', choices=('run', 'status', 'ai', 'ai-labels'))
     parser.add_argument('--workers', type=int, default=12)
     parser.add_argument('--limit', type=int)
     parser.add_argument('--runs', nargs='+', default=[], help='ai: play_vs_hard_ai / rl_vs_ai collection folders')
+    parser.add_argument('--output', help='ai-labels: the labels file to write')
     args = parser.parse_args()
+    if args.command == 'ai-labels':
+        return ai_labels(args.runs, args.output)
     run(args) if args.command in ('run', 'ai') else status()
 
 

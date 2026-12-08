@@ -12,7 +12,10 @@ exported game not used yet (games of cJ and the late finishers of c(J-1)): each 
 GAE advantage over the critic's 10 s snapshots (gae_lambda; the game's reward +1 win, -1 loss, a time limit 2p-1
 with p the critic's last value, closes the series; train_events.RowWeights, every head), plus human anchor rows at
 human_weight. The critic (rl_critic.py, .cache/rl-ai/critic.json) sees each side's builders and command centre, so
-being dozer hunted shows as a value collapse where it happens. The learner (rl_learner.py) trains it there while cJ keeps playing; then cJ drains and c(J+1) starts on
+being dozer hunted shows as a value collapse where it happens. With critic 'learned' (8 Dec) the values come from the
+learned critic instead (rl_critic_learned.py on the GPU, before the learner: fine-tuned on the previous updates' games,
+never the update's own; the collector keeps both players' 10 s snapshots, --critic-snapshots); the hand critic still
+labels time limits for results.json and its minute profile is kept in summary.json for comparison. The learner (rl_learner.py) trains it there while cJ keeps playing; then cJ drains and c(J+1) starts on
 the new weights. Each collection's results.json is that checkpoint's win rate against the AI (same settings as the
 benchmark, fresh seeds).
 
@@ -49,7 +52,10 @@ CONFIG = dict(
     mod='advanced AI/community-patch-port', minutes=25, apm=50, pace_bias=0.85, look_ms=500, rating=2500,
     opponent_rating=2500,
     # Collection.
-    collect_minutes=60, min_games=60, post_workers=2, servers=2,
+    collect_minutes=60, min_games=60, servers=2,
+    # Post-game jobs at once: stats playback, the training-row export and (learned critic) the snapshot export, ~17 s
+    # more a game: 3 keep up with ~110 games/h.
+    post_workers=3,
     # Reward: a time limit scores 2p-1 with p the critic's last value ('critic'), or 0 ('zero').
     time_limit_reward='critic',
     # Advantages: GAE over the critic's 10 s snapshots (train_events.RowWeights); 0.9 blames ~1-2 min before a value
@@ -65,6 +71,11 @@ CONFIG = dict(
     # order): a critic fitted on an older, weaker policy's games lags an improving one (ai1 u5/u6: advantages
     # leaned +0.04-0.08, then the win rate fell 46% -> 33%).
     critic_window=3,
+    # 'learned': values from the learned critic (rl_critic_learned.py; critic_window counts updates there), starting
+    # from critic_start and fine-tuned before every update on the decided games of the last critic_window updates
+    # (none: below critic_min_games); 'hand': the stats critic (rl_critic.py) as before.
+    critic='learned', critic_start='.cache/critic-runs/ft-ai-v1/critic.npz', critic_min_games=30, critic_workers=3,
+    critic_train=dict(passes=2, trunk_lr=1e-5, head_lr=1e-4, warmup=10, validation_share=0.15),
     # No update is trained when its mean advantage in any of the first 10 minutes (>= 200 snapshots) is beyond this.
     max_minute_advantage=0.15,
     # Overnight guards (the loop stops, draining the collection): human validation NLL above nll_baseline (u0's,
@@ -196,6 +207,12 @@ sha256sum ~/rl/ckpt/u0/weights.npz
         remote = ssh(run, 'sha256sum ~/rl/ckpt/u0/weights.npz').split()[0]
     if remote != digest(run/'ckpt/u0/weights.npz'):
         raise SystemExit('u0 on the GPU differs from the local u0')
+    config = load(run/'config.json')
+    if config.get('critic') == 'learned':  # the learned critic's start (its architecture is u0's)
+        ssh(run, 'mkdir -p ~/rl/critic/games')
+        scp(run, ROOT/config['critic_start'], 'REMOTE:/root/rl/critic/start.npz')
+        if ssh(run, 'sha256sum ~/rl/critic/start.npz').split()[0] != digest(ROOT/config['critic_start']):
+            raise SystemExit('the critic start on the GPU differs from the local one')
     missing = ssh(run, """cd ~/rl && .venv/bin/python - <<'EOF'
 import json, os
 print(sum(not os.path.exists('human/'+e['path']) for e in json.load(open('human.json'))['entries']))
@@ -264,7 +281,8 @@ def start_collector(run, config, state, j):
                '--workers', str(config['post_workers']), '--minutes', str(config['minutes']),
                '--apm', str(config['apm']), '--pace-bias', str(config['pace_bias']), '--look-ms', str(config['look_ms']),
                '--rating', str(config['rating']), '--opponent-rating', str(config['opponent_rating']),
-               *[arg for p in server_ports(config, j) for arg in ('--inference-address', f'127.0.0.1:{p}')]]
+               *[arg for p in server_ports(config, j) for arg in ('--inference-address', f'127.0.0.1:{p}')],
+               *(['--critic-snapshots'] if config.get('critic') == 'learned' else [])]
     env = dict(os.environ, GENERALS_INFERENCE_KEY=state['key'])
     with open(run/f'c{j}.log', 'a') as out:
         process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT,
@@ -314,7 +332,8 @@ def build_update(run, config, j):
     games = exported_games(run, used)
     identity = NeuralPolicy(load(BASE/'human.json')['config'], parameters=False).encoder.identity
     china = list(identity.player_identity('FactionChina'))
-    entries, advantages, shards, rows = [], {}, [], []
+    learned = config.get('critic') == 'learned'
+    entries, advantages, shards, rows, critic_games, critic_files = [], {}, [], [], [], []
     for collection, folder, post in games:
         summary = load(folder/'summary.json')
         game = load(folder/'game.json')
@@ -334,12 +353,26 @@ def build_update(run, config, j):
             reward = float(summary['rewards'][str(ours)])
         advantages[post['match_key']] = {str(ours): dict(reward=reward, frames=[f for f, _ in values],
                                                           values=[p for _, p in values])}
+        if learned:
+            if 'critic_snapshots' not in post:
+                raise SystemExit(f'{collection.name}/{folder.name}: no critic snapshots (collector without --critic-snapshots)')
+            name = f'{collection.name}~{folder.name}.jsonl.gz'
+            critic_files.append((collection/'critic'/post['critic_snapshots'], name))
+            critic_games.append(dict(match_key=post['match_key'], file=name, ours=ours, ai=post['ai_player'],
+                                     minutes=post['critic_minutes'],
+                                     reward=None if summary['truncated'] else reward))
         rows.append(dict(game=f'{collection.name}/{folder.name}', faction=game['faction'][7:], reward=round(float(reward), 3),
                          truncated=summary['truncated'], minutes=round(summary['frame']/3600, 2), rows=post['rows']))
     out = run/'updates'/f'u{j}'
     out.mkdir(parents=True, exist_ok=True)
     save(out/'rl.json', entries)
-    save(out/'advantages.json', advantages)
+    save(out/'advantages.json', advantages)  # learned: replaced on the GPU by rl_critic_learned.py
+    if learned:
+        save(out/'critic.json', dict(games=critic_games, init='ckpt/u0/weights.npz', window=config['critic_window'],
+                                     min_games=config['critic_min_games'], workers=config['critic_workers'],
+                                     train=config['critic_train'], gae_lambda=config['gae_lambda'],
+                                     max_minute_advantage=config['max_minute_advantage']))
+        (out/'critic-files.txt').write_text('\n'.join(f'{path}\t{name}' for path, name in critic_files))
     save(out/'settings.json', dict(init=f'ckpt/u{j-1}/weights.npz', seed=j,
                                    **{k: config[k] for k in ('lr', 'epochs', 'human_per_game', 'human_weight', 'lanes',
                                                              'unroll', 'reader_processes', 'max_gpu_mib',
@@ -350,12 +383,17 @@ def build_update(run, config, j):
                    time_limits=sum(r['truncated'] for r in rows), rows=sum(r['rows'] for r in rows),
                    mean_minutes=round(sum(r['minutes'] for r in rows)/max(1, len(rows)), 2),
                    collections=sorted({r['game'].split('/')[0] for r in rows}))
+    # Win lengths (user, 8 Dec: does it learn only to rush?): our wins by game length, and the win rate per band.
+    bands = ((0, 9), (9, 16), (16, 99))
+    summary['wins_by_minutes'] = {f'{lo}-{hi}': [sum(r['reward'] > 0 for r in rows if lo <= r['minutes'] < hi),
+                                                 sum(lo <= r['minutes'] < hi for r in rows)] for lo, hi in bands}
     profile = rl_critic.advantage_profile(advantages, config['gae_lambda'])
-    summary['minute_advantage'] = {m: mean for m, (n, mean, _) in profile.items() if m < 10}
+    summary['hand_minute_advantage' if learned else 'minute_advantage'] = \
+        {m: mean for m, (n, mean, _) in profile.items() if m < 10}
     save(out/'summary.json', dict(summary, critic_sha256=digest(rl_critic.CRITIC), games_list=rows))
     biased = {m: mean for m, (n, mean, _) in profile.items() if m < 10 and n >= 200
               and abs(mean) > config['max_minute_advantage']}
-    if biased:
+    if biased and not learned:  # learned: the same guard runs on the GPU with the learned critic's values
         raise SystemExit(f'u{j}: critic biased against our play at minutes {biased} (mean advantage); not trained')
     save(run/'used.json', sorted(used | set(advantages)))
     return summary
@@ -365,8 +403,13 @@ def upload_update(run, j):
     u = run/'updates'/f'u{j}'
     archive = run/f'up-u{j}.tar'
     with tarfile.open(archive, 'w') as tar:
-        for name in ('rl.json', 'advantages.json', 'settings.json'):
-            tar.add(u/name, name)
+        for name in ('rl.json', 'advantages.json', 'settings.json', 'critic.json'):
+            if (u/name).exists():
+                tar.add(u/name, name)
+        if (u/'critic-files.txt').exists():
+            for line in (u/'critic-files.txt').read_text().splitlines():
+                path, name = line.split('\t')
+                tar.add(path, 'critic/'+name)
         for line in (u/'shards.txt').read_text().splitlines():
             tar.add(line, 'shards/'+Path(line).name)
     scp(run, archive, f'REMOTE:/root/rl/up-u{j}.tar')
@@ -388,7 +431,8 @@ elif pgrep -f 'rl_learner.py u{j}$' >/dev/null; then echo RUNNING; else echo NON
                      check=False).strip().splitlines()[-1:] or ['WAIT']
         status = status[0]
     if status == 'FAILED':
-        raise SystemExit(ssh(run, f'tail -30 ~/rl/updates/u{j}/FAILED; tail -20 ~/rl/updates/u{j}/train.log', check=False))
+        raise SystemExit(ssh(run, f'tail -30 ~/rl/updates/u{j}/FAILED; tail -20 ~/rl/updates/u{j}/critic.log; '
+                                  f'tail -20 ~/rl/updates/u{j}/train.log', check=False))
 
 
 def fetch(run, j):
@@ -398,6 +442,8 @@ def fetch(run, j):
     os.replace(target/'weights.part', target/'weights.npz')
     (target/'RATING_INPUT').touch()
     scp(run, f'REMOTE:/root/rl/updates/u{j}/result.json', str(run/'updates'/f'u{j}'/'result.json'))
+    if (run/'updates'/f'u{j}'/'critic.json').exists():
+        scp(run, f'REMOTE:/root/rl/updates/u{j}/critic-summary.json', str(run/'updates'/f'u{j}'/'critic-summary.json'))
     remote = ssh(run, f'sha256sum ~/rl/ckpt/u{j}/weights.npz').split()[0]
     if remote != digest(target/'weights.npz'):
         raise SystemExit(f'u{j} fetched with a different hash')
@@ -455,6 +501,9 @@ def loop(run):
                 train(run, j+1)
                 result = fetch(run, j+1)
                 log(run, event='updated', seconds=round(time.time()-started), **result)
+                critic_summary = load(run/'updates'/f'u{j+1}'/'critic-summary.json')
+                if critic_summary:
+                    log(run, event='critic', update=f'u{j+1}', **critic_summary)
                 if result['validation_nll'] > config['nll_baseline']*(1+config['max_nll_rise']):
                     (run/f'c{j}'/'DRAIN').touch()
                     state = dict(state, phase='drifted')

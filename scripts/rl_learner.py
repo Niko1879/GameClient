@@ -6,6 +6,8 @@ human train matches (human_per_game per game, the anchor, weight human_weight) a
 (the drift monitor: validation NLL is unweighted), trains from the init checkpoint for the set epochs at a constant
 LR with a fresh optimizer, and writes ~/rl/ckpt/UPDATE/weights.npz (parameters + metadata) for the inference servers
 and the actors. UPDATE/DONE (or FAILED) marks the end; UPDATE/result.json has the counts and validation.
+With UPDATE/critic.json (the learned critic), rl_critic_learned.py first fine-tunes the critic and writes
+advantages.json from it (UPDATE/critic.log, critic-summary.json).
 
   .venv/bin/python -B code/rl_learner.py UPDATE      (cwd ~/rl)
 """
@@ -25,6 +27,12 @@ HOME = Path.home()/'rl'
 def main(update):
     u = HOME/'updates'/update
     settings = json.loads((u/'settings.json').read_text())
+    env = dict(os.environ, PYTHONPATH=str(HOME/'code'))
+    python = str(HOME/'.venv/bin/python')
+    if (u/'critic.json').exists():  # before the learner: the critic's fine-tune and scoring have the GPU alone
+        with (u/'critic.log').open('a') as log:
+            subprocess.run([python, '-B', str(HOME/'code/rl_critic_learned.py'), update], check=True, env=env,
+                           cwd=HOME/'code', stdout=log, stderr=subprocess.STDOUT)
     data = u/'data'
     data.mkdir(parents=True, exist_ok=True)
     human = json.loads((HOME/'human.json').read_text())
@@ -36,8 +44,6 @@ def main(update):
             link.hardlink_to(u/'shards'/entry['path'])
     rl_doc = data/'rl-only.json'
     rl_doc.write_text(json.dumps({**header, 'entries': rl}))
-    env = dict(os.environ, PYTHONPATH=str(HOME/'code'))
-    python = str(HOME/'.venv/bin/python')
     subprocess.run([python, '-B', str(HOME/'code/order_cleaning.py'), 'annotate', str(rl_doc), '--workers', '8'],
                    check=True, env=env, cwd=HOME/'code', stdout=subprocess.DEVNULL)
     rl = json.loads(rl_doc.read_text())['entries']

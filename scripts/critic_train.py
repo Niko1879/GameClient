@@ -210,6 +210,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--init', required=True, help='policy checkpoint (weights.npz) whose encoder and core are copied')
     parser.add_argument('--output', required=True)
+    parser.add_argument('--from', dest='start', help="fine-tune: a trained critic's weights (critic.npz) to start from")
     parser.add_argument('--games', default=str(EXPORT/'games'))
     parser.add_argument('--labels', default=str(EXPORT/'labels.jsonl'))
     parser.add_argument('--device', default='cuda')
@@ -244,6 +245,8 @@ def main(argv=None):
     autocast = (lambda: torch.autocast('cuda', dtype=torch.bfloat16)) if args.precision == 'bf16' and device.type == 'cuda' \
         else nullcontext
     model, reference, widened = cr.build_critic(args.init, device=device)
+    if args.start:  # Same architecture (built from --init above); only the weights come from the trained critic.
+        model.load_state_dict(cr.load_critic(args.start, init=args.init)[0].to(device).state_dict())
     from policy_checkpoints import read_document
     config = read_document(args.init)['config']
 
@@ -305,13 +308,13 @@ def main(argv=None):
         report['history'].append(entry)
         v, p = entry['validation'], entry['probe']
         # Kept, not stopped on: the weights with the best validation loss over a minute before the end.
-        judged = v.get('before_end', v['all'])['loss']
+        judged = v.get('before_end', v.get('all', {})).get('loss', math.inf)  # {} with no validation games
         if step and judged < report.get('best', {}).get('loss', math.inf):
             report['best'] = dict(step=step, loss=judged)
             save_weights(model, out/'critic-best.npz', dict(kind='critic', init=str(args.init), widened_config=widened,
                                                             settings=settings, steps=step, scored=entry))
-        print(f"step {step}/{steps}: train {entry['train_loss']}  validation {v['all']['loss']} acc {v['all']['accuracy']}  "
-              f"probe {p['all']['loss']}  before end (val/probe) {v.get('before_end', {}).get('loss')}/"
+        print(f"step {step}/{steps}: train {entry['train_loss']}  validation {v.get('all', {}).get('loss')} acc {v.get('all', {}).get('accuracy')}  "
+              f"probe {p.get('all', {}).get('loss')}  before end (val/probe) {v.get('before_end', {}).get('loss')}/"
               f"{p.get('before_end', {}).get('loss')} acc {v.get('before_end', {}).get('accuracy')} | by band (val/probe): "
               + ' '.join(f"{b} {v[b]['loss']}/{p[b]['loss']}" for b in BANDS if b in v and b in p), flush=True)
 

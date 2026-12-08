@@ -72,12 +72,14 @@ def human_games():
     return games
 
 
-def ai_games():
+def ai_games(exclude_runs=()):
+    """The exported AI games outside `exclude_runs` (the collections a critic was fitted or fine-tuned on)."""
+    exclude = {str(Path(run).resolve()) for run in exclude_runs}
     games = []
     for line in open(AI_EXPORT/'done.jsonl', encoding='utf-8'):
         row = json.loads(line)
         stats = Path(row.get('run', ''))/'stats'/f"{row.get('game')}.json.gz"
-        if row['status'] == 'exported' and stats.exists():
+        if row['status'] == 'exported' and stats.exists() and row.get('run') not in exclude:
             games.append(dict(set='ai', key=row['match_key'], path=str(AI_EXPORT/'games'/f"{row['replay_sha256']}.jsonl.gz"),
                               stats=str(stats), us=row['our_player'], won=int(row['outcome'] == 'win'),
                               minutes=row['minutes'], players=[int(i) for i in row['snapshots']]))
@@ -257,7 +259,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     started = time.time()
 
-    human, ai = human_games(), ai_games()
+    human, ai = human_games(), ai_games(args.ai_fit)
     print(f'{len(human)} human games, {len(ai)} AI games', flush=True)
     names = rl_critic.features()
     held = {g['key'] for g in human}

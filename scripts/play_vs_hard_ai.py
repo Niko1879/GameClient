@@ -14,7 +14,9 @@ the scripts. Its INIs change rules for both sides, not only the AI.
 After a game, a post-game job (--workers at once) plays its replay back headless with -exportStats on the same
 runtime and runs the hand critic (rl_critic.py) on every 10 s snapshot: a time-limit game's verdict is the critic's
 last p (>= 0.5: ours). With --export the job also exports the replay to training rows (the converter's capture, AI
-slots allowed, the mod's types aliased as live play does) into OUTPUT/shards, for RL (rl_vs_ai.py). Each game's
+slots allowed, the mod's types aliased as live play does) into OUTPUT/shards, for RL (rl_vs_ai.py); with
+--critic-snapshots, a third playback keeps both players' 10 s snapshots (OUTPUT/critic) for the learned critic (~17 s
+a game). Each game's
 post.json keeps the critic series; results.json keeps the engine outcome, the critic's last p and the verdict.
 
 Games run on a local inference server, or on --inference-address servers (a rented GPU through an SSH tunnel;
@@ -134,9 +136,25 @@ def post(folder, critic_path):
                   stats=str(stats_path), stats_seconds=round(time.time()-started, 1), series=series)
     if meta.get('export'):
         result.update(export_rows(folder, game, profile, output, meta))
+    if meta.get('critic_snapshots'):
+        result.update(critic_snapshots(folder, game, profile, output))
     shutil.rmtree(profile, ignore_errors=True)
     (folder/'post.json').write_text(json.dumps(result))
     print(json.dumps({k: v for k, v in result.items() if k != 'series'}), flush=True)
+
+
+def critic_snapshots(folder, game, profile, output):
+    """Both players' 10 s snapshots for the learned critic (critic_export.ai_snapshots): OUTPUT/critic/GAME.jsonl.gz."""
+    from critic_export import ai_snapshots
+    from harvest_china_replays import parse_replay
+    started = time.time()
+    replay = profile/'Replays'/'episode.rep'
+    (replay.parent/'episode.json').write_text(json.dumps({'match_id': game['match_id']}))
+    destination = output/'critic'/f'{folder.name}.jsonl.gz'
+    kept = ai_snapshots(output/'runtime', profile, replay, destination,
+                        parse_replay(replay.read_bytes(), allow_ai=True)['exe_crc'], profile/'critic-export')
+    return dict(critic_snapshots=destination.name, critic_players=kept['snapshots'], critic_minutes=kept['minutes'],
+                critic_seconds=round(time.time()-started, 1))
 
 
 def export_rows(folder, game, profile, output, meta):
@@ -310,6 +328,8 @@ def main():
     parser.add_argument('--training', type=int, metavar='START',
                         help='RL training games from index START (fresh seeds) instead of the fixed set')
     parser.add_argument('--export', action='store_true', help='Export every game to training rows (OUTPUT/shards)')
+    parser.add_argument('--critic-snapshots', action='store_true',
+                        help="Also both players' 10 s snapshots for the learned critic (OUTPUT/critic)")
     parser.add_argument('--inference-address', action='append', metavar='HOST:PORT',
                         help='Use these inference servers (repeatable; key in GENERALS_INFERENCE_KEY) instead of a local one')
     parser.add_argument('--rating', type=float, default=2500)
@@ -329,8 +349,8 @@ def main():
         args.scripts = str(mod/'SkirmishScripts.scb' if mod else ROOT/'SkirmishScripts.scb')
     mod_files = sorted(p for p in (mod/'INI').rglob('*') if p.is_file()) if mod else []
     import value_metrics as vm
-    if args.export and args.training is None:
-        raise SystemExit('--export is for training games (--training): the fixed set has no match IDs')
+    if (args.export or args.critic_snapshots) and args.training is None:
+        raise SystemExit('--export/--critic-snapshots are for training games (--training): the fixed set has no match IDs')
     disable_power_throttling()
     if (Path(args.checkpoint).parent/'RATING_INPUT').exists() != args.rating_input:
         raise SystemExit('Pass --rating-input exactly when the checkpoint has a RATING_INPUT marker')
@@ -350,7 +370,8 @@ def main():
                 opponent_rating=args.opponent_rating, rating_input=args.rating_input, apm=args.apm,
                 pace_bias=args.pace_bias, look_ms=args.look_ms, observation_format=args.observation_format,
                 **({'mod_ini_sha256': {p.relative_to(mod).as_posix(): cycle.digest(p) for p in mod_files}} if mod else {}),
-                **({'training': args.training, 'export': args.export} if args.training is not None else {}))
+                **({'training': args.training, 'export': args.export} if args.training is not None else {}),
+                **({'critic_snapshots': True} if args.critic_snapshots else {}))
     previous = cycle.load(output/'meta.json')
     if previous and 'mod_ini_crc' in previous:  # read from the first preflight; checked again after this one
         meta['mod_ini_crc'] = previous['mod_ini_crc']
