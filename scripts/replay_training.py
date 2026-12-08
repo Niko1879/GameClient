@@ -93,7 +93,7 @@ def _plain(entities):
 AUDIT_LEVELS = ('integrity', 'full')
 
 
-def audit(path, *, level='integrity', command_counter=None, record_consumer=None):
+def audit(path, *, level='integrity', command_counter=None, record_consumer=None, any_faction=False):
     """Reject incomplete/divergent trajectories and, at level full, check observation invariants.
 
     A read-only consumer may collect metadata from each checked record. Its
@@ -120,7 +120,9 @@ def audit(path, *, level='integrity', command_counter=None, record_consumer=None
         if kind == "header":
             require(header is None and samples == 0 and terrain is None, "Duplicate/misordered header")
             require(record["schema_version"] == 1, "Unsupported schema")
-            require(set(record["controlled_faction"].split(",")) <= CHINA_FACTIONS, "Wrong training faction")
+            # any_faction: an all-players export (critic_export.py) observes every side.
+            require(any_faction or set(record["controlled_faction"].split(",")) <= CHINA_FACTIONS,
+                    "Wrong training faction")
             require(record["ticks_per_second"] > 0, "Invalid tick rate")
             policy = record.get('observation_policy', {})
             require(policy.get('version') == OBSERVATION_VERSION, 'Unsupported observation version')
@@ -178,7 +180,7 @@ def audit(path, *, level='integrity', command_counter=None, record_consumer=None
             require(light or observation.get('observation_policy_version') == OBSERVATION_VERSION,
                     'Observation version mismatch')
             require(light or observation["player"]["index"] == player, "Player identity mismatch")
-            require(light or observation["player"]["faction"] in CHINA_FACTIONS, "Non-China sample")
+            require(light or any_faction or observation["player"]["faction"] in CHINA_FACTIONS, "Non-China sample")
             require(light or len(observation["visibility_grid"]) == terrain["grid_size"] ** 2, "Bad visibility shape")
             require(light or set(observation["visibility_grid"]) <= {0, 1, 2}, "Invalid visibility status")
             if full:
@@ -405,6 +407,9 @@ def export(args):
     options = ["-trainingInterval", str(args.interval_ms), '-trainingPlacement', getattr(args, 'placement_mode', 'fast')]
     if binary:
         options.extend(['-trainingFormat', args.storage])
+    # all_players: every playable side's own observations, not only China's (the critic export, critic_export.py).
+    if getattr(args, 'all_players', False):
+        options.append('-trainingAllPlayers')
     # An earlier release's game logic, for replays it recorded (engine Common/ReplayLogic.h).
     logic = getattr(args, 'replay_logic', 'current')
     require(logic in ('current', '081326', '062026'), 'Unknown replay logic')
@@ -496,7 +501,8 @@ def export(args):
     metadata = AuditedReplayMetadata()
     implementation = implementation_identity()
     summary = audit(trajectory, level=getattr(args, 'audit_level', 'integrity'),
-                    command_counter=captured_commands, record_consumer=metadata)
+                    command_counter=captured_commands, record_consumer=metadata,
+                    any_faction=getattr(args, 'all_players', False))
     require(file_sha256(replay) == replay_digest, "Replay changed during export")
     if data_pack is not None:
         require(file_sha256(data_pack) == data_pack_digest, "Historical data package changed during export")

@@ -66,20 +66,26 @@ class RowWeights:
 
     "weighting": "awr" (7 Dec: the signed weights' LR band was too narrow for this model: 3e-5 barely moved it,
     6e-5 drifted human validation NLL +11% in 37 steps) gives each game row min(exp(A/awr_beta), awr_max)
-    instead: advantage-weighted regression, never pushing probability away from an action."""
+    instead: advantage-weighted regression, never pushing probability away from an action.
+
+    Controls (7 Dec, does the critic's credit beat none?): "outcome" weighs every row of a game
+    min(exp(R/awr_beta), awr_max), the game's result alone (won rows up, lost rows down, no critic); "uniform"
+    weighs every game row 1 (training on the games with no signal at all)."""
 
     def __init__(self, path):
         document = json.loads(Path(path).read_text(encoding='utf-8'))
         self.human = float(document['human_weight'])
         self.gae_lambda = float(document.get('gae_lambda', 1.0))
         self.weighting = document.get('weighting', 'pg')
-        if self.weighting not in ('pg', 'awr'):
+        if self.weighting not in ('pg', 'awr', 'outcome', 'uniform'):
             raise ValueError(f'Unknown weighting {self.weighting}')
         self.awr_beta = float(document.get('awr_beta', 0.25))
         self.awr_max = float(document.get('awr_max', 3.0))
         self.games = {key: {str(player): self.advantages(float(side['reward']), side['frames'], side['values'])
                             for player, side in players.items()}
                       for key, players in document['games'].items()}
+        self.rewards = {key: {str(player): float(side['reward']) for player, side in players.items()}
+                        for key, players in document['games'].items()}
 
     def advantages(self, reward, frames, values):
         """(frames, A): A[0] applies before the first snapshot, A[k+1] from snapshot k's frame on."""
@@ -97,6 +103,12 @@ class RowWeights:
         for i, row in enumerate(rows):
             game = self.games.get(row.get('match_key'))
             if game is None:
+                continue
+            if self.weighting == 'uniform':
+                weights[i] = 1.
+                continue
+            if self.weighting == 'outcome':
+                weights[i] = min(np.exp(self.rewards[row['match_key']][str(row['player'])]/self.awr_beta), self.awr_max)
                 continue
             frames, a = game[str(row['player'])]
             advantage = a[int(np.searchsorted(frames, row['frame'], side='right'))]

@@ -1,0 +1,110 @@
+"""The win/loss critic (critic.py): widened vocabularies keep the policy's meaning, any faction encodes, the head is
+antisymmetric, splits hold whole matches, and exported games read back."""
+import copy
+import gzip
+import json
+import os
+import tempfile
+import unittest
+
+import numpy as np
+import torch
+
+import critic as cr
+from generals_policy import NeuralPolicy, UNRATED, apm_inputs
+from test_fixtures import fixture
+from torch_policy_v3 import torch_policy
+
+
+def widened_fixture():
+    """The China fixture plus an American general's science and a Chinook's button (not in China's vocabularies)."""
+    config, observation, terrain = fixture()
+    config['promotions']['FactionAmerica'] = ['SCIENCE_MOAB', 'SCIENCE_ArtilleryBarrage1']
+    config['command_menus']['AmericaVehicleChinook'] = ['Command_ChinookUnload']
+    return config, observation, terrain
+
+
+def finish(row, enemy='FactionAmerica', encoder=None):
+    row['enemy_identity'] = encoder.identity.player_identity(enemy)
+    row['ratings'], row['apm'] = UNRATED, apm_inputs(None)
+    return row
+
+
+class CriticTests(unittest.TestCase):
+    def setUp(self):
+        self.config, self.observation, self.terrain = widened_fixture()
+
+    def test_vocabularies_append_after_china(self):
+        widened = cr.critic_config(self.config)
+        self.assertEqual(widened['sciences'][:len(self.config['sciences'])], self.config['sciences'])
+        self.assertEqual(widened['sciences'][len(self.config['sciences']):], ['SCIENCE_MOAB'])
+        self.assertEqual(widened['commands'][:len(self.config['commands'])], self.config['commands'])
+        self.assertIn('Command_ChinookUnload', widened['commands'][len(self.config['commands']):])
+
+    def test_china_core_unchanged_and_american_science_seen(self):
+        policy = NeuralPolicy(copy.deepcopy(self.config), seed=3)
+        base = torch_policy(NeuralPolicy(copy.deepcopy(self.config), seed=3), dtype=torch.float64)
+        model = cr.critic_from_policy(policy, dtype=torch.float64)
+        encoder = cr.any_faction_encoder(model.widened)
+        china = finish(encoder.encode(self.observation, self.terrain, 600), encoder=encoder)
+        original = finish(base.reference.encoder.encode(self.observation, self.terrain, 600), encoder=encoder)
+        with torch.no_grad():
+            ours = model.cores(cr.stage_rows(policy, [china], np.float64))
+            core, _ = base.events([original])
+        self.assertTrue(torch.allclose(ours, core, atol=1e-12, rtol=0))
+        american = copy.deepcopy(self.observation)
+        american['player'].update(faction='FactionAmerica', sciences=['SCIENCE_MOAB'])
+        row = finish(encoder.encode(american, self.terrain, 600), enemy='FactionChina', encoder=encoder)
+        flags = row['player_flags']
+        upgrades, sciences = len(model.widened['upgrades']), len(model.widened['sciences'])
+        self.assertEqual(flags[upgrades+model.widened['sciences'].index('SCIENCE_MOAB')], 1)
+        self.assertEqual(len(flags), upgrades+2*sciences)
+        with self.assertRaises(ValueError):
+            policy.encoder.encode(american, self.terrain, 600)  # The policy itself stays China-only.
+
+    def test_head_is_antisymmetric(self):
+        policy = NeuralPolicy(copy.deepcopy(self.config), seed=4)
+        model = cr.critic_from_policy(policy, dtype=torch.float64)
+        torch.nn.init.normal_(model.head[-1].weight)
+        encoder = cr.any_faction_encoder(model.widened)
+        american = copy.deepcopy(self.observation)
+        american['player'].update(faction='FactionAmerica', index=3)
+        a = cr.stage_rows(policy, [finish(encoder.encode(self.observation, self.terrain, 600), encoder=encoder)], np.float64)
+        b = cr.stage_rows(policy, [finish(encoder.encode(american, self.terrain, 600), 'FactionChina', encoder)], np.float64)
+        model.eval()
+        with torch.no_grad():
+            forward, backward = model(a, b), model(b, a)
+        self.assertNotEqual(float(forward), 0.)
+        self.assertAlmostEqual(float(forward), -float(backward), places=12)
+
+    def test_split_holds_whole_matches(self):
+        keys = [f'pgo:{i}' for i in range(4000)]
+        validation = [k for k in keys if cr.split_of(k) == 'validation']
+        self.assertTrue(.03 < len(validation)/len(keys) < .07)
+        self.assertEqual(validation, [k for k in keys if cr.split_of(k) == 'validation'])
+
+    def test_read_game_pairs_and_fixed_homes(self):
+        later = copy.deepcopy(self.observation)
+        later['own_entities'][0]['position'] = [900, 900, 0]
+        records = [{'record': 'header'}, {'record': 'map', **self.terrain}]
+        for frame, observation in ((0, self.observation), (600, later)):
+            for player in (2, 3):
+                records.append({'record': 'sample', 'frame': frame, 'player_index': player, 'observation': observation})
+        records.append({'record': 'sample', 'frame': 1200, 'player_index': 2, 'observation': later})  # Unpaired.
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'game.jsonl.gz')
+            with gzip.open(path, 'wt', encoding='utf-8') as stream:
+                for record in records:
+                    stream.write(json.dumps(record, separators=(',', ':'))+'\n')
+            terrain, homes, snapshots = cr.read_game(path, lambda frames: frames[1:])
+        self.assertEqual(terrain['grid_size'], self.terrain['grid_size'])
+        self.assertEqual(sorted(snapshots), [600])
+        self.assertEqual(sorted(snapshots[600]), [2, 3])
+        self.assertEqual(homes[2], [110.0, 110.0])  # The first snapshot's, not the later one's.
+
+    def test_minute_bands(self):
+        self.assertEqual([cr.minute_band(m*3600) for m in (0, 3, 7, 12, 20)], ['0-2', '2-5', '5-10', '10-15', '15+'])
+
+
+if __name__ == '__main__':
+    unittest.main()

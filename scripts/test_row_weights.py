@@ -47,6 +47,17 @@ class RowWeightTests(unittest.TestCase):
         self.assertTrue((awr[:5] > 0).all())
         self.assertAlmostEqual(float(awr[5]), .5)  # human rows keep human_weight
 
+    def test_outcome_weighs_every_row_by_the_result_alone(self):
+        lost = weights(0., weighting='outcome', awr_beta=.25, awr_max=3.)
+        np.testing.assert_allclose(lost[:5], np.exp(-1/.25), rtol=1e-6)  # no critic: the same for every row
+        won = weights(0., reward=1., weighting='outcome', awr_beta=.25, awr_max=3.)
+        np.testing.assert_allclose(won[:5], 3., rtol=1e-6)
+        self.assertAlmostEqual(float(won[5]), .5)
+
+    def test_uniform_weighs_every_game_row_one(self):
+        w = weights(0., weighting='uniform')
+        np.testing.assert_allclose(w, [1., 1., 1., 1., 1., .5])
+
 
 if __name__ == '__main__':
     unittest.main()
