@@ -22,6 +22,7 @@ import os
 import random
 import sys
 import time
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
 import numpy as np
@@ -147,7 +148,19 @@ class FixedSet:
 
     @property
     def batches(self):
-        for batch in self.pool.map(_fixed_batch, self.chunks):
+        # A few chunks in flight, not all: on 8 Dec (step ~4.5k) queuing every chunk at once failed a pipe write with
+        # WinError 1450 (out of system resources) and killed the run. A chunk that still fails is encoded here.
+        window = 2*self.pool._max_workers
+        pending = [self.pool.submit(_fixed_batch, chunk) for chunk in self.chunks[:window]]
+        for index, chunk in enumerate(self.chunks):
+            future = pending.pop(0)
+            if index+window < len(self.chunks):
+                pending.append(self.pool.submit(_fixed_batch, self.chunks[index+window]))
+            try:
+                batch = future.result()
+            except (OSError, BrokenProcessPool) as error:
+                print(f'scoring chunk {index} failed in the pool ({error}); encoding it here', file=sys.stderr, flush=True)
+                batch = _fixed_batch(chunk)
             if batch:
                 yield batch
 
