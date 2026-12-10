@@ -74,7 +74,7 @@ CONFIG = dict(
     critic_window=3,
     # 'learned': values from the learned critic (rl_critic_learned.py; critic_window counts updates there), starting
     # from critic_start and fine-tuned before every update on the decided games of the last critic_window updates
-    # (none: below critic_min_games); 'hand': the stats critic (rl_critic.py) as before.
+    # (none: below critic_min_games; None = never, the start critic frozen); 'hand': the stats critic (rl_critic.py).
     critic='learned', critic_start='.cache/critic-runs/ft-ai-v1/critic.npz', critic_min_games=30, critic_workers=3,
     critic_train=dict(passes=2, trunk_lr=1e-5, head_lr=1e-4, warmup=10, validation_share=0.15),
     # No update is trained when its mean advantage in any of the first 10 minutes (>= 200 snapshots) is beyond this.
@@ -86,7 +86,10 @@ CONFIG = dict(
     # clip 5), bf16, all head weights 1; human rows per game and their weight are the anchor.
     # The pilot (4 Dec: 2e-5, 1 epoch, ~110 steps over 5 updates) left the policy and validation NLL unmoved.
     lr=1e-4, epochs=2, human_per_game=0.5, human_weight=1.0, lanes=96, unroll=64, reader_processes=8,
-    max_gpu_mib=16000)
+    max_gpu_mib=16000,
+    # KL(current || u0) on our game rows, weight per row beside its AWR-weighted loss (train_events.RowWeights): a
+    # trust region around the start on the states RL meets, which the human anchor never sees (ai4 collapsed, 10 Dec).
+    kl_weight=0.0)
 
 
 def load(path, default=None):
@@ -404,7 +407,8 @@ def build_update(run, config, j):
     save(out/'settings.json', dict(init=f'ckpt/u{j-1}/weights.npz', seed=j,
                                    **{k: config[k] for k in ('lr', 'epochs', 'human_per_game', 'human_weight', 'lanes',
                                                              'unroll', 'reader_processes', 'max_gpu_mib',
-                                                             'gae_lambda', 'weighting', 'awr_beta', 'awr_max')}))
+                                                             'gae_lambda', 'weighting', 'awr_beta', 'awr_max',
+                                                             'kl_weight')}))
     (out/'shards.txt').write_text('\n'.join(shards))
     wins = sum(r['reward'] > 0 for r in rows)
     summary = dict(update=f'u{j}', games=len(rows), wins=wins, win_rate=round(wins/max(1, len(rows)), 3),

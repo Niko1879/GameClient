@@ -59,6 +59,9 @@ def main(update):
     (u/'weights.json').write_text(json.dumps({'human_weight': settings['human_weight'],
                                               'gae_lambda': settings['gae_lambda'], 'weighting': settings['weighting'],
                                               'awr_beta': settings['awr_beta'], 'awr_max': settings['awr_max'],
+                                              # KL to the run's start policy on the game rows (RowWeights)
+                                              'kl_weight': settings['kl_weight'],
+                                              'kl_reference': str(HOME/'ckpt/u0/weights.npz'),
                                               'games': advantages}))
     command = [python, '-B', str(HOME/'code/train_events.py'), 'train',
                '--dataset', str(data/'dataset.json'), '--output', str(u/'run'), '--init', str(HOME/settings['init']),

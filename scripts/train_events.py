@@ -70,7 +70,13 @@ class RowWeights:
 
     Controls (7 Dec, does the critic's credit beat none?): "outcome" weighs every row of a game
     min(exp(R/awr_beta), awr_max), the game's result alone (won rows up, lost rows down, no critic); "uniform"
-    weighs every game row 1 (training on the games with no signal at all)."""
+    weighs every game row 1 (training on the games with no signal at all).
+
+    "kl_weight" k > 0 with "kl_reference" (a checkpoint; 10 Dec, ai4 collapsed over 9 small updates): every game row
+    also adds k x KL(current || reference) on its own state, the trust region the human anchor rows cannot give (they
+    never see the RL games' states). Estimated from the row's action, as RLHF does: with r = log p_ref(a) - log p(a)
+    over every head's teacher-forced log-probability, k3 = exp(r) - 1 - r (never negative; its expectation under the
+    current policy is the KL). Human rows add none."""
 
     def __init__(self, path):
         document = json.loads(Path(path).read_text(encoding='utf-8'))
@@ -81,6 +87,10 @@ class RowWeights:
             raise ValueError(f'Unknown weighting {self.weighting}')
         self.awr_beta = float(document.get('awr_beta', 0.25))
         self.awr_max = float(document.get('awr_max', 3.0))
+        self.kl_weight = float(document.get('kl_weight', 0.))
+        self.kl_reference = document.get('kl_reference')
+        if self.kl_weight > 0 and not self.kl_reference:
+            raise ValueError('kl_weight needs kl_reference')
         self.games = {key: {str(player): self.advantages(float(side['reward']), side['frames'], side['values'])
                             for player, side in players.items()}
                       for key, players in document['games'].items()}
@@ -97,6 +107,10 @@ class RowWeights:
             running = delta[k]+self.gae_lambda*running
             a[k] = running
         return np.asarray(frames, dtype=np.int64), a
+
+    def game_rows(self, rows):
+        """1 for a row of an RL game, 0 for a human row: the rows the KL term covers."""
+        return np.array([row.get('match_key') in self.games for row in rows], dtype=np.float32)
 
     def __call__(self, rows):
         weights = np.full(len(rows), self.human, dtype=np.float32)
@@ -346,6 +360,7 @@ class EventLearner:
         self.ranks = ranks or SingleProcess()
         self.outliers = []  # Extreme-loss decisions since train() last wrote them.
         self.row_weights = None  # RowWeights (--advantages): RL's per-row loss weights.
+        self.kl_model = None  # set_kl_reference: the frozen policy the game rows' KL term is measured against.
         self.model = torch_policy(reference, device=device, dtype=torch.float32)
         self.parameter_list = list(self.model.parameters())
         if compile_encoder:
@@ -404,6 +419,42 @@ class EventLearner:
     def reset_lanes(self, split):
         self.states.pop(split, None)
 
+    def set_kl_reference(self, path):
+        """RowWeights' kl_reference, loaded frozen beside the model (memory-free cores only: it runs no lane state)."""
+        from torch_policy_v3 import torch_policy
+        reference, _, _ = NeuralPolicy.load(path)
+        if reference.config != self.reference.config:
+            raise ValueError('kl_reference has a different model or feature configuration')
+        reference.snapshot_rate = self.reference.snapshot_rate
+        self.kl_model = torch_policy(reference, device=self.model.device, dtype=self.torch.float32)
+        for parameter in self.kl_model.parameters():
+            parameter.requires_grad_(False)
+
+    def reference_logp(self, parts, staged_parts, selections, positions, prepared):
+        """Per microbatch: the reference's teacher-forced log-probability of each row's action (every head)."""
+        torch, reference = self.torch, self.kl_model
+        from torch_training_inputs import teacher_heads
+        with torch.no_grad():
+            encoded, places = [], []
+            for part, staged, selection in zip(parts, staged_parts, selections):
+                with torch.autocast('cuda', dtype=self.autocast or torch.float16, enabled=self.autocast is not None):
+                    out = reference.encode_inputs(staged, selection)
+                encoded.append(out)
+                places.append((reference.indices(part['lanes']), reference.indices(part['steps'])))
+            lane_index, step_index = (torch.cat(values) for values in zip(*places))
+            inputs = torch.cat([out['core_input'] for out in encoded]).to(reference.dtype)
+            grid = inputs.new_zeros((prepared['lanes'], prepared['steps'], inputs.shape[-1])).index_put(
+                (lane_index, step_index), inputs)
+            core, _ = reference.core(grid, reference.indices(prepared['resets']).bool(),
+                                     reference.initial_state(prepared['lanes']))
+            result = []
+            for part, (lane, step), out, position in zip(parts, places, encoded, positions):
+                heads = teacher_heads(reference, core[lane, step], {'keys': out['keys'], 'summary': out['summary'],
+                                                                     'map': out['map'], **position}, part['plan'],
+                                      loss_only=True)
+                result.append(sum(heads['by_head'].values()).float())
+            return result
+
     def run(self, prepared, *, train, split='train'):
         """One update from event_training_batches.assemble's lanes (training_preparation arrays).
 
@@ -438,6 +489,7 @@ class EventLearner:
         norm = None
         with torch.set_grad_enabled(train):
             encoded, places, encoders, pieces, positions = [], [], [], [], []
+            staged_parts, selections = [], []  # For the KL reference's own pass.
             for part in parts:
                 if 'ready' in part:  # Uploaded by StagedUpdates: a GPU-side wait, not a CPU one.
                     torch.cuda.current_stream(model.device).wait_event(part['ready'])
@@ -446,6 +498,7 @@ class EventLearner:
                 if 'staged' not in plan:
                     plan['staged'] = model.stager.stage(plan['values'])
                 selection = tuple(plan['staged'][name] for name in ('command_rows', 'selected_indices', 'selected_lengths'))
+                staged_parts.append(staged); selections.append(selection)
 
                 def encode(staged=staged, selection=selection):
                     with torch.autocast('cuda', dtype=self.autocast or torch.float16, enabled=self.autocast is not None):
@@ -469,7 +522,11 @@ class EventLearner:
             if split is not None:
                 self.states[split] = [(h.detach(), c.detach()) for h, c in state]
             core_values = core.detach() if parts else None
-            for part, (lane, step), (_, keys, summary, spatial), position in zip(parts, places, encoded, positions):
+            kl = train and parts and self.kl_model is not None and self.row_weights is not None
+            reference_logp = self.reference_logp(parts, staged_parts, selections, positions, prepared) if kl else None
+            kl_sums = []
+            for index, (part, (lane, step), (_, keys, summary, spatial), position) in enumerate(
+                    zip(parts, places, encoded, positions)):
                 rows, plan = part['rows'], part['plan']
                 rows_core = core_values[lane, step]
                 counts = head_counts(plan)
@@ -489,6 +546,13 @@ class EventLearner:
                         totals['weighted_rows'] += int((row_weights != self.row_weights.human).sum())
                         totals['row_weight_sum'] += float(row_weights.sum())
                         weighted = losses*model.stager.stage({'w': (row_weights, 'float')})['w']
+                    if kl:
+                        games = model.stager.stage({'g': (self.row_weights.game_rows(rows), 'float')})['g']
+                        logp = sum(output['by_head'].values()).float()
+                        r = (reference_logp[index]-logp).clamp(-20, 20)
+                        k3 = (r.exp()-1-r)*games
+                        weighted = weighted+self.row_weights.kl_weight*k3
+                        kl_sums.append(torch.stack([k3.detach().sum(), games.sum()]))
                     self.scaler.scale(weighted.sum()/rows_total).backward()
                     pieces.append(rows_core.grad)
                 else:
@@ -542,6 +606,10 @@ class EventLearner:
             totals['entity_pair_work'] += len(rows)*part['entity_count']**2
         if wait_sums:
             totals['expected_defers'] += float(torch.stack(wait_sums).sum())
+        if train and kl_sums:  # One transfer: KL summed over the game rows, and their count.
+            kl_total, kl_rows = torch.stack(kl_sums).sum(dim=0).cpu().tolist()
+            totals['kl_sum'] += kl_total
+            totals['kl_rows'] += int(kl_rows)
         if position_errors:  # One transfer for the whole update.
             sizes = [len(expected) for _, expected, _ in position_errors]
             errors = torch.stack([torch.cat([e for _, e, _ in position_errors]),
@@ -1045,6 +1113,8 @@ def train(args, ranks=None):
                            precision=settings['precision'], compile_encoder=settings['compile'], ranks=ranks)
     if getattr(args, 'advantages', None):
         learner.row_weights = RowWeights(args.advantages)
+        if learner.row_weights.kl_weight > 0:
+            learner.set_kl_reference(learner.row_weights.kl_reference)
     if ranks.world > 1:  # Same seed or checkpoint: every rank must start from identical weights.
         weights = hashlib.sha256()
         for name in sorted(reference.parameters):

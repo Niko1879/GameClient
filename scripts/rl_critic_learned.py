@@ -44,7 +44,7 @@ def fine_tune(home, j, doc):
     previous = previous if previous.exists() else critic/'start.npz'
     recent = [r for r in read_lines(critic/'labels.jsonl') if j-doc['window'] <= r['update'] < j]
     info = dict(start=previous.name, games=len(recent), wins=sum(r['won'][str(r['ours'])] for r in recent))
-    if len(recent) < doc['min_games']:
+    if doc['min_games'] is None or len(recent) < doc['min_games']:  # None: the critic stays frozen
         shutil.copy2(previous, critic/f'u{j}.part.npz')
         info['fine_tuned'] = False
     else:

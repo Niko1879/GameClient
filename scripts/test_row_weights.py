@@ -58,6 +58,20 @@ class RowWeightTests(unittest.TestCase):
         w = weights(0., weighting='uniform')
         np.testing.assert_allclose(w, [1., 1., 1., 1., 1., .5])
 
+    def test_kl_covers_game_rows_only_and_needs_a_reference(self):
+        document = {'human_weight': .5, 'kl_weight': 1., 'games': {'pgo:1': {'2': {'reward': 1., 'frames': [600],
+                                                                                 'values': [.5]}}}}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'w.json'
+            path.write_text(json.dumps(document))
+            with self.assertRaises(ValueError):
+                RowWeights(path)
+            path.write_text(json.dumps({**document, 'kl_reference': 'ckpt/u0/weights.npz'}))
+            table = RowWeights(path)
+        self.assertEqual(table.kl_weight, 1.)
+        np.testing.assert_array_equal(table.game_rows([{'match_key': 'pgo:1'}, {'match_key': 'human:7'}, {}]),
+                                      [1., 0., 0.])
+
 
 if __name__ == '__main__':
     unittest.main()
