@@ -224,6 +224,8 @@ EOF""").strip()
 
 
 def server_ports(config, j):
+    if config['servers'] > MAX_SERVERS:
+        raise SystemExit(f'servers: at most {MAX_SERVERS} (Tunnel forwards that many per set)')
     return [BASE_PORT+10*(j % 2)+i for i in range(config['servers'])]
 
 
@@ -244,24 +246,44 @@ ls {' '.join(f'servers/ready-{p}.json' for p in ports)}"""))
     log(run, event='servers', checkpoint=f'u{j}', ports=ports)
 
 
+MAX_SERVERS = 4  # ports forwarded per set, so config 'servers' can change between updates without a restart
+
+
 class Tunnel:
-    """One SSH connection forwarding both port sets; restarted when it drops."""
+    """SSH forwards for both port sets, MAX_SERVERS each. A port nothing listens on here gets a new forward; a working
+    forward is never restarted (a game has no reconnect: a dropped tunnel ends every game on it), so a restarted loop
+    adopts the forwards of the one before and only adds what is missing."""
     def __init__(self, run, config):
-        self.run, self.ports, self.process = run, server_ports(config, 0)+server_ports(config, 1), None
+        self.run, self.processes = run, []
+        self.ports = [BASE_PORT+10*s+i for s in (0, 1) for i in range(MAX_SERVERS)]
+
+    @staticmethod
+    def listening(port):
+        import socket
+        with socket.socket() as probe:
+            try:
+                probe.bind(('127.0.0.1', port))
+            except OSError:
+                return True
+        return False
 
     def ensure(self):
-        if self.process is not None and self.process.poll() is None:
+        self.processes = [p for p in self.processes if p.poll() is None]
+        missing = [p for p in self.ports if not self.listening(p)]
+        if not missing:
             return
-        forwards = [arg for p in self.ports for arg in ('-L', f'{p}:127.0.0.1:{p}')]
+        forwards = [arg for p in missing for arg in ('-L', f'{p}:127.0.0.1:{p}')]
         args = ssh_args(self.run)
-        self.process = subprocess.Popen(args[:-1]+['-o', 'ExitOnForwardFailure=yes', '-N', *forwards, args[-1]],
-                                        creationflags=subprocess.CREATE_NO_WINDOW)
-        log(self.run, event='tunnel', pid=self.process.pid)
+        process = subprocess.Popen(args[:-1]+['-o', 'ExitOnForwardFailure=yes', '-N', *forwards, args[-1]],
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+        self.processes.append(process)
+        log(self.run, event='tunnel', pid=process.pid, ports=missing)
         time.sleep(5)
 
     def close(self):
-        if self.process is not None and self.process.poll() is None:
-            self.process.kill()
+        for process in self.processes:
+            if process.poll() is None:
+                process.kill()
 
 
 # --- collections ---------------------------------------------------------------------------------------------------
