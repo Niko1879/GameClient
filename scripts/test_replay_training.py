@@ -7,7 +7,7 @@ import unittest
 from collections import Counter
 from unittest.mock import patch
 
-from replay_training import audit, iter_samples, replay_stream_summary, verified_crc_frame
+from replay_training import audit, export_difference, iter_samples, replay_stream_summary, verified_crc_frame
 from audit_replay_commands import reconcile
 
 
@@ -259,6 +259,40 @@ class TrainingAuditTests(unittest.TestCase):
             self.write(rows)
             with self.assertRaises(ValueError):
                 audit(self.path)
+
+    def test_live_capture_needs_no_recorded_crcs_but_a_playback_does(self):
+        rows = fixture()
+        footer = {k: v for k, v in rows[-1].items() if k != 'recorded_crc_messages_seen'}
+        rows[-1] = {**footer, 'live_capture': True}
+        self.write(rows)
+        self.assertTrue(audit(self.path)['live_capture'])
+        rows[-1] = footer
+        self.write(rows)
+        with self.assertRaises(KeyError):
+            audit(self.path)
+
+    def test_live_export_equals_its_playback_but_for_the_frame_past_the_end(self):
+        live = fixture()
+        live[-1] = {**{k: v for k, v in live[-1].items() if k != 'recorded_crc_messages_seen'}, 'live_capture': True}
+        playback = fixture()
+        playback[0]['engine_exe_crc'] = 'another build'
+        playback[-1].update(final_frame=13, samples=3, wait_samples=2)
+        past = {'record': 'sample', 'frame': 13, 'player_index': 3, 'delta_ticks': 1, 'time_seconds': 13/60,
+                'light': True, 'decision': 'wait', 'actions': []}
+        paths = [Path(self.temp.name)/name for name in ('live.jsonl', 'playback.jsonl')]
+
+        def difference(a, b):
+            for path, rows in zip(paths, (a, b)):
+                path.write_text(''.join(json.dumps(r)+'\n' for r in rows), encoding='utf-8')
+            return export_difference(*paths)
+        self.assertIsNone(difference(live, playback[:-1]+[past, playback[-1]]))
+        self.assertIn('footer', difference(live, playback))  # its counts must account for the extra row
+        late = {**past, 'frame': 14}
+        self.assertIn('past the live end', difference(live, playback[:-1]+[late, playback[-1]]))
+        moved = copy.deepcopy(playback)
+        moved[3]['observation']['visibility_grid'] = [2]
+        moved[-1].update(final_frame=13, samples=2, wait_samples=1)
+        self.assertIn('differs in', difference(live, moved))
 
     def test_verified_frame_is_the_crc_before_the_failed_comparison(self):
         native = dict(crc_comparisons=73, final_frame=7310, ticks_per_second=60)

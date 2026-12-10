@@ -133,8 +133,11 @@ def main(argv=None):
     profile = rl_critic.advantage_profile(advantages, doc['gae_lambda'])
     minutes = {m: mean for m, (n, mean, _) in profile.items() if m < 10}
     start = [v[0] for _, _, v in scored.values()]
+    limits = [scored[g['match_key']][2][-1] for g in doc['games'] if g['reward'] is None]
+    decided_wins = sum(g['reward'] is not None and g['reward'] > 0 for g in doc['games'])
     summary = dict(critic=info, minute_advantage=minutes, mean_start_value=round(sum(start)/len(start), 3),
-                   games=len(scored))
+                   games=len(scored), time_limits=len(limits), time_limit_wins=sum(p >= 0.5 for p in limits),
+                   win_rate=round((decided_wins+sum(p >= 0.5 for p in limits))/max(1, len(scored)), 3))
     (u/'critic-summary.json').write_text(json.dumps(summary))
     (u/'advantages.json').write_text(json.dumps(advantages))
     print(json.dumps(summary), flush=True)

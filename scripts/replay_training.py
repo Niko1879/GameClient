@@ -209,7 +209,9 @@ def audit(path, *, level='integrity', command_counter=None, record_consumer=None
     require(footer["valid"] and (footer["playback_completed"] and not footer["crc_mismatch"] if verified_through is None
                                  else footer["crc_mismatch"] and verified_through == footer["final_frame"]),
             "Playback failed or was not training eligible")
-    require(footer["recorded_crc_messages_seen"] > 0, "No recorded CRC coverage")
+    # A live capture (adopt_live) is the game that recorded the replay: no recorded CRCs to compare.
+    live = footer.get("live_capture") is True
+    require(live or footer["recorded_crc_messages_seen"] > 0, "No recorded CRC coverage")
     if "recorded_crc_messages_compared" in footer:
         require(0 < footer["recorded_crc_messages_compared"] <= footer["recorded_crc_messages_seen"],
                 "No actual recorded CRC comparisons, or invalid comparison count")
@@ -222,8 +224,10 @@ def audit(path, *, level='integrity', command_counter=None, record_consumer=None
     require(all(f <= footer["final_frame"] for f in previous.values()), "Sample past replay end")
     result = {"schema_version": 1, "samples": samples, "commands": command_count, "wait_samples": waits,
             "players": sorted(previous), "final_frame": footer["final_frame"],
-            "recorded_crc_messages_seen": footer["recorded_crc_messages_seen"],
+            "recorded_crc_messages_seen": footer.get("recorded_crc_messages_seen", 0),
             "commands_by_name": dict(commands_by_name)}
+    if live:
+        result["live_capture"] = True
     if "recorded_crc_messages_compared" in footer:
         result.update({key: footer[key] for key in ("recorded_crc_messages_compared", "replay_stream_eof",
                                                   "last_recorded_command_frame")})
@@ -539,6 +543,95 @@ def export(args):
     atomic_write(manifest_path(trajectory), (json.dumps(manifest, indent=2)+'\n').encode('utf-8'))
     print(json.dumps({"trajectory": str(trajectory), **summary}, indent=2))
     return manifest
+
+
+def adopt_live(exe, replay, trajectory, *, audit_level='integrity', allow_ai=False):
+    """The proof manifest of a live export (self-play reset's export, TrainingExporterBeginLive): `trajectory`,
+    written by `exe` while it played and recorded `replay`, instead of a playback of that replay. The same audit and
+    independent command reconciliation as export(); the compatibility evidence is the live capture itself (the
+    engine recorded the game it captured), so there is no native playback validation. The trajectory must sit
+    where export() would put it: OUTPUT/<replay exe CRC>/<replay name>.training.bin."""
+    exe, replay, trajectory = (Path(p).resolve() for p in (exe, replay, trajectory))
+    from harvest_china_replays import parse_replay, replay_release_exclusion
+    replay_header = parse_replay(replay.read_bytes(), allow_ai=allow_ai)
+    exclusion = replay_release_exclusion(replay_header['exe_crc'])
+    require(exclusion is None, exclusion)
+    require(not replay_header['desync'], 'Replay header marks a desync')
+    require(trajectory.is_file(), f'No live export at {trajectory}')
+    require(trajectory.name == replay.name+'.training.bin' and trajectory.parent.name == replay_header['exe_crc'],
+            'A live export sits where export() would write it')
+    require(not manifest_path(trajectory).exists(), 'Export manifest already exists')
+    replay_digest, trajectory_digest = file_sha256(replay), file_sha256(trajectory)
+    stream_summary = replay_stream_summary(replay)
+    from replay_metadata import AuditedReplayMetadata, RECEIPT_FIELD, implementation_identity, make_receipt
+    captured_commands, metadata = Counter(), AuditedReplayMetadata()
+    implementation = implementation_identity()
+    summary = audit(trajectory, level=audit_level, command_counter=captured_commands, record_consumer=metadata)
+    require(summary.get('live_capture') is True, 'Not a live export')
+    require(summary['final_frame'] >= stream_summary['last_command_frame'], 'Export missed the end of the recorded stream')
+    from audit_replay_commands import reconcile
+    reconciliation = reconcile(replay, trajectory, audit_summary=summary, captured_commands=captured_commands)
+    require(file_sha256(trajectory) == trajectory_digest and file_sha256(replay) == replay_digest,
+            'Export or replay changed during auditing')
+    manifest = {'schema_version': 1, 'replay': str(replay), 'replay_sha256': replay_digest,
+                'replay_stream': stream_summary, 'replay_header': replay_header, 'engine': str(exe),
+                'engine_sha256': file_sha256(exe), 'engine_command': None, 'engine_earlier_games': 0,
+                'compatibility_evidence': 'live capture by the engine that recorded the replay',
+                'live_capture': True, 'trajectory': str(trajectory), 'trajectory_sha256': trajectory_digest,
+                'audit': summary, 'native_validation': None, 'command_reconciliation': reconciliation,
+                'storage': {'schema_version': 1, 'codec': 'gobs1', 'stored_bytes': trajectory.stat().st_size}}
+    sidecar = replay.with_suffix('.json')
+    if sidecar.is_file():
+        manifest['harvest_metadata'] = json.loads(sidecar.read_text(encoding='utf-8'))
+    manifest[RECEIPT_FIELD] = make_receipt(trajectory_digest, manifest, summary, metadata.document(),
+                                           reconciliation=reconciliation, implementation=implementation)
+    from harvest_china_replays import atomic_write
+    atomic_write(manifest_path(trajectory), (json.dumps(manifest, indent=2)+'\n').encode('utf-8'))
+    return manifest
+
+
+# Header fields naming the engine build, and footer fields only a playback reports: everything else of a live
+# export must equal the playback export of its replay (export_difference).
+BUILD_HEADER_FIELDS = ('engine_git_sha', 'engine_git_dirty', 'engine_exe_crc')
+SHARED_FOOTER_FIELDS = ('valid', 'samples', 'commands', 'wait_samples', 'final_frame', 'observed_sighting_removals',
+                        'temporary_sightings_forgotten')
+
+
+def export_difference(live, playback):
+    """None if the live export equals the playback export of its replay, record by record (observations decoded);
+    else the first difference. The one allowed difference: a playback runs one frame past the live game's end (it
+    reads on to the replay's end), so it may add light wait rows at that frame, counted in its footer."""
+    a_records, b_records = records(live, lazy=False), records(playback, lazy=False)
+    index = 0
+    for a in a_records:
+        b = next(b_records, None)
+        if b is None:
+            return f'record {index}: only the live export has it'
+        kind = a.get('record')
+        if kind == 'footer':
+            extra = 0
+            while b.get('record') == 'sample':  # the playback's frame past the end
+                if b['frame'] != a['final_frame']+1 or not b.get('light') or b['actions']:
+                    return f'record {index}: playback sample at frame {b["frame"]} past the live end {a["final_frame"]}'
+                extra += 1
+                b = next(b_records, None) or {}
+            if b.get('record') != 'footer' or b['final_frame'] != a['final_frame']+1:
+                return f'footer: playback ends at {b.get("final_frame")}, live at {a["final_frame"]}'
+            expected = {**{k: a.get(k) for k in SHARED_FOOTER_FIELDS}, 'final_frame': a['final_frame']+1,
+                        'samples': a['samples']+extra, 'wait_samples': a['wait_samples']+extra}
+            got = {k: b.get(k) for k in SHARED_FOOTER_FIELDS}
+            if got != expected:
+                return f'footer differs in {sorted(k for k in got if got[k] != expected[k])}'
+            if next(b_records, None) is not None:
+                return 'the playback export has records after its footer'
+            return None
+        if kind == 'header':
+            a, b = ({k: v for k, v in r.items() if k not in BUILD_HEADER_FIELDS} for r in (a, b))
+        if a != b:
+            keys = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+            return f'record {index} ({kind}, frame {a.get("frame")}, player {a.get("player_index")}): differs in {keys}'
+        index += 1
+    return 'the live export has no footer'
 
 
 def main():

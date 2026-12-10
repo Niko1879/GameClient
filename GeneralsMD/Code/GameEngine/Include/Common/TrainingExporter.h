@@ -18,6 +18,11 @@ Bool TrainingExporterIsEnabled();
 Bool TrainingExporterBegin(const AsciiString &replay);
 void TrainingExporterCapturePreCommands();
 Bool TrainingExporterFinish(Bool playbackSucceeded, Bool crcMismatch);
+// Live export (self-play): the playback export of the replay this game records, written as the game runs.
+Bool TrainingExporterBeginLive(const std::string &replay, const std::string &destination);
+// completed: the game reached its end (terminated or truncated); otherwise the export is marked .failed.
+// No-op (FALSE) without a live export.
+Bool TrainingExporterFinishLive(Bool completed);
 // -replayServer: export one replay per stdin line in this process, keeping the
 // loaded game data. Each process serves one INI package (-mod is fixed at startup).
 void TrainingExporterServerConfigure();

@@ -144,6 +144,25 @@ class BinaryReplayTests(unittest.TestCase):
         actual=list(records(self.path,player=3))
         self.assertEqual(actual,[row for row in rows if row.get('record')!='sample' or row['player_index']==3])
 
+    def test_live_stream_decodes_only_wanted_players_lazily_and_equal(self):
+        from binary_replay import LiveObservation, LiveObservationStream
+        rows=[row for row in fixture() if row.get('record')=='sample'][:1]  # one state: one sample per player
+        other=copy.deepcopy(rows[0]); other['player_index']=2
+        other['observation']['unique']={'other_player_only':'new string'}
+        rows.insert(0,other)
+        rows[1]['observation']['shared']={'other_player_only':'new string'}
+        write_fixture(self.path,rows)
+        data=self.path.read_bytes()
+        eager=LiveObservationStream().read(data)
+        lazy=LiveObservationStream().read(data,{rows[1]['player_index']})
+        self.assertEqual(sorted(lazy),[rows[1]['player_index']])
+        observation=lazy[rows[1]['player_index']]
+        self.assertIsInstance(observation,LiveObservation)
+        self.assertIsNone(observation.plain)
+        self.assertEqual(observation.view['shared'],{'other_player_only':'new string'})
+        self.assertIsNone(observation.plain)  # a field through the view builds nothing
+        self.assertEqual(dict(observation),eager[rows[1]['player_index']])
+
     def test_all_float_slots_checked_including_untouched_fields(self):
         rows=fixture()
         rows[2]['observation']['unused']={'value':float('inf')}

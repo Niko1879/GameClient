@@ -304,8 +304,10 @@ class LiveObservationStream:
         self.strings, self.schemas, self.started = [], Layouts(), False
         self.scan = json.JSONDecoder().raw_decode
 
-    def read(self, data):
-        """{player_index: observation as ordinary Python values} for one state's bytes."""
+    def read(self, data, players=None):
+        """{player_index: observation as ordinary Python values} for one state's bytes. players: decode only these
+        (the rest are skipped, their dictionary entries still read); then each is a LiveObservation, built into
+        ordinary values only when first indexed."""
         import io
         stream = io.BytesIO(data)
         if not self.started:
@@ -329,9 +331,35 @@ class LiveObservationStream:
             stored = stream.read(stored_size)
             if record.get('record') != 'sample' or len(stored) != stored_size:
                 raise ValueError('Invalid live observation record')
+            if players is not None and record['player_index'] not in players:
+                continue
             view = load_block(stored, text, count, raw_size, crc, flags, self.strings, self.schemas, False)
-            observations[record['player_index']] = materialize(view)
+            observations[record['player_index']] = materialize(view) if players is None else LiveObservation(view)
         return observations
+
+
+class LiveObservation(Mapping):
+    """A live observation decoded on first use (9 Dec 2026: building every step's tree was ~70% of a vs-AI game
+    process's CPU, though the policy looks at one step in six). Indexing builds the ordinary values once, equal to
+    materialize(view); .view reads single fields without building (game_stats.SideStats every step)."""
+    __slots__ = ('view', 'plain')
+
+    def __init__(self, view):
+        self.view, self.plain = view, None
+
+    def values_(self):
+        if self.plain is None:
+            self.plain = materialize(self.view)
+        return self.plain
+
+    def __getitem__(self, key):
+        return self.values_()[key]
+
+    def __iter__(self):
+        return iter(self.values_())
+
+    def __len__(self):
+        return len(self.values_())
 
 
 def trim_export(source, destination, last_frame, crc_comparisons):

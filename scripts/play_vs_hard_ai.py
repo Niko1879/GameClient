@@ -11,12 +11,13 @@ run's own runtime (the shipped file is hard-linked to many runtimes and is never
 copied over the run runtime's Data/INI (loose files override the .big archives) and DIR/SkirmishScripts.scb replaces
 the scripts. Its INIs change rules for both sides, not only the AI.
 
-After a game, a post-game job (--workers at once) plays its replay back headless with -exportStats on the same
-runtime and runs the hand critic (rl_critic.py) on every 10 s snapshot: a time-limit game's verdict is the critic's
-last p (>= 0.5: ours). With --export the job also exports the replay to training rows (the converter's capture, AI
+After a game, a post-game job (one per 3 games at once, at least --workers) plays its replay back headless with
+-exportStats on the same runtime and runs the hand critic (rl_critic.py) on every 10 s snapshot: a time-limit game's
+verdict is the critic's last p (>= 0.5: ours). With --export the job also exports the replay to training rows (the converter's capture, AI
 slots allowed, the mod's types aliased as live play does) into OUTPUT/shards, for RL (rl_vs_ai.py); with
---critic-snapshots, a third playback keeps both players' 10 s snapshots (OUTPUT/critic) for the learned critic (~17 s
-a game). Each game's
+--critic-snapshots, a playback keeps both players' 10 s snapshots (OUTPUT/critic) for the learned critic (~19 s a
+game) and the stats playback is skipped: the learned critic judges the game on the GPU (time limits stay 'time
+limit' here). Each game's
 post.json keeps the critic series; results.json keeps the engine outcome, the critic's last p and the verdict.
 
 Games run on a local inference server, or on --inference-address servers (a rented GPU through an SSH tunnel;
@@ -38,6 +39,13 @@ as the replay export's binary encoding instead of a JSON tree (about half of a l
 It must be one of replay_bootstrap.LIVE_ENGINES, each checked equal to the JSON observations over whole games
 (--observation-format both). The action catalogue, the export and so the training rows stay on the pinned engine;
 a replay's export replays it there, checking the game logic's CRCs. json: the pinned engine, as before.
+
+--live-export (with --export, 9 Dec 2026): the game's engine writes the replay's export as it plays (self-play reset's
+export: the same capture a playback runs, with its own observation memory), so the post job only audits it against
+the replay (replay_training.adopt_live) and prepares it: no export playback (~20% of the PC's CPU at 24 games).
+--check-live-export also plays every replay back and requires the two exports equal (replay_training.
+export_difference: every record; the playback may add only a light row one frame past the game's end). Each LIVE_
+ENGINES build that exports live is checked so first.
 """
 import argparse
 import gzip
@@ -91,11 +99,10 @@ def training_games(start, count=100_000):
 
 def post(folder, critic_path):
     """A finished game's post-game job: -exportStats playback of its replay on this run's runtime and the critic's
-    series for our player; with the run's export setting, the replay's training rows too. Writes folder/post.json."""
-    import replay_conversion as rc
-    import rl_critic
+    series for our player; with the run's export setting, the replay's training rows too. Writes folder/post.json.
+    With critic snapshots (the learned critic) there is no stats playback: the learned critic scores the game on the
+    GPU, time limits included, so a time limit's verdict here stays 'time limit'."""
     from engine_runtime import PROFILE_ENV, disable_power_throttling, isolation_profile
-    from scheduled_capture import run_engine
     disable_power_throttling()
     folder = Path(folder).resolve()
     output = folder.parents[1]
@@ -113,6 +120,21 @@ def post(folder, critic_path):
     shutil.copy2(folder/'episode.rep', replays/'episode.rep')
     os.environ[PROFILE_ENV] = str(profile)
     os.environ['GENERALS_AI_USER_DATA'] = str(profile)
+    result = {} if meta.get('critic_snapshots') else hand_judgement(folder, profile, runtime, output, critic_path)
+    if meta.get('export'):
+        result.update(export_rows(folder, game, profile, output, meta))
+    if meta.get('critic_snapshots'):
+        result.update(critic_snapshots(folder, game, profile, output))
+    shutil.rmtree(profile, ignore_errors=True)
+    (folder/'post.json').write_text(json.dumps(result))
+    print(json.dumps({k: v for k, v in result.items() if k != 'series'}), flush=True)
+
+
+def hand_judgement(folder, profile, runtime, output, critic_path):
+    """The -exportStats playback and the hand critic's series for our player (p_ours: its last p)."""
+    import rl_critic
+    from scheduled_capture import run_engine
+    replays = profile/'Replays'
     started = time.time()
     code = run_engine([str(runtime/STATS_EXE), '-headless', '-replay', 'episode.rep', '-exportStats'],
                       cwd=runtime, log_path=profile/'engine.log', timeout=1800, creationflags=subprocess.CREATE_NO_WINDOW)
@@ -132,15 +154,8 @@ def post(folder, critic_path):
     series = rl_critic.series(stats, ours, json.loads(Path(critic_path).read_text()))
     if not series:
         raise SystemExit(f'critic rows empty: stats players {names}')
-    result = dict(p_ours=series[-1][1], minute=round(series[-1][0]/3600, 2), our_player=ours+1,
-                  stats=str(stats_path), stats_seconds=round(time.time()-started, 1), series=series)
-    if meta.get('export'):
-        result.update(export_rows(folder, game, profile, output, meta))
-    if meta.get('critic_snapshots'):
-        result.update(critic_snapshots(folder, game, profile, output))
-    shutil.rmtree(profile, ignore_errors=True)
-    (folder/'post.json').write_text(json.dumps(result))
-    print(json.dumps({k: v for k, v in result.items() if k != 'series'}), flush=True)
+    return dict(p_ours=series[-1][1], minute=round(series[-1][0]/3600, 2), our_player=ours+1,
+                stats=str(stats_path), stats_seconds=round(time.time()-started, 1), series=series)
 
 
 def critic_snapshots(folder, game, profile, output):
@@ -167,7 +182,7 @@ def export_rows(folder, game, profile, output, meta):
     from event_policy import mod_type_aliases
     from harvest_china_replays import parse_replay
     from replay_bootstrap import KIND, match_key, verify_entry
-    from replay_training import export, file_sha256
+    from replay_training import adopt_live, export, export_difference, file_sha256
     started = time.time()
     replay = profile/'Replays'/'episode.rep'
     header = parse_replay(replay.read_bytes(), allow_ai=True)
@@ -175,13 +190,27 @@ def export_rows(folder, game, profile, output, meta):
     (replay.parent/'episode.json').write_text(json.dumps({'match_id': game['match_id']}))
     key = match_key(header, {'match_id': game['match_id']}, replay)
     catalog = output/'action-catalog.json'
-    proof = export(SimpleNamespace(exe=output/'runtime'/rc.ENGINE.name, replay=replay, output=profile/'export',
-        user_data=profile, data_pack=None, interval_ms=100, timeout=2400, ticks_per_second=60, storage='binary',
-        placement_mode='fast', audit_level='integrity', quiet_capture='scheduled', capture_policy=rc.POLICY,
-        replay_logic='current', engine_session=None, allow_ai=True))
+    playback = lambda destination: export(SimpleNamespace(exe=output/'runtime'/rc.ENGINE.name, replay=replay,
+        output=destination, user_data=profile, data_pack=None, interval_ms=100, timeout=2400, ticks_per_second=60,
+        storage='binary', placement_mode='fast', audit_level='integrity', quiet_capture='scheduled',
+        capture_policy=rc.POLICY, replay_logic='current', engine_session=None, allow_ai=True))
+    checked = {}
+    if meta.get('live_export'):
+        # The game's engine wrote this export as it played (evaluate_events --export): no playback.
+        trajectory = profile/'export'/header['exe_crc']/(replay.name+'.training.bin')
+        trajectory.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(folder/'episode.rep.training.bin', trajectory)
+        proof = adopt_live(output/'runtime'/STATS_EXE, replay, trajectory, allow_ai=True)
+        if meta.get('check_live_export'):
+            difference = export_difference(trajectory, playback(profile/'export-check')['trajectory'])
+            if difference:
+                raise SystemExit(f'live export differs from the playback export: {difference}')
+            checked = dict(live_export_checked=True)
+    else:
+        proof = playback(profile/'export')
     entry = dict(trajectory=proof['trajectory'], sha256=proof['trajectory_sha256'], replay_sha256=file_sha256(replay),
                  match_key=key, replay_exe_crc=header['exe_crc'], replay_ini_crc=header['ini_crc'],
-                 engine_sha256=rc.ENGINE_SHA, backend='direct-capture', ticks_per_second=60, split='train')
+                 engine_sha256=proof['engine_sha256'], backend='direct-capture', ticks_per_second=60, split='train')
     verify_entry(entry)
     native = profile/'dataset.json'
     rc.save(native, dict(schema_version=1, kind=KIND, bootstrap_mode='cross_version_transfer', entries=[entry],
@@ -198,7 +227,7 @@ def export_rows(folder, game, profile, output, meta):
         raise SystemExit(f'export holds players {exported}; expected only ours ({ours})')
     ai = next(p['slot']+2 for p in header['players'] if p.get('ai'))
     return dict(match_key=key, manifest=str(manifest), ai_player=ai, rows=prepared['index']['episodes'][0]['length'],
-                export_seconds=round(time.time()-started, 1))
+                export_seconds=round(time.time()-started, 1), **checked)
 
 
 def make_runtime(output, meta, scripts, mod):
@@ -320,7 +349,7 @@ def main():
                         help='Games at once; with --parallel-file, only its starting value when the file is missing')
     parser.add_argument('--parallel-file', help='Live game count, reread every few seconds (default OUTPUT/parallel.txt): '
                         'raising it starts games at once, lowering it lets running games finish and starts no new ones')
-    parser.add_argument('--workers', type=int, default=2, help='Post-game jobs at once (stats playback, critic, export)')
+    parser.add_argument('--workers', type=int, default=2, help='Post-game jobs at once, at least (also one per 3 games at once: stats playback, export, critic)')
     parser.add_argument('--minutes', type=float, default=25)
     parser.add_argument('--scripts', help="The AI's SkirmishScripts.scb (default: --mod's, else the repo root's)")
     parser.add_argument('--mod', help='A script AI mod folder: INI/ overrides and SkirmishScripts.scb')
@@ -328,6 +357,10 @@ def main():
     parser.add_argument('--training', type=int, metavar='START',
                         help='RL training games from index START (fresh seeds) instead of the fixed set')
     parser.add_argument('--export', action='store_true', help='Export every game to training rows (OUTPUT/shards)')
+    parser.add_argument('--live-export', action='store_true',
+                        help="With --export: the game's engine writes the export as it plays (no export playback)")
+    parser.add_argument('--check-live-export', action='store_true',
+                        help='With --live-export: also play every replay back and require the two exports equal')
     parser.add_argument('--critic-snapshots', action='store_true',
                         help="Also both players' 10 s snapshots for the learned critic (OUTPUT/critic)")
     parser.add_argument('--inference-address', action='append', metavar='HOST:PORT',
@@ -349,6 +382,9 @@ def main():
         args.scripts = str(mod/'SkirmishScripts.scb' if mod else ROOT/'SkirmishScripts.scb')
     mod_files = sorted(p for p in (mod/'INI').rglob('*') if p.is_file()) if mod else []
     import value_metrics as vm
+    if (args.live_export and (not args.export or args.observation_format != 'binary')) or (
+            args.check_live_export and not args.live_export):
+        raise SystemExit('--live-export needs --export and binary observations; --check-live-export needs --live-export')
     if (args.export or args.critic_snapshots) and args.training is None:
         raise SystemExit('--export/--critic-snapshots are for training games (--training): the fixed set has no match IDs')
     disable_power_throttling()
@@ -371,6 +407,8 @@ def main():
                 pace_bias=args.pace_bias, look_ms=args.look_ms, observation_format=args.observation_format,
                 **({'mod_ini_sha256': {p.relative_to(mod).as_posix(): cycle.digest(p) for p in mod_files}} if mod else {}),
                 **({'training': args.training, 'export': args.export} if args.training is not None else {}),
+                **({'live_export': True} if args.live_export else {}),
+                **({'check_live_export': True} if args.check_live_export else {}),
                 **({'critic_snapshots': True} if args.critic_snapshots else {}))
     previous = cycle.load(output/'meta.json')
     if previous and 'mod_ini_crc' in previous:  # read from the first preflight; checked again after this one
@@ -438,7 +476,7 @@ def main():
     def record(game, folder, summary, engine_outcome, judgement=None):
         """judgement: the post-game job's result; a time limit's verdict is its critic's last p."""
         verdict = engine_outcome
-        if engine_outcome == 'time limit' and judgement is not None:
+        if engine_outcome == 'time limit' and judgement and 'p_ours' in judgement:
             verdict = 'win' if judgement['p_ours'] >= 0.5 else 'loss'
         results[game['name']] = dict(game=game, outcome=engine_outcome, verdict=verdict,
                                      minutes=round(summary['frame']/FPS/60, 2),
@@ -447,7 +485,7 @@ def main():
                                      side_stats=summary.get('side_stats'))
         cycle.save(results_path, sorted(results.values(), key=lambda r: r['game']['name']))
         print(json.dumps({'event': 'finished', 'game': game['name'], 'outcome': engine_outcome, 'verdict': verdict,
-                          **({'p_ours': judgement['p_ours']} if judgement else {}),
+                          **({'p_ours': judgement['p_ours']} if judgement and 'p_ours' in judgement else {}),
                           'minutes': results[game['name']]['minutes']}), flush=True)
 
     wanted = read_parallel(parallel_file, args.parallel)
@@ -483,6 +521,7 @@ def main():
                            '--rating', str(args.rating), '--opponent-rating', str(args.opponent_rating),
                            '--apm', str(args.apm), '--pace-bias', str(args.pace_bias), '--look-ms', str(args.look_ms),
                            '--record-replay', '--no-trajectory', '--inference-server', addresses[slot % len(addresses)],
+                           *(['--export'] if meta.get('live_export') else []),
                            *(['--mod-ini-crc', str(meta['mod_ini_crc'])] if mod else [])]
                 if args.rating_input:
                     command += ['--rating-input']
@@ -512,7 +551,9 @@ def main():
                     waiting.append(game)
                 else:
                     record(game, folder, summary, engine_outcome)
-            while waiting and len(posting) < args.workers:
+            # Post jobs keep pace with the live game count: a game takes ~3.8 min at 12 at once and its post job
+            # ~65 s (benchmark 9 Dec 2026), so one job per 3 games, never fewer than --workers.
+            while waiting and len(posting) < max(args.workers, -(-wanted//3)):
                 game = waiting.pop(0)
                 folder = output/'games'/game['name']
                 log = (output/'logs'/(game['name']+'.post.log')).open('w', encoding='utf-8')

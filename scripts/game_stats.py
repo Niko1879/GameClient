@@ -19,7 +19,8 @@ class SideStats:
 
     def update(self, observations, next_observations, next_frame, feedback, actions=None):
         player = self.player
-        before, after = observations[player], next_observations[player]
+        # A lazy live observation (binary_replay.LiveObservation) is read field by field, never built here.
+        before, after = (getattr(o[player], 'view', o[player]) for o in (observations, next_observations))
         actions = actions or {}
         # Live steps key actions by the engine's player number; a trajectory read back from JSON, by its string.
         for action in actions.get(int(player)) or actions.get(player) or ():

@@ -50,11 +50,18 @@ def verify_entry(entry, *, deep=True):
     require(manifest['replay_sha256'] == entry['replay_sha256'], 'Dataset replay identity differs from manifest')
     source = Path(manifest['replay'])
     require(source.is_file() and file_sha256(source) == entry['replay_sha256'], 'Dataset source replay changed/missing')
-    native = manifest['native_validation']
-    status = classify(native, manifest['replay_header'], manifest['replay_stream'], 0)
-    require(status == 'passed' or (status == 'crc_diverged' and manifest['audit'].get('verified_through_frame') is not None),
-            'Dataset lacks full native compatibility evidence')
-    require(native['ticks_per_second'] == entry['ticks_per_second'], 'Dataset tick rate differs from native evidence')
+    if manifest.get('live_capture'):
+        # Written live by the engine that recorded the replay (replay_training.adopt_live): a LIVE_ENGINES build,
+        # whose observations and exports equal the pinned engine's.
+        require(manifest['audit'].get('live_capture') is True and manifest['engine_sha256'] in LIVE_ENGINES,
+                'Live export from an engine not qualified as a build of the pinned engine')
+    else:
+        native = manifest['native_validation']
+        status = classify(native, manifest['replay_header'], manifest['replay_stream'], 0)
+        require(status == 'passed' or (status == 'crc_diverged'
+                                       and manifest['audit'].get('verified_through_frame') is not None),
+                'Dataset lacks full native compatibility evidence')
+        require(native['ticks_per_second'] == entry['ticks_per_second'], 'Dataset tick rate differs from native evidence')
     require(manifest['engine_sha256'] == entry['engine_sha256'], 'Dataset backend identity differs')
     require(manifest['command_reconciliation']['all_controlled_commands_captured'], 'Commands were lost during export')
     if deep:
@@ -94,6 +101,17 @@ LIVE_ENGINES = {
     # 7 Dec 2026, binary live observations (TrainingObservationBinary) + builder counts: 2 games vs Advanced AI,
     # 19,316 + 31,244 observations equal; both replays exported on the pinned engine, CRCs passing.
     '2775ee043bfe65fa36200a04c7b45b19b4813dd1da06959e387f6927b674731b':
+        '2a01799282a560d083acc6ac524e40fe2c9c2658d3cf3dae517c2a3d0e0e9105',
+    # 9 Dec 2026, + reset's observe 'controlled' (the AI's observation not captured): a 15-min game vs Advanced AI in
+    # 'both' mode, 21,682 observations equal; a 10-min game identical to 2775ee04's (summary, replay body), its
+    # replay exported (799 rows) and critic-played on the pinned engine. Engine CPU 19.0 -> 13.0 s.
+    '3e39eea4b36d850685631f3391ebf35d9d7767ad24b2b40f431ea6929a6de9de':
+        '2a01799282a560d083acc6ac524e40fe2c9c2658d3cf3dae517c2a3d0e0e9105',
+    # 9 Dec 2026, + reset's export (TrainingExporterBeginLive): the replay export written live, with its own
+    # observation memory. play_vs_hard_ai --check-live-export, 30 games vs Advanced AI (24 to 25 min, 20 decided,
+    # China AIs exported too, 2 ending a frame before a cadence frame): every live export equal to the pinned
+    # engine's playback export, record by record (29,949 rows); without export the engine is the one above.
+    'a3fa3a3aef1793659cf679b10ba701b92e90b4921649c4a1cb2726582c920af7':
         '2a01799282a560d083acc6ac524e40fe2c9c2658d3cf3dae517c2a3d0e0e9105',
 }
 

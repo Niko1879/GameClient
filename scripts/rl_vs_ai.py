@@ -14,7 +14,8 @@ with p the critic's last value, closes the series; train_events.RowWeights, ever
 human_weight. The critic (rl_critic.py, .cache/rl-ai/critic.json) sees each side's builders and command centre, so
 being dozer hunted shows as a value collapse where it happens. With critic 'learned' (8 Dec) the values come from the
 learned critic instead (rl_critic_learned.py on the GPU, before the learner: fine-tuned on the previous updates' games,
-never the update's own; the collector keeps both players' 10 s snapshots, --critic-snapshots); the hand critic still
+never the update's own; the collector keeps both players' 10 s snapshots, --critic-snapshots). Our rows are the
+games' own engines' live exports (--live-export: no export playback); the hand critic still
 labels time limits for results.json and its minute profile is kept in summary.json for comparison. The learner (rl_learner.py) trains it there while cJ keeps playing; then cJ drains and c(J+1) starts on
 the new weights. Each collection's results.json is that checkpoint's win rate against the AI (same settings as the
 benchmark, fresh seeds).
@@ -53,8 +54,8 @@ CONFIG = dict(
     opponent_rating=2500,
     # Collection.
     collect_minutes=60, min_games=60, servers=2,
-    # Post-game jobs at once: stats playback, the training-row export and (learned critic) the snapshot export, ~17 s
-    # more a game: 3 keep up with ~110 games/h.
+    # Post-game jobs at once, at least (the collector also runs one per 3 games at once): the training-row export and
+    # the critic snapshot export (learned; 'hand' plays back stats instead), ~40 s a game.
     post_workers=3,
     # Reward: a time limit scores 2p-1 with p the critic's last value ('critic'), or 0 ('zero').
     time_limit_reward='critic',
@@ -277,6 +278,8 @@ def start_collector(run, config, state, j):
     folder = run/f'c{j}'
     command = [PY, '-B', str(ROOT/'scripts/play_vs_hard_ai.py'), '--checkpoint', str(run/f'ckpt/u{j}/weights.npz'),
                '--rating-input', '--output', str(folder), '--training', str(j*GAMES_PER_COLLECTION), '--export',
+               # The game's engine writes its export as it plays (9 Dec 2026: checked equal to the playback export).
+               '--live-export',
                '--mod', str(ROOT/config['mod']), '--parallel-file', str(run/'parallel.txt'),
                '--workers', str(config['post_workers']), '--minutes', str(config['minutes']),
                '--apm', str(config['apm']), '--pace-bias', str(config['pace_bias']), '--look-ms', str(config['look_ms']),
@@ -325,14 +328,15 @@ def build_update(run, config, j):
     import rl_critic
     from generals_policy import NeuralPolicy
     used = set(load(run/'used.json', []))
-    # Refit the critic on every game against the AI so far (values for this update's games come from it).
-    sources = [ROOT/g for g in config['critic_games']] + [c for c in collections(run) if (c/'results.json').exists()]
-    rl_critic.fit(rl_critic.CRITIC, sources[-config['critic_window']:], ai_only=True)
-    critic = load(rl_critic.CRITIC)
+    learned = config.get('critic') == 'learned'
+    if not learned:
+        # Refit the hand critic on the last critic_window collections (values for this update's games come from it).
+        sources = [ROOT/g for g in config['critic_games']] + [c for c in collections(run) if (c/'results.json').exists()]
+        rl_critic.fit(rl_critic.CRITIC, sources[-config['critic_window']:], ai_only=True)
+        critic = load(rl_critic.CRITIC)
     games = exported_games(run, used)
     identity = NeuralPolicy(load(BASE/'human.json')['config'], parameters=False).encoder.identity
     china = list(identity.player_identity('FactionChina'))
-    learned = config.get('critic') == 'learned'
     entries, advantages, shards, rows, critic_games, critic_files = [], {}, [], [], [], []
     for collection, folder, post in games:
         summary = load(folder/'summary.json')
@@ -345,15 +349,15 @@ def build_update(run, config, j):
         entries.append(dict(entry, split='train', apm_input=float(config['apm']),
                             ratings={str(ours): rated(config['rating']), str(post['ai_player']): rated(config['opponent_rating'])},
                             faction_identities=[china, list(identity.player_identity(game['faction']))]))
-        stats = json.load(gzip.open(collection/'stats'/f'{folder.name}.json.gz'))
-        values = rl_critic.series(stats, ours-1, critic)
-        if summary['truncated']:
-            reward = float(2*values[-1][1]-1) if config['time_limit_reward'] == 'critic' else 0.0
+        reward = 0.0 if summary['truncated'] else float(summary['rewards'][str(ours)])
+        if not learned:
+            stats = json.load(gzip.open(collection/'stats'/f'{folder.name}.json.gz'))
+            values = rl_critic.series(stats, ours-1, critic)
+            if summary['truncated'] and config['time_limit_reward'] == 'critic':
+                reward = float(2*values[-1][1]-1)
+            advantages[post['match_key']] = {str(ours): dict(reward=reward, frames=[f for f, _ in values],
+                                                              values=[p for _, p in values])}
         else:
-            reward = float(summary['rewards'][str(ours)])
-        advantages[post['match_key']] = {str(ours): dict(reward=reward, frames=[f for f, _ in values],
-                                                          values=[p for _, p in values])}
-        if learned:
             if 'critic_snapshots' not in post:
                 raise SystemExit(f'{collection.name}/{folder.name}: no critic snapshots (collector without --critic-snapshots)')
             name = f'{collection.name}~{folder.name}.jsonl.gz'
@@ -361,13 +365,15 @@ def build_update(run, config, j):
             critic_games.append(dict(match_key=post['match_key'], file=name, ours=ours, ai=post['ai_player'],
                                      minutes=post['critic_minutes'],
                                      reward=None if summary['truncated'] else reward))
-        rows.append(dict(game=f'{collection.name}/{folder.name}', faction=game['faction'][7:], reward=round(float(reward), 3),
+        rows.append(dict(game=f'{collection.name}/{folder.name}', match_key=post['match_key'],
+                         faction=game['faction'][7:], reward=round(float(reward), 3),
                          truncated=summary['truncated'], minutes=round(summary['frame']/3600, 2), rows=post['rows']))
     out = run/'updates'/f'u{j}'
     out.mkdir(parents=True, exist_ok=True)
     save(out/'rl.json', entries)
-    save(out/'advantages.json', advantages)  # learned: replaced on the GPU by rl_critic_learned.py
-    if learned:
+    if not learned:
+        save(out/'advantages.json', advantages)
+    else:  # advantages.json is written on the GPU by rl_critic_learned.py
         save(out/'critic.json', dict(games=critic_games, init='ckpt/u0/weights.npz', window=config['critic_window'],
                                      min_games=config['critic_min_games'], workers=config['critic_workers'],
                                      train=config['critic_train'], gae_lambda=config['gae_lambda'],
@@ -387,15 +393,17 @@ def build_update(run, config, j):
     bands = ((0, 9), (9, 16), (16, 99))
     summary['wins_by_minutes'] = {f'{lo}-{hi}': [sum(r['reward'] > 0 for r in rows if lo <= r['minutes'] < hi),
                                                  sum(lo <= r['minutes'] < hi for r in rows)] for lo, hi in bands}
-    profile = rl_critic.advantage_profile(advantages, config['gae_lambda'])
-    summary['hand_minute_advantage' if learned else 'minute_advantage'] = \
-        {m: mean for m, (n, mean, _) in profile.items() if m < 10}
-    save(out/'summary.json', dict(summary, critic_sha256=digest(rl_critic.CRITIC), games_list=rows))
-    biased = {m: mean for m, (n, mean, _) in profile.items() if m < 10 and n >= 200
-              and abs(mean) > config['max_minute_advantage']}
-    if biased and not learned:  # learned: the same guard runs on the GPU with the learned critic's values
-        raise SystemExit(f'u{j}: critic biased against our play at minutes {biased} (mean advantage); not trained')
-    save(run/'used.json', sorted(used | set(advantages)))
+    if learned:  # wins count decided games; the learned critic's time-limit verdicts come in critic-summary.json
+        save(out/'summary.json', dict(summary, games_list=rows))
+    else:
+        profile = rl_critic.advantage_profile(advantages, config['gae_lambda'])
+        summary['minute_advantage'] = {m: mean for m, (n, mean, _) in profile.items() if m < 10}
+        save(out/'summary.json', dict(summary, critic_sha256=digest(rl_critic.CRITIC), games_list=rows))
+        biased = {m: mean for m, (n, mean, _) in profile.items() if m < 10 and n >= 200
+                  and abs(mean) > config['max_minute_advantage']}
+        if biased:  # learned: the same guard runs on the GPU with the learned critic's values
+            raise SystemExit(f'u{j}: critic biased against our play at minutes {biased} (mean advantage); not trained')
+    save(run/'used.json', sorted(used | {r['match_key'] for r in rows}))
     return summary
 
 

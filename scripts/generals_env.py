@@ -30,11 +30,19 @@ class GeneralsEnv:
     observation_format (headless only): 'json', 'binary' (the engine's GOBS1 stream, binary_replay
     LiveObservationStream: no JSON tree per look, 7 Dec 2026) or 'both' (each binary observation is checked equal to
     the JSON one, then used: the parity check).
+    observe='controlled' (binary only): states hold only the controlled players' observations, each a
+    binary_replay.LiveObservation built on first use (a vs-AI game decodes neither the AI's nor the steps the policy
+    skips; 9 Dec 2026), and the engine (reset's observe) does not capture the others at all. No trajectory file
+    then (run_episode refuses).
     """
-    def __init__(self, executable, *, timeout=60, log_path=None, headed=False, observation_format='json'):
+    def __init__(self, executable, *, timeout=60, log_path=None, headed=False, observation_format='json',
+                 observe='all'):
         if observation_format not in ('json', 'binary', 'both') or (headed and observation_format != 'json'):
             raise ValueError('observation_format: json, binary or both; headed play takes json')
+        if observe not in ('all', 'controlled') or (observe == 'controlled' and observation_format != 'binary'):
+            raise ValueError("observe: all, or controlled with observation_format binary")
         self.observation_format = observation_format
+        self.observe = observe
         self.stream = None
         self.executable = Path(executable).resolve()
         self.timeout = timeout
@@ -118,8 +126,11 @@ class GeneralsEnv:
 
     def reset(self, map_path, *, seed=1, max_frames=36000, starting_cash=10000,
               opponent_kind='policy', opponent_faction='random', learning_side=0, record_replay=False,
-              policy_factions=None):
+              policy_factions=None, export=None):
         """record_replay writes the episode as the private profile's Last Replay (00000000.rep).
+
+        export (binary observations, record_replay): the engine writes the replay export of this game live, to this
+        trajectory file (TrainingExporterBeginLive), finished before the final state (.failed if left early).
 
         policy_factions: each slot's China general (vanilla/Tank/Nuke native name) for policy games;
         None plays vanilla China on both slots."""
@@ -135,13 +146,15 @@ class GeneralsEnv:
                                learning_side=learning_side, record_replay=record_replay,
                                **({'policy_factions': list(policy_factions)} if policy_factions else {}),
                                **({'observation_format': self.observation_format}
-                                  if self.observation_format != 'json' else {}))
+                                  if self.observation_format != 'json' else {}),
+                               **({'observe': 'controlled'} if self.observe == 'controlled' else {}),
+                               **({'export': str(export)} if export else {}))
         if self.observation_format != 'json':
             from binary_replay import LiveObservationStream
             self.stream = LiveObservationStream()
-        self._decode(result)
         self.players = result['players']
         self.controlled_players = result['controlled_players']
+        self._decode(result)
         self.done = result['terminated'] or result['truncated']
         return result
 
@@ -166,8 +179,10 @@ class GeneralsEnv:
         if 'observation_stream' not in state:
             raise EnvironmentError('The engine sent no binary observations (an engine without them?)')
         import base64
-        decoded = self.stream.read(base64.b64decode(state.pop('observation_stream')))
-        if sorted(decoded) != sorted(state.pop('observation_stream_players')):
+        declared = state.pop('observation_stream_players')
+        wanted = set(self.controlled_players) if self.observe == 'controlled' else None
+        decoded = self.stream.read(base64.b64decode(state.pop('observation_stream')), wanted)
+        if sorted(decoded) != sorted(p for p in declared if wanted is None or p in wanted):
             raise EnvironmentError('Binary observations differ from their declared players')
         decoded = {str(p): o for p, o in decoded.items()}
         if self.observation_format == 'both':
@@ -249,7 +264,7 @@ def placement_options(policies):
 
 def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, trajectory=None,
                 opponent_kind='policy', opponent_faction='random', learning_side=0, record_replay=False,
-                policy_factions=None, on_transition=None, concurrent_sides=False):
+                policy_factions=None, on_transition=None, concurrent_sides=False, export=None):
     """Each policy implements reset(), act(observation, map_features, frame) and feedback().
 
     concurrent_sides: the controlled players act in parallel threads (each actor's state, rng and connection are its
@@ -268,7 +283,7 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
         raise ValueError('Headed play requires fast build placement')
     state = env.reset(map_path, seed=seed, max_frames=max_frames, opponent_kind=opponent_kind,
                       opponent_faction=opponent_faction, learning_side=learning_side,
-                      record_replay=record_replay, policy_factions=policy_factions)
+                      record_replay=record_replay, policy_factions=policy_factions, export=export)
     map_features = state['map']
     if len(policies) != len(env.controlled_players):
         raise ValueError('Expected one policy per controlled player')
@@ -283,6 +298,8 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
         if policy.policy.config['placement_mode'] == 'full_mask':
             policy.placement_query = lambda builder, template, angle, bins, player=player: env.placement(
                 player, builder, template, angle, bins)
+    if trajectory and getattr(env, 'observe', 'all') != 'all':
+        raise ValueError("A trajectory file needs every observation (GeneralsEnv observe='all')")
     stream = Path(trajectory).open('w', encoding='utf-8') if trajectory else None
     sides = None
     def write(record):

@@ -59,6 +59,9 @@ std::vector<GameMessage *> pendingCRCs;
 // GOBS1 stream, base64 in "observation_stream"; headless only, as every state must reach the client in order to
 // keep the stream's dictionaries) or "both" (the parity check: scripts/generals_env.py compares them).
 std::string observationFormat = "json";
+// Reset's observe: "all", or "controlled" (binary only): states carry only the controlled players' observations, so
+// a game against the AI does not capture the AI's every step (9 Dec 2026).
+bool observeControlled = false;
 struct LeaveEpisode {};
 struct CloseEnvironment {};
 
@@ -355,7 +358,7 @@ Json state()
     for (int slot = 0; slot < 2; ++slot) {
         const int i = playerIndices[slot];
         dead[slot] = ThePlayerList->getNthPlayer(i)->isPlayerDead();
-        if (actorJob && !controlledSlot(slot)) continue;
+        if ((actorJob || observeControlled) && !controlledSlot(slot)) continue;
         if (observationFormat != "binary")
             observations[std::to_string(i)] = Json::parse(observationFormat == "both" ? TrainingObservationJSONCheck(i)
                                                                                          : TrainingObservationJSON(i));
@@ -478,6 +481,17 @@ void reset(const Json &request)
     require(format == "json" || format == "binary" || format == "both", "observation_format must be json, binary or both");
     require(format == "json" || !headed, "Headed play drops states while the model decides: JSON observations only");
     observationFormat = format;
+    const std::string observe = request.value("observe", std::string("all"));
+    require(observe == "all" || (observe == "controlled" && format == "binary"),
+            "observe must be all, or controlled with binary observations");
+    observeControlled = observe == "controlled";
+    // Reset's export: write the replay export of this game live (TrainingExporterBeginLive) to this file, named as
+    // a playback of export_replay would name it in the trajectory's header.
+    const std::string exportPath = request.value("export", std::string());
+    const std::string exportReplay = request.value("export_replay", std::string("episode.rep"));
+    require(exportPath.empty() || (format == "binary" && !headed && recordReplay.get<bool>()),
+            "export needs binary observations, a headless engine and record_replay");
+    TrainingExporterFinishLive(FALSE);  // an episode left before its end
     stopRecording();
     if (TheGameLogic->isInGame()) TheGameLogic->clearGameData(FALSE);
     // The isolated profile's Last Replay; the client renames it per episode.
@@ -526,6 +540,7 @@ void reset(const Json &request)
     TheSkirmishGameInfo->startGame(0);
     TheWritableGlobalData->m_pendingFile = map.c_str();
     TrainingObservationReset();
+    require(exportPath.empty() || TrainingExporterBeginLive(exportReplay, exportPath), "Cannot start the live export");
     InitRandom(seed);
     GameMessage *m = message(GameMessage::MSG_NEW_GAME, 0);
     m->appendIntegerArgument(GAME_SKIRMISH);
@@ -545,7 +560,8 @@ void reset(const Json &request)
     headedRequest = nullptr;
     episodeSetup = {{"opponent_kind", opponent}, {"opponent_faction", faction}, {"learning_side", learningSide},
                     {"policy_factions", policyFactions},
-                    {"starting_cash", request.value("starting_cash", 10000u)}, {"record_replay", recording}};
+                    {"starting_cash", request.value("starting_cash", 10000u)}, {"record_replay", recording},
+                    {"export", exportPath}};
     live = true;
 }
 
@@ -825,7 +841,11 @@ void SelfPlayPreCommands(Bool endOnly)
     }
     Json response = state();
     const bool over = response["terminated"].get<bool>() || response["truncated"].get<bool>();
-    if (over) stopRecording();
+    if (over) {
+        stopRecording();
+        // Before the final state: the client may take the export as soon as the episode ends.
+        TrainingExporterFinishLive(TRUE);
+    }
     if (headed) {
         if (actorJob && over) {
             closeActor();
@@ -919,6 +939,7 @@ Int SelfPlayRun()
         }
     } catch (CloseEnvironment &) {}
     live = false;
+    TrainingExporterFinishLive(FALSE);
     stopRecording();
     if (TheGameLogic->isInGame()) TheGameLogic->clearGameData(FALSE);
     return 0;

@@ -126,6 +126,12 @@ bool scheduledQuietCapture = false;
 // The header's controlled_faction is then "all", which the policy pipeline's China checks reject.
 bool allPlayersExport = false;
 bool replayServer = false;
+// Live export (self-play reset's "export", 9 Dec 2026): the replay export's capture run inside the game that records
+// the replay, so RL games need no export playback. Same capture as a playback of that replay (binary, 100 ms,
+// scheduled quiet capture, fast placement, the same players), with its own observation memory (exportMemory):
+// the live loop's looks must not touch the export's sighting memory, arms catalogue or validations. The capture
+// controller's answer is always "no quiet frames" (scripts/scheduled_capture.py), so live asks nobody.
+bool liveExport = false;
 struct QuietDirective {
     bool current = false;            // until a command row, or the last of `frames` has passed
     std::vector<unsigned> frames;    // quiet frames, from the sync frame on, that need one
@@ -425,7 +431,7 @@ void flushSamples()
     }
     // Let the capture controller validate observed rows while the game runs on,
     // instead of only once the engine stops to ask it for a directive.
-    if (scheduledQuietCapture && observedRow) {
+    if (scheduledQuietCapture && observedRow && !liveExport) {
         output.flush();
         if (!output) throw std::runtime_error("Cannot flush training export for the capture controller");
         std::cout << "GAIX {\"event\":\"rows\"}" << std::endl;
@@ -445,6 +451,7 @@ void flushSamples()
 // each tick).
 bool quietObservationWanted(int player, unsigned frame)
 {
+    if (liveExport) return false;  // the controller's only answer: no quiet frames
     QuietDirective &directive = quietDirectives[player];
     if (directive.current && !directive.frames.empty() && frame > directive.frames.back())
         directive.current = false;
@@ -1590,6 +1597,33 @@ Json observation(Player *player, unsigned frame, Json result = Json())
 }
 
 #include "Common/TrainingDirectCapture.h"
+
+// A live export's observation memory, swapped in for each capture (liveExport). Everything else the capture reads
+// is either the game's state, fed by the same events in both (submissions, power cues), or a pure cache.
+struct ExportMemory {
+    std::array<Sightings, MAX_PLAYER_COUNT> sightings;
+    std::array<std::vector<DirectSighting>, MAX_PLAYER_COUNT> directSightings;
+    TemplateCatalog armsCatalog;
+    std::array<Json, MAX_PLAYER_COUNT> validations;  // live feedback only: a replay has none
+    std::array<unsigned, MAX_PLAYER_COUNT> observedSightingRemovals{}, temporarySightingsForgotten{};
+} exportMemory;
+
+void swapExportMemory()
+{
+    std::swap(sightings, exportMemory.sightings);
+    std::swap(directSightings, exportMemory.directSightings);
+    std::swap(armsCatalog, exportMemory.armsCatalog);
+    std::swap(validations, exportMemory.validations);
+    std::swap(observedSightingRemovals, exportMemory.observedSightingRemovals);
+    std::swap(temporarySightingsForgotten, exportMemory.temporarySightingsForgotten);
+}
+
+// The export's memory for this scope when exporting live; none to swap in a replay playback.
+struct ExportMemoryScope {
+    const bool swapped;
+    ExportMemoryScope() : swapped(liveExport) { if (swapped) swapExportMemory(); }
+    ~ExportMemoryScope() { if (swapped) swapExportMemory(); }
+};
 } // namespace
 
 Bool TrainingExportProfilingEnabled() { return profileExport; }
@@ -1644,6 +1678,7 @@ void TrainingObservationReset()
     std::fill(effectTemplates.begin(), effectTemplates.end(), std::make_pair(static_cast<const ThingTemplate *>(nullptr), static_cast<int>(EFFECT_NONE)));
     powerCues.clear();
     directScratch.gridCells.clear();
+    exportMemory = ExportMemory();
 }
 
 // Event hooks feed live observations too: headless export and self-play, and a model
@@ -1657,10 +1692,17 @@ void TrainingObserveObjectRemoval(const Object *object)
 {
     if (!observingEvents() || !ThePlayerList || !object) return;
     const unsigned id = static_cast<unsigned>(object->getID());
-    for (int player = 0; player < MAX_PLAYER_COUNT; ++player)
-        if (training_sightings::retireObserved(sightings[player], directSightings[player], id,
-            [object, player] { return TrainingObjectVisibleTo(object, player); }))
-            ++observedSightingRemovals[player];
+    const auto retire = [object, id] {
+        for (int player = 0; player < MAX_PLAYER_COUNT; ++player)
+            if (training_sightings::retireObserved(sightings[player], directSightings[player], id,
+                [object, player] { return TrainingObjectVisibleTo(object, player); }))
+                ++observedSightingRemovals[player];
+    };
+    retire();
+    if (liveExport) {  // the live export's memory sees the same removal
+        ExportMemoryScope scope;
+        retire();
+    }
 }
 
 void TrainingObserveSpecialPower(const Object *source, const SpecialPowerTemplate *power, const Coord3D *target)
@@ -2044,15 +2086,50 @@ Int TrainingExporterServe()
     return 0;
 }
 
+static Bool beginExport(const std::string &replay, const std::filesystem::path &destination);
+
 Bool TrainingExporterBegin(const AsciiString &replay)
 {
     if (!TrainingExporterIsEnabled()) return TRUE;
     try {
+        std::filesystem::create_directories(outputDirectory);
+    } catch (const std::exception &e) {
+        printf("Training export: %s\n", e.what());
+        return FALSE;
+    }
+    return beginExport(replay.str(), outputDirectory / (std::filesystem::path(replay.str()).filename().string()
+        + (binaryFormat ? ".training.bin" : ".training.jsonl")));
+}
+
+// The export a playback of this game's replay would write (replay_training.export's RL settings, play_vs_hard_ai's
+// export_rows): replay is its name as that playback is given it, destination the trajectory file.
+Bool TrainingExporterBeginLive(const std::string &replay, const std::string &destination)
+{
+    if (active) TrainingExporterFinishLive(FALSE);
+    intervalMilliseconds = 100;
+    binaryFormat = true;
+    scheduledQuietCapture = true;
+    fullPlacementMask = false;
+    allPlayersExport = false;
+    liveExport = true;
+    if (beginExport(replay, std::filesystem::path(destination))) return TRUE;
+    liveExport = false;
+    return FALSE;
+}
+
+Bool TrainingExporterFinishLive(Bool completed)
+{
+    if (!liveExport) return FALSE;
+    if (completed) TrainingExporterCapturePreCommands();  // the final frame, as a playback captures it
+    return TrainingExporterFinish(completed, FALSE);
+}
+
+static Bool beginExport(const std::string &replay, const std::filesystem::path &destination)
+{
+    try {
         if (!TheGlobalData->m_headless) throw std::runtime_error("Training export requires -headless");
         if (scheduledQuietCapture && !binaryFormat) throw std::runtime_error("Scheduled quiet capture requires binary format");
-        std::filesystem::create_directories(outputDirectory);
-        finalPath = outputDirectory / (std::filesystem::path(replay.str()).filename().string()
-            + (binaryFormat ? ".training.bin" : ".training.jsonl"));
+        finalPath = destination;
         temporaryPath = finalPath;
         temporaryPath += ".part";
         output.open(temporaryPath, std::ios::binary | std::ios::trunc);
@@ -2077,7 +2154,7 @@ Bool TrainingExporterBegin(const AsciiString &replay)
         pendingHeader = reservedObject(21);
         pendingHeader["record"] = "header";
         pendingHeader["schema_version"] = 1;
-        pendingHeader["replay"] = replay.str();
+        pendingHeader["replay"] = replay;
         pendingHeader["engine_git_sha"] = static_cast<const char *>(GitSHA1);
         pendingHeader["engine_git_dirty"] = GitUncommittedChanges;
         pendingHeader["engine_exe_crc"] = TheGlobalData->m_exeCRC;
@@ -2104,6 +2181,7 @@ void TrainingExporterCapturePreCommands()
 {
     if (!active || failed || !TheGameLogic->isInGame() || !ThePartitionManager) return;
     ExportTimer timer(EXPORT_CAPTURE);
+    ExportMemoryScope memory;
     try {
         flushSamples();
         if (!mapWritten) mapRecord();
@@ -2170,12 +2248,23 @@ void TrainingExporterCapturePreCommands()
 
 Bool TrainingExporterFinish(Bool playbackSucceeded, Bool crcMismatch)
 {
-    if (!TrainingExporterIsEnabled()) return TRUE;
-    bool valid = active && !failed && playbackSucceeded && !crcMismatch && crcMessages > 0
-        && TheRecorder->getRecordedCRCComparisons() > 0 && samples > 0 && commands > 0;
+    if (!TrainingExporterIsEnabled() && !liveExport) return TRUE;
+    // Live: the game is the recording, so there are no recorded CRCs to compare; playbackSucceeded = it completed.
+    bool valid = active && !failed && playbackSucceeded && !crcMismatch && samples > 0 && commands > 0
+        && (liveExport || (crcMessages > 0 && TheRecorder->getRecordedCRCComparisons() > 0));
+    ExportMemoryScope memory;  // the footer's sighting counters are the export's
     try {
         if (active) flushSamples();
-        if (active) write({{"record", "footer"}, {"valid", valid},
+        // Live: no recorded CRCs or replay stream to report; the replay's own audit is the client's (adopt_live).
+        if (active && liveExport) write({{"record", "footer"}, {"valid", valid}, {"live_capture", true},
+                                         {"playback_completed", static_cast<bool>(playbackSucceeded)},
+                                         {"crc_mismatch", false},
+                                         {"samples", samples}, {"commands", commands}, {"wait_samples", waitSamples},
+                                         {"final_frame", TheGameLogic->getFrame()},
+                                         {"observed_sighting_removals", observedSightingRemovals},
+                                         {"temporary_sightings_forgotten", temporarySightingsForgotten},
+                                         {"result", valid ? "live capture" : "not training eligible"}});
+        else if (active) write({{"record", "footer"}, {"valid", valid},
                            {"playback_completed", static_cast<bool>(playbackSucceeded)},
                            {"crc_mismatch", static_cast<bool>(crcMismatch)},
                            {"recorded_crc_messages_seen", crcMessages},
@@ -2231,6 +2320,7 @@ Bool TrainingExporterFinish(Bool playbackSucceeded, Bool crcMismatch)
                measured.calls, measured.bytes);
     }
     active = false;
+    liveExport = false;  // memory's destructor still swaps the live memory back
     profileExport = false;
     profileAllocations = false;
     recordWriter.reset();

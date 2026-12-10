@@ -67,8 +67,11 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
     if args.mod_ini_crc is not None:  # a script AI mod's rules, declared by the caller (play_vs_hard_ai --mod)
         deployment = {**deployment, 'engine_ini_crc': args.mod_ini_crc}
     policy = load(args.checkpoint, args.rating_input, getattr(args, 'inference_server', None))
-    with GeneralsEnv(args.exe, log_path=output/'engine.log', headed=args.headed,
-                     observation_format=getattr(args, 'observation_format', 'json')) as env:
+    keep = write_trajectory and not args.no_trajectory
+    observation_format = getattr(args, 'observation_format', 'json')
+    # Without a trajectory file only our players' observations are decoded, each when the policy looks.
+    with GeneralsEnv(args.exe, log_path=output/'engine.log', headed=args.headed, observation_format=observation_format,
+                     observe='controlled' if not keep and observation_format == 'binary' else 'all') as env:
         engine_sha256 = _digest(args.exe)
         if args.headed:
             # The explicitly chosen local engine includes the headed bridge.
@@ -104,12 +107,12 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
             for player in next_observations:
                 stats.setdefault(player, SideStats(player)).update(observations, next_observations, next_frame,
                                                                    feedback, actions)
-        keep = write_trajectory and not args.no_trajectory
         summary = run_episode(env, actors, args.map, seed=args.seed, max_frames=args.max_frames,
                               ticks=args.ticks, trajectory=output/'episode.jsonl' if keep else None,
                               opponent_kind=args.opponent_kind,
                               opponent_faction=args.bot_faction, learning_side=args.learning_side,
                               record_replay=args.record_replay, policy_factions=policy_factions,
+                              export=output/'episode.rep.training.bin' if args.export else None,
                               on_transition=on_transition,
                               # Both sides wait on the inference server at once (one network round trip per look).
                               concurrent_sides=bool(getattr(args, 'inference_server', None)) and not args.headed)
@@ -200,10 +203,15 @@ def make_parser():
                         help="Opponent rating each actor conditions on: the other side's (true) or its own (mirror)")
     parser.add_argument('--record-replay', action='store_true',
                         help=f'Also save a viewable episode.rep; requires a private profile in {PROFILE_ENV}')
+    parser.add_argument('--export', action='store_true',
+                        help="With --record-replay: the engine writes the replay's export live (OUTPUT/"
+                             "episode.rep.training.bin, as a playback export names it), so no export playback is needed")
     return parser
 
 
 def validate_args(parser, args):
+    if args.export and (not args.record_replay or getattr(args, 'observation_format', 'json') != 'binary' or args.headed):
+        parser.error('--export needs --record-replay, binary observations and a headless engine')
     if args.record_replay and not os.environ.get(PROFILE_ENV):
         parser.error(f'--record-replay needs {PROFILE_ENV} so the user profile Last Replay is untouched')
     if not 1 <= args.ticks <= 600 or args.max_frames < 1:

@@ -117,7 +117,8 @@ class ScienceBuyer:
         self.order = self.orders.get(faction, self.default)
 
     def __call__(self, observation):
-        player = observation['player']
+        # Every step: a lazy live observation (binary_replay.LiveObservation) is read through its view, not built.
+        player = getattr(observation, 'view', observation)['player']
         owned = set(player.get('sciences', ()))
         wanted = next((name for name in self.order if name not in owned), None)
         if wanted is not None and wanted in player.get('purchasable_sciences', ()):
