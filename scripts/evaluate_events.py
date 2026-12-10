@@ -113,6 +113,7 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                               opponent_faction=args.bot_faction, learning_side=args.learning_side,
                               record_replay=args.record_replay, policy_factions=policy_factions,
                               export=output/'episode.rep.training.bin' if args.export else None,
+                              critic_export=output/'episode.rep.critic.bin' if args.critic_export else None,
                               on_transition=on_transition,
                               # Both sides wait on the inference server at once (one network round trip per look).
                               concurrent_sides=bool(getattr(args, 'inference_server', None)) and not args.headed)
@@ -203,6 +204,9 @@ def make_parser():
                         help="Opponent rating each actor conditions on: the other side's (true) or its own (mirror)")
     parser.add_argument('--record-replay', action='store_true',
                         help=f'Also save a viewable episode.rep; requires a private profile in {PROFILE_ENV}')
+    parser.add_argument('--critic-export', action='store_true',
+                        help="With --record-replay: the engine also writes the critic's export live (OUTPUT/"
+                             "episode.rep.critic.bin: every player, 10 s), so no critic playback is needed")
     parser.add_argument('--export', action='store_true',
                         help="With --record-replay: the engine writes the replay's export live (OUTPUT/"
                              "episode.rep.training.bin, as a playback export names it), so no export playback is needed")
@@ -210,7 +214,7 @@ def make_parser():
 
 
 def validate_args(parser, args):
-    if args.export and (not args.record_replay or getattr(args, 'observation_format', 'json') != 'binary' or args.headed):
+    if (args.export or args.critic_export) and (not args.record_replay or getattr(args, 'observation_format', 'json') != 'binary' or args.headed):
         parser.error('--export needs --record-replay, binary observations and a headless engine')
     if args.record_replay and not os.environ.get(PROFILE_ENV):
         parser.error(f'--record-replay needs {PROFILE_ENV} so the user profile Last Replay is untouched')
@@ -223,4 +227,9 @@ def validate_args(parser, args):
 
 
 if __name__ == '__main__':
-    main()
+    # GENERALS_AI_CPROFILE=FILE: profile this game's process into FILE (pstats), for throughput passes.
+    if os.environ.get('GENERALS_AI_CPROFILE'):
+        import cProfile
+        cProfile.run('main()', os.environ['GENERALS_AI_CPROFILE'])
+    else:
+        main()

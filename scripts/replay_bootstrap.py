@@ -113,6 +113,13 @@ LIVE_ENGINES = {
     # engine's playback export, record by record (29,949 rows); without export the engine is the one above.
     'a3fa3a3aef1793659cf679b10ba701b92e90b4921649c4a1cb2726582c920af7':
         '2a01799282a560d083acc6ac524e40fe2c9c2658d3cf3dae517c2a3d0e0e9105',
+    # 10 Dec 2026, + live exports as contexts (the critic's export live too: reset's critic_export) and an
+    # uncompressed live observation stream. --check-live-export --critic-snapshots, 6 + 24 games vs Advanced AI (20
+    # decided): both live exports equal their playback exports (29,896 rows, 5,110 critic snapshots of the 24).
+    # + raw observation bytes after each state line (no base64): this build, 3 `both` parity games (46,742 equal)
+    # and 6 + 24 checked games, rows and critic equal to playback (29,874 rows, 5,106 snapshots).
+    '2b675abda0d9dea9e63f0f148ea8e106058aafb047adbfeb9353657e2819a9ef':
+        '2a01799282a560d083acc6ac524e40fe2c9c2658d3cf3dae517c2a3d0e0e9105',
 }
 
 

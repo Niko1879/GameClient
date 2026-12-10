@@ -128,7 +128,7 @@ bool allPlayersExport = false;
 bool replayServer = false;
 // Live export (self-play reset's "export", 9 Dec 2026): the replay export's capture run inside the game that records
 // the replay, so RL games need no export playback. Same capture as a playback of that replay (binary, 100 ms,
-// scheduled quiet capture, fast placement, the same players), with its own observation memory (exportMemory):
+// scheduled quiet capture, fast placement, the same players), in its own context (ExportContext, liveExports):
 // the live loop's looks must not touch the export's sighting memory, arms catalogue or validations. The capture
 // controller's answer is always "no quiet frames" (scripts/scheduled_capture.py), so live asks nobody.
 bool liveExport = false;
@@ -1598,32 +1598,75 @@ Json observation(Player *player, unsigned frame, Json result = Json())
 
 #include "Common/TrainingDirectCapture.h"
 
-// A live export's observation memory, swapped in for each capture (liveExport). Everything else the capture reads
-// is either the game's state, fed by the same events in both (submissions, power cues), or a pure cache.
-struct ExportMemory {
+// Live exports (self-play, liveExport): each is a context holding everything one export owns: its observation
+// memory, file, writer, pending rows, counters and settings. A hook swaps a context into the globals, runs the same
+// code a replay playback runs, and swaps it back; outside a scope the globals hold the live loop's own memory, which
+// the exports never touch. Everything else the capture reads is the game's state, fed by the same events for all
+// (submissions, power cues), or a pure cache. Every binaryWriter refers to the global `output`; a writer only
+// writes while its own context (and so its own stream) is swapped in.
+struct ExportContext {
     std::array<Sightings, MAX_PLAYER_COUNT> sightings;
     std::array<std::vector<DirectSighting>, MAX_PLAYER_COUNT> directSightings;
     TemplateCatalog armsCatalog;
     std::array<Json, MAX_PLAYER_COUNT> validations;  // live feedback only: a replay has none
     std::array<unsigned, MAX_PLAYER_COUNT> observedSightingRemovals{}, temporarySightingsForgotten{};
-} exportMemory;
+    std::filesystem::path temporaryPath, finalPath;
+    std::ofstream output;
+    bool binaryFormat = false;
+    std::unique_ptr<training_binary::Writer<Json>> binaryWriter;
+    std::array<training_binary::Buffer, MAX_PLAYER_COUNT> pendingDirectBuffers;
+    std::unique_ptr<RecordWriter> recordWriter;
+    Json pendingHeader;
+    int intervalMilliseconds = 100;
+    bool active = false, failed = false, mapWritten = false, scheduledQuietCapture = false, allPlayersExport = false;
+    bool fullPlacementMask = false;
+    std::array<QuietDirective, MAX_PLAYER_COUNT> quietDirectives;
+    std::array<Json, MAX_PLAYER_COUNT> pendingSamples;
+    std::array<unsigned, MAX_PLAYER_COUNT> pendingPlayers{};
+    size_t pendingCount = 0;
+    std::vector<std::pair<const GameMessage *, std::pair<size_t, size_t>>> pendingBuildCommands, pendingResolvedCommands;
+    unsigned samples = 0, commands = 0, waitSamples = 0, crcMessages = 0;
+    std::array<std::optional<unsigned>, MAX_PLAYER_COUNT> lastSample, lastCommand;
+    std::array<std::vector<unsigned>, MAX_PLAYER_COUNT> replaySelection;
+    std::array<std::array<std::vector<unsigned>, 10>, MAX_PLAYER_COUNT> replayTeams;
+};
+constexpr int LIVE_EXPORTS = 2;  // the training rows and the critic's snapshots
+std::array<ExportContext, LIVE_EXPORTS> liveExports;
 
-void swapExportMemory()
+void swapExportContext(ExportContext &c)
 {
-    std::swap(sightings, exportMemory.sightings);
-    std::swap(directSightings, exportMemory.directSightings);
-    std::swap(armsCatalog, exportMemory.armsCatalog);
-    std::swap(validations, exportMemory.validations);
-    std::swap(observedSightingRemovals, exportMemory.observedSightingRemovals);
-    std::swap(temporarySightingsForgotten, exportMemory.temporarySightingsForgotten);
+    using std::swap;
+    swap(sightings, c.sightings); swap(directSightings, c.directSightings); swap(armsCatalog, c.armsCatalog);
+    swap(validations, c.validations);
+    swap(observedSightingRemovals, c.observedSightingRemovals);
+    swap(temporarySightingsForgotten, c.temporarySightingsForgotten);
+    swap(temporaryPath, c.temporaryPath); swap(finalPath, c.finalPath); swap(output, c.output);
+    swap(binaryFormat, c.binaryFormat); swap(binaryWriter, c.binaryWriter);
+    swap(pendingDirectBuffers, c.pendingDirectBuffers); swap(recordWriter, c.recordWriter);
+    swap(pendingHeader, c.pendingHeader); swap(intervalMilliseconds, c.intervalMilliseconds);
+    swap(active, c.active); swap(failed, c.failed); swap(mapWritten, c.mapWritten);
+    swap(scheduledQuietCapture, c.scheduledQuietCapture); swap(allPlayersExport, c.allPlayersExport);
+    swap(fullPlacementMask, c.fullPlacementMask); swap(quietDirectives, c.quietDirectives);
+    swap(pendingSamples, c.pendingSamples); swap(pendingPlayers, c.pendingPlayers); swap(pendingCount, c.pendingCount);
+    swap(pendingBuildCommands, c.pendingBuildCommands); swap(pendingResolvedCommands, c.pendingResolvedCommands);
+    swap(samples, c.samples); swap(commands, c.commands); swap(waitSamples, c.waitSamples);
+    swap(crcMessages, c.crcMessages); swap(lastSample, c.lastSample); swap(lastCommand, c.lastCommand);
+    swap(replaySelection, c.replaySelection); swap(replayTeams, c.replayTeams);
 }
 
-// The export's memory for this scope when exporting live; none to swap in a replay playback.
-struct ExportMemoryScope {
-    const bool swapped;
-    ExportMemoryScope() : swapped(liveExport) { if (swapped) swapExportMemory(); }
-    ~ExportMemoryScope() { if (swapped) swapExportMemory(); }
+struct ExportContextScope {
+    ExportContext &context;
+    explicit ExportContextScope(ExportContext &c) : context(c) { swapExportContext(context); }
+    ~ExportContextScope() { swapExportContext(context); }
 };
+
+// Run `body` once per active live export, inside its context; in a replay playback, once on the globals.
+template<class Body> void forEachExport(Body body)
+{
+    if (!liveExport) { body(); return; }
+    for (ExportContext &c : liveExports)
+        if (c.active) { ExportContextScope scope(c); body(); }
+}
 } // namespace
 
 Bool TrainingExportProfilingEnabled() { return profileExport; }
@@ -1678,7 +1721,6 @@ void TrainingObservationReset()
     std::fill(effectTemplates.begin(), effectTemplates.end(), std::make_pair(static_cast<const ThingTemplate *>(nullptr), static_cast<int>(EFFECT_NONE)));
     powerCues.clear();
     directScratch.gridCells.clear();
-    exportMemory = ExportMemory();
 }
 
 // Event hooks feed live observations too: headless export and self-play, and a model
@@ -1699,10 +1741,9 @@ void TrainingObserveObjectRemoval(const Object *object)
                 ++observedSightingRemovals[player];
     };
     retire();
-    if (liveExport) {  // the live export's memory sees the same removal
-        ExportMemoryScope scope;
-        retire();
-    }
+    if (liveExport)  // each live export's memory sees the same removal
+        for (ExportContext &c : liveExports)
+            if (c.active) { ExportContextScope scope(c); retire(); }
 }
 
 void TrainingObserveSpecialPower(const Object *source, const SpecialPowerTemplate *power, const Coord3D *target)
@@ -1756,7 +1797,8 @@ void TrainingObserveCommand(const GameMessage *message, const AIGroup *selection
         training_commands::Json action;
         if (training_commands::resolve(message, selection, action, reason)) resolved = Json::parse(action.dump());
         else if (reason.empty()) reason = "unresolved";
-        if (active && !failed) {
+        forEachExport([&] {
+            if (!active || failed) return;
             const auto found = std::find_if(pendingResolvedCommands.begin(), pendingResolvedCommands.end(),
                 [message](const auto &entry) { return entry.first == message; });
             if (found != pendingResolvedCommands.end()) try {
@@ -1767,7 +1809,7 @@ void TrainingObserveCommand(const GameMessage *message, const AIGroup *selection
                 failed = true;
                 printf("Training command resolution capture failed: %s\n", e.what());
             }
-        }
+        });
     }
     Json j = std::move(submissions[owner->getPlayerIndex()]);
     if (!j.is_object()) j = reservedObject(8);
@@ -1901,6 +1943,7 @@ std::string TrainingObservationBinary(Int index)
         liveBinaryStream.str(std::string());
         liveBinaryStream.clear();
         liveBinaryWriter = std::make_unique<training_binary::Writer<Json>>(liveBinaryStream);
+        liveBinaryWriter->compress = false;
     }
     const unsigned frame = TheGameLogic->getFrame();
     static const Json noActions = Json::array();  // replay placement masks only (fullPlacementMask): never live
@@ -2041,18 +2084,20 @@ void TrainingExporterSetScheduledQuietCapture(Bool scheduled) { scheduledQuietCa
 void TrainingExporterSetAllPlayers(Bool all) { allPlayersExport = all; }
 void TrainingExporterBuildResult(const GameMessage *message, const Object *building)
 {
-    if (!active || failed) return;
-    const auto found = std::find_if(pendingBuildCommands.begin(), pendingBuildCommands.end(),
-        [message](const auto &entry) { return entry.first == message; });
-    if (found == pendingBuildCommands.end()) return;
-    try {
-        Json result = {{"accepted", building != nullptr}, {"status", building ? "created" : "rejected"}};
-        if (building) result["building_id"] = static_cast<unsigned>(building->getID());
-        pendingSamples.at(found->second.first)["actions"].at(found->second.second)["build_result"] = std::move(result);
-    } catch (const std::exception &e) {
-        failed = true;
-        printf("Training build-result capture failed: %s\n", e.what());
-    }
+    forEachExport([&] {
+        if (!active || failed) return;
+        const auto found = std::find_if(pendingBuildCommands.begin(), pendingBuildCommands.end(),
+            [message](const auto &entry) { return entry.first == message; });
+        if (found == pendingBuildCommands.end()) return;
+        try {
+            Json result = {{"accepted", building != nullptr}, {"status", building ? "created" : "rejected"}};
+            if (building) result["building_id"] = static_cast<unsigned>(building->getID());
+            pendingSamples.at(found->second.first)["actions"].at(found->second.second)["build_result"] = std::move(result);
+        } catch (const std::exception &e) {
+            failed = true;
+            printf("Training build-result capture failed: %s\n", e.what());
+        }
+    });
 }
 Bool TrainingExporterIsEnabled() { return !outputDirectory.empty(); }
 void TrainingExporterServerConfigure() { replayServer = true; }
@@ -2087,6 +2132,8 @@ Int TrainingExporterServe()
 }
 
 static Bool beginExport(const std::string &replay, const std::filesystem::path &destination);
+static Bool finishExport(Bool playbackSucceeded, Bool crcMismatch);
+static void captureExport();
 
 Bool TrainingExporterBegin(const AsciiString &replay)
 {
@@ -2101,27 +2148,32 @@ Bool TrainingExporterBegin(const AsciiString &replay)
         + (binaryFormat ? ".training.bin" : ".training.jsonl")));
 }
 
-// The export a playback of this game's replay would write (replay_training.export's RL settings, play_vs_hard_ai's
-// export_rows): replay is its name as that playback is given it, destination the trajectory file.
-Bool TrainingExporterBeginLive(const std::string &replay, const std::string &destination)
+// The export a playback of this game's replay would write: the training rows (replay_training.export's RL settings,
+// play_vs_hard_ai's export_rows), or with criticSnapshots the critic's (critic_export.ai_snapshots: every player,
+// 10 s, every quiet row observed). replay is its name as that playback is given it, destination the trajectory file.
+Bool TrainingExporterBeginLive(const std::string &replay, const std::string &destination, Bool criticSnapshots)
 {
-    if (active) TrainingExporterFinishLive(FALSE);
-    intervalMilliseconds = 100;
-    binaryFormat = true;
-    scheduledQuietCapture = true;
-    fullPlacementMask = false;
-    allPlayersExport = false;
+    ExportContext &context = liveExports[criticSnapshots ? 1 : 0];
+    if (context.active) return FALSE;  // the episode before was not finished (TrainingExporterFinishLive)
+    context = ExportContext();
     liveExport = true;
-    if (beginExport(replay, std::filesystem::path(destination))) return TRUE;
-    liveExport = false;
-    return FALSE;
+    ExportContextScope scope(context);
+    intervalMilliseconds = criticSnapshots ? 10000 : 100;
+    binaryFormat = true;
+    scheduledQuietCapture = !criticSnapshots;
+    fullPlacementMask = false;
+    allPlayersExport = criticSnapshots;
+    return beginExport(replay, std::filesystem::path(destination));
 }
 
 Bool TrainingExporterFinishLive(Bool completed)
 {
     if (!liveExport) return FALSE;
     if (completed) TrainingExporterCapturePreCommands();  // the final frame, as a playback captures it
-    return TrainingExporterFinish(completed, FALSE);
+    Bool valid = TRUE;
+    forEachExport([&] { valid = finishExport(completed, FALSE) && valid; });
+    liveExport = false;
+    return valid;
 }
 
 static Bool beginExport(const std::string &replay, const std::filesystem::path &destination)
@@ -2146,7 +2198,7 @@ static Bool beginExport(const std::string &replay, const std::filesystem::path &
         samples = commands = waitSamples = crcMessages = 0;
         pendingSamples.fill(Json()); pendingCount = 0; pendingBuildCommands.clear(); pendingResolvedCommands.clear();
         for (auto &buffer : pendingDirectBuffers) buffer.clear();
-        TrainingObservationReset();
+        if (!liveExport) TrainingObservationReset();  // live: self-play reset did, before its exports began
         lastSample.fill(std::nullopt); lastCommand.fill(std::nullopt);
         quietDirectives.fill(QuietDirective{});
         for (auto &selection : replaySelection) selection.clear();
@@ -2179,9 +2231,13 @@ static Bool beginExport(const std::string &replay, const std::filesystem::path &
 
 void TrainingExporterCapturePreCommands()
 {
+    forEachExport(captureExport);
+}
+
+static void captureExport()
+{
     if (!active || failed || !TheGameLogic->isInGame() || !ThePartitionManager) return;
     ExportTimer timer(EXPORT_CAPTURE);
-    ExportMemoryScope memory;
     try {
         flushSamples();
         if (!mapWritten) mapRecord();
@@ -2248,11 +2304,15 @@ void TrainingExporterCapturePreCommands()
 
 Bool TrainingExporterFinish(Bool playbackSucceeded, Bool crcMismatch)
 {
-    if (!TrainingExporterIsEnabled() && !liveExport) return TRUE;
+    if (!TrainingExporterIsEnabled()) return TRUE;
+    return finishExport(playbackSucceeded, crcMismatch);
+}
+
+static Bool finishExport(Bool playbackSucceeded, Bool crcMismatch)
+{
     // Live: the game is the recording, so there are no recorded CRCs to compare; playbackSucceeded = it completed.
     bool valid = active && !failed && playbackSucceeded && !crcMismatch && samples > 0 && commands > 0
         && (liveExport || (crcMessages > 0 && TheRecorder->getRecordedCRCComparisons() > 0));
-    ExportMemoryScope memory;  // the footer's sighting counters are the export's
     try {
         if (active) flushSamples();
         // Live: no recorded CRCs or replay stream to report; the replay's own audit is the client's (adopt_live).
@@ -2320,7 +2380,6 @@ Bool TrainingExporterFinish(Bool playbackSucceeded, Bool crcMismatch)
                measured.calls, measured.bytes);
     }
     active = false;
-    liveExport = false;  // memory's destructor still swaps the live memory back
     profileExport = false;
     profileAllocations = false;
     recordWriter.reset();

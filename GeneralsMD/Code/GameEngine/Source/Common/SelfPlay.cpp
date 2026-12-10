@@ -28,6 +28,8 @@
 #include <cmath>
 #include <algorithm>
 #include <iostream>
+#include <fcntl.h>
+#include <io.h>
 #include <stdexcept>
 #include <vector>
 
@@ -56,7 +58,8 @@ Json episodeSetup;
 Json pendingReset, lastFeedback = Json::array();
 std::vector<GameMessage *> pendingCRCs;
 // Per episode (reset's observation_format): "json" (TrainingObservationJSON), "binary" (TrainingObservationBinary's
-// GOBS1 stream, base64 in "observation_stream"; headless only, as every state must reach the client in order to
+// GOBS1 stream, its bytes raw right after the state's line, "observation_stream_size" of them; headless only, as
+// every state must reach the client in order to
 // keep the stream's dictionaries) or "both" (the parity check: scripts/generals_env.py compares them).
 std::string observationFormat = "json";
 // Reset's observe: "all", or "controlled" (binary only): states carry only the controlled players' observations, so
@@ -75,10 +78,19 @@ bool skirmishFaction(const PlayerTemplate *p)
     const GeneralPersona *general = TheChallengeGenerals->getGeneralByTemplateName(p->getName());
     return !general || general->isStartingEnabled();
 }
+// A state's binary observations (state()): written raw after its line by the send that carries
+// "observation_stream_size" (10 Dec 2026; base64 inside the JSON line was ~5% of a live engine's time).
+std::string pendingStream;
+
 void send(Json response)
 {
     response["request_id"] = requestID;
     std::string line = "GAI " + response.dump() + "\n";
+    if (response.contains("observation_stream_size")) {
+        require(response["observation_stream_size"].get<size_t>() == pendingStream.size(), "Observation stream lost");
+        line += pendingStream;
+        pendingStream.clear();
+    }
     if (actorInput) {
         DWORD written = 0;
         if (!WriteFile(actorInput, line.data(), static_cast<DWORD>(line.size()), &written, nullptr)
@@ -329,26 +341,6 @@ void identifyPlayers()
 }
 bool controlledSlot(int slot) { return !botSlots[slot] && slot != humanSlot; }
 
-std::string base64(const std::string &bytes)
-{
-    static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string text;
-    text.reserve((bytes.size()+2)/3*4);
-    size_t i = 0;
-    for (; i+2 < bytes.size(); i += 3) {
-        const unsigned v = (static_cast<unsigned char>(bytes[i]) << 16) | (static_cast<unsigned char>(bytes[i+1]) << 8)
-            | static_cast<unsigned char>(bytes[i+2]);
-        text += digits[v >> 18]; text += digits[(v >> 12) & 63]; text += digits[(v >> 6) & 63]; text += digits[v & 63];
-    }
-    if (i < bytes.size()) {
-        const bool two = i+1 < bytes.size();
-        const unsigned v = (static_cast<unsigned char>(bytes[i]) << 16) | (two ? static_cast<unsigned char>(bytes[i+1]) << 8 : 0);
-        text += digits[v >> 18]; text += digits[(v >> 12) & 63];
-        text += two ? digits[(v >> 6) & 63] : '='; text += '=';
-    }
-    return text;
-}
-
 Json state()
 {
     identifyPlayers();
@@ -377,7 +369,8 @@ Json state()
                      {"terminated", terminated}, {"truncated", truncated},
                      {"action_feedback", lastFeedback}};
     if (observationFormat != "json") {
-        response["observation_stream"] = base64(stream);
+        response["observation_stream_size"] = stream.size();
+        pendingStream = std::move(stream);
         response["observation_stream_players"] = std::move(streamPlayers);
     }
     response["controlled_players"] = Json::array();
@@ -487,9 +480,11 @@ void reset(const Json &request)
     observeControlled = observe == "controlled";
     // Reset's export: write the replay export of this game live (TrainingExporterBeginLive) to this file, named as
     // a playback of export_replay would name it in the trajectory's header.
+    // critic_export: the critic's export of the same replay (every player's 10 s snapshots), also live.
     const std::string exportPath = request.value("export", std::string());
+    const std::string criticPath = request.value("critic_export", std::string());
     const std::string exportReplay = request.value("export_replay", std::string("episode.rep"));
-    require(exportPath.empty() || (format == "binary" && !headed && recordReplay.get<bool>()),
+    require((exportPath.empty() && criticPath.empty()) || (format == "binary" && !headed && recordReplay.get<bool>()),
             "export needs binary observations, a headless engine and record_replay");
     TrainingExporterFinishLive(FALSE);  // an episode left before its end
     stopRecording();
@@ -540,7 +535,9 @@ void reset(const Json &request)
     TheSkirmishGameInfo->startGame(0);
     TheWritableGlobalData->m_pendingFile = map.c_str();
     TrainingObservationReset();
-    require(exportPath.empty() || TrainingExporterBeginLive(exportReplay, exportPath), "Cannot start the live export");
+    require(exportPath.empty() || TrainingExporterBeginLive(exportReplay, exportPath, FALSE), "Cannot start the live export");
+    require(criticPath.empty() || TrainingExporterBeginLive(exportReplay, criticPath, TRUE),
+            "Cannot start the live critic export");
     InitRandom(seed);
     GameMessage *m = message(GameMessage::MSG_NEW_GAME, 0);
     m->appendIntegerArgument(GAME_SKIRMISH);
@@ -561,7 +558,7 @@ void reset(const Json &request)
     episodeSetup = {{"opponent_kind", opponent}, {"opponent_faction", faction}, {"learning_side", learningSide},
                     {"policy_factions", policyFactions},
                     {"starting_cash", request.value("starting_cash", 10000u)}, {"record_replay", recording},
-                    {"export", exportPath}};
+                    {"export", exportPath}, {"critic_export", criticPath}};
     live = true;
 }
 
@@ -895,6 +892,8 @@ Int SelfPlayRun()
         return 1;
     }
     headed = !TheGlobalData->m_headless;
+    // Raw observation bytes follow state lines: no newline translation on stdout.
+    _setmode(_fileno(stdout), _O_BINARY);
     Json factions = Json::array();
     for (int i = 0; i < ThePlayerTemplateStore->getPlayerTemplateCount(); ++i) {
         const PlayerTemplate *p = ThePlayerTemplateStore->getNthPlayerTemplate(i);

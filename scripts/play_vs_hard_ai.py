@@ -43,6 +43,8 @@ a replay's export replays it there, checking the game logic's CRCs. json: the pi
 --live-export (with --export, 9 Dec 2026): the game's engine writes the replay's export as it plays (self-play reset's
 export: the same capture a playback runs, with its own observation memory), so the post job only audits it against
 the replay (replay_training.adopt_live) and prepares it: no export playback (~20% of the PC's CPU at 24 games).
+With --critic-snapshots the engine writes the critic's export live too (10 Dec 2026; critic_export.live_snapshots):
+no playback is left in the post job.
 --check-live-export also plays every replay back and requires the two exports equal (replay_training.
 export_difference: every record; the playback may add only a light row one frame past the game's end). Each LIVE_
 ENGINES build that exports live is checked so first.
@@ -160,14 +162,25 @@ def hand_judgement(folder, profile, runtime, output, critic_path):
 
 def critic_snapshots(folder, game, profile, output):
     """Both players' 10 s snapshots for the learned critic (critic_export.ai_snapshots): OUTPUT/critic/GAME.jsonl.gz."""
-    from critic_export import ai_snapshots
+    from critic_export import ai_snapshots, live_snapshots, playback_export
     from harvest_china_replays import parse_replay
+    from replay_training import export_difference
     started = time.time()
     replay = profile/'Replays'/'episode.rep'
     (replay.parent/'episode.json').write_text(json.dumps({'match_id': game['match_id']}))
     destination = output/'critic'/f'{folder.name}.jsonl.gz'
-    kept = ai_snapshots(output/'runtime', profile, replay, destination,
-                        parse_replay(replay.read_bytes(), allow_ai=True)['exe_crc'], profile/'critic-export')
+    crc = parse_replay(replay.read_bytes(), allow_ai=True)['exe_crc']
+    meta = json.loads((output/'meta.json').read_text(encoding='utf-8'))
+    if meta.get('live_export'):  # the game's engine wrote the critic's export too (evaluate_events --critic-export)
+        live = folder/'episode.rep.critic.bin'
+        if meta.get('check_live_export'):
+            difference = export_difference(live, playback_export(output/'runtime', profile, replay,
+                                                                 profile/'critic-check'))
+            if difference:
+                raise SystemExit(f'live critic export differs from the playback export: {difference}')
+        kept = live_snapshots(live, destination, crc)
+    else:
+        kept = ai_snapshots(output/'runtime', profile, replay, destination, crc, profile/'critic-export')
     return dict(critic_snapshots=destination.name, critic_players=kept['snapshots'], critic_minutes=kept['minutes'],
                 critic_seconds=round(time.time()-started, 1))
 
@@ -522,6 +535,7 @@ def main():
                            '--apm', str(args.apm), '--pace-bias', str(args.pace_bias), '--look-ms', str(args.look_ms),
                            '--record-replay', '--no-trajectory', '--inference-server', addresses[slot % len(addresses)],
                            *(['--export'] if meta.get('live_export') else []),
+                           *(['--critic-export'] if meta.get('live_export') and args.critic_snapshots else []),
                            *(['--mod-ini-crc', str(meta['mod_ini_crc'])] if mod else [])]
                 if args.rating_input:
                     command += ['--rating-input']

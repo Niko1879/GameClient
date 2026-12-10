@@ -119,6 +119,9 @@ template<class Json> class Writer {
         out.write(bytes, 4);
     }
 public:
+    // Off for live self-play's stream (9 Dec 2026): zlib was ~18% of a live engine's CPU for bytes that only cross a
+    // local pipe; blocks are then stored raw (flag 0), which every reader already accepts.
+    bool compress = true;
     explicit Writer(std::ostream &stream) : out(stream) {
         static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559, "IEEE doubles required");
         const uint16_t endian = 1;
@@ -213,12 +216,12 @@ public:
             std::memcpy(raw.data(), buffer.tags.data(), buffer.tags.size());
             std::memcpy(raw.data()+buffer.tags.size(), buffer.values.data(), buffer.values.size()*8);
         }
-        uLongf size = raw.empty() ? 0 : compressBound(static_cast<uLong>(raw.size()));
+        uLongf size = raw.empty() || !compress ? 0 : compressBound(static_cast<uLong>(raw.size()));
         compressed.resize(size);
-        if (!raw.empty() && compress2(compressed.data(), &size, raw.data(),
-                                     static_cast<uLong>(raw.size()), 1) != Z_OK)
+        if (size && compress2(compressed.data(), &size, raw.data(),
+                              static_cast<uLong>(raw.size()), 1) != Z_OK)
             throw std::runtime_error("Cannot compress binary observation");
-        const bool useCompression = size < raw.size();
+        const bool useCompression = compress && size < raw.size();
         const auto *body = useCompression ? compressed.data() : raw.data();
         const auto bodySize = useCompression ? static_cast<uint32_t>(size) : static_cast<uint32_t>(raw.size());
         auto crc = crc32(0, reinterpret_cast<const Bytef *>(text.data()), static_cast<uInt>(text.size()));

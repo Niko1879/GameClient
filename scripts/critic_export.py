@@ -156,19 +156,33 @@ def ai_snapshots(runtime, profile, replay, destination, exe_crc, work):
     """Both players' 10 s snapshots of a game against the AI (the replay staged in profile/Replays with its
     episode.json, runtime: the AI mod's runtime) into destination; {snapshots per player, minutes}. Also the RL
     post-game job's critic pass (play_vs_hard_ai --critic-snapshots)."""
-    import replay_conversion as rc
-    from replay_training import export
     if work.exists():
         shutil.rmtree(work)
+    try:
+        return snapshots(playback_export(runtime, profile, replay, work), destination, exe_crc)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def playback_export(runtime, profile, replay, work):
+    """The critic's export of a replay against the AI on the pinned engine: its trajectory path under work."""
+    import replay_conversion as rc
+    from replay_training import export
     proof = export(SimpleNamespace(
         exe=runtime/rc.ENGINE.name, replay=replay, output=work, user_data=profile, data_pack=None, interval_ms=INTERVAL_MS,
         timeout=TIMEOUT, ticks_per_second=60, storage='binary', placement_mode='fast', audit_level='integrity',
         quiet_capture='all', capture_policy=None, replay_logic='current', engine_session=None, allow_ai=True,
         all_players=True))
-    try:
-        return snapshots(Path(proof['trajectory']), destination, exe_crc)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    return Path(proof['trajectory'])
+
+
+def live_snapshots(trajectory, destination, exe_crc):
+    """ai_snapshots from the critic's export the game's engine wrote live (self-play reset's critic_export):
+    audited whole first (a complete, valid live capture), no playback."""
+    from replay_training import audit
+    if not audit(trajectory, any_faction=True).get('live_capture'):
+        raise ValueError('Not a live critic export')
+    return snapshots(trajectory, destination, exe_crc)
 
 
 def snapshots(trajectory, destination, exe_crc):

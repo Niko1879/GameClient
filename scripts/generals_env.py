@@ -58,7 +58,7 @@ class GeneralsEnv:
         self.process = subprocess.Popen(
             [str(self.executable), '-win' if headed else '-headless', '-selfPlay', '-noshellmap'],
             cwd=self.executable.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace', bufsize=1,
+            stderr=subprocess.STDOUT,  # bytes: a binary state's observations follow its line raw
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
@@ -78,14 +78,21 @@ class GeneralsEnv:
 
     def _read(self):
         try:
-            for line in self.process.stdout:
-                if line.startswith('GAI '):
+            stdout = self.process.stdout
+            for line in stdout:
+                if line.startswith(b'GAI '):
                     try:
-                        self.responses.put(json.loads(line[4:]))
+                        response = json.loads(line[4:])
+                        size = response.get('observation_stream_size')
+                        if size is not None:
+                            response['observation_stream'] = stdout.read(size)
+                            if len(response['observation_stream']) != size:
+                                raise ValueError('Engine output ended inside a binary observation')
+                        self.responses.put(response)
                     except ValueError as error:
                         self.responses.put(error)
                 elif self.log:
-                    self.log.write(line)
+                    self.log.write(line.decode('utf-8', 'replace').replace('\r\n', '\n'))
                     self.log.flush()
         finally:
             try:
@@ -116,7 +123,7 @@ class GeneralsEnv:
             self.request_id += 1
             request = {'request_id': self.request_id, 'command': command, **payload}
             try:
-                self.process.stdin.write(json.dumps(request, allow_nan=False) + '\n')
+                self.process.stdin.write((json.dumps(request, allow_nan=False) + '\n').encode())
                 self.process.stdin.flush()
             except (BrokenPipeError, OSError):
                 if self.process.poll() == 0:
@@ -126,11 +133,12 @@ class GeneralsEnv:
 
     def reset(self, map_path, *, seed=1, max_frames=36000, starting_cash=10000,
               opponent_kind='policy', opponent_faction='random', learning_side=0, record_replay=False,
-              policy_factions=None, export=None):
+              policy_factions=None, export=None, critic_export=None):
         """record_replay writes the episode as the private profile's Last Replay (00000000.rep).
 
         export (binary observations, record_replay): the engine writes the replay export of this game live, to this
         trajectory file (TrainingExporterBeginLive), finished before the final state (.failed if left early).
+        critic_export: the same for the critic's export (every player's observations, 10 s; critic_export.py).
 
         policy_factions: each slot's China general (vanilla/Tank/Nuke native name) for policy games;
         None plays vanilla China on both slots."""
@@ -148,7 +156,8 @@ class GeneralsEnv:
                                **({'observation_format': self.observation_format}
                                   if self.observation_format != 'json' else {}),
                                **({'observe': 'controlled'} if self.observe == 'controlled' else {}),
-                               **({'export': str(export)} if export else {}))
+                               **({'export': str(export)} if export else {}),
+                               **({'critic_export': str(critic_export)} if critic_export else {}))
         if self.observation_format != 'json':
             from binary_replay import LiveObservationStream
             self.stream = LiveObservationStream()
@@ -178,10 +187,10 @@ class GeneralsEnv:
             return
         if 'observation_stream' not in state:
             raise EnvironmentError('The engine sent no binary observations (an engine without them?)')
-        import base64
         declared = state.pop('observation_stream_players')
+        del state['observation_stream_size']
         wanted = set(self.controlled_players) if self.observe == 'controlled' else None
-        decoded = self.stream.read(base64.b64decode(state.pop('observation_stream')), wanted)
+        decoded = self.stream.read(state.pop('observation_stream'), wanted)
         if sorted(decoded) != sorted(p for p in declared if wanted is None or p in wanted):
             raise EnvironmentError('Binary observations differ from their declared players')
         decoded = {str(p): o for p, o in decoded.items()}
@@ -264,7 +273,7 @@ def placement_options(policies):
 
 def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, trajectory=None,
                 opponent_kind='policy', opponent_faction='random', learning_side=0, record_replay=False,
-                policy_factions=None, on_transition=None, concurrent_sides=False, export=None):
+                policy_factions=None, on_transition=None, concurrent_sides=False, export=None, critic_export=None):
     """Each policy implements reset(), act(observation, map_features, frame) and feedback().
 
     concurrent_sides: the controlled players act in parallel threads (each actor's state, rng and connection are its
@@ -283,7 +292,8 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
         raise ValueError('Headed play requires fast build placement')
     state = env.reset(map_path, seed=seed, max_frames=max_frames, opponent_kind=opponent_kind,
                       opponent_faction=opponent_faction, learning_side=learning_side,
-                      record_replay=record_replay, policy_factions=policy_factions, export=export)
+                      record_replay=record_replay, policy_factions=policy_factions, export=export,
+                      critic_export=critic_export)
     map_features = state['map']
     if len(policies) != len(env.controlled_players):
         raise ValueError('Expected one policy per controlled player')
