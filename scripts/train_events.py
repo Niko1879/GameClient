@@ -75,8 +75,13 @@ class RowWeights:
     "kl_weight" k > 0 with "kl_reference" (a checkpoint; 10 Dec, ai4 collapsed over 9 small updates): every game row
     also adds k x KL(current || reference) on its own state, the trust region the human anchor rows cannot give (they
     never see the RL games' states). Estimated from the row's action, as RLHF does: with r = log p_ref(a) - log p(a)
-    over every head's teacher-forced log-probability, k3 = exp(r) - 1 - r (never negative; its expectation under the
-    current policy is the KL). Human rows add none."""
+    over every head's teacher-forced log-probability, Huber(r, 4): r^2/2 (Schulman's k2, whose gradient is the KL's
+    for small r) up to 4 nats, then linear, so no row's gradient passes 4. Not k3 = exp(r) - 1 - r: a row whose
+    multi-unit selection drifts (its unit head sums ~10-40 nats; ai5 u1 moved 14 of 118k rows over 5 nats) had a
+    gradient near exp(20) under the clamp, and with the norm clip that one row was the whole step. Human rows add
+    none."""
+
+    KL_HUBER = 4.0
 
     def __init__(self, path):
         document = json.loads(Path(path).read_text(encoding='utf-8'))
@@ -549,10 +554,11 @@ class EventLearner:
                     if kl:
                         games = model.stager.stage({'g': (self.row_weights.game_rows(rows), 'float')})['g']
                         logp = sum(output['by_head'].values()).float()
-                        r = (reference_logp[index]-logp).clamp(-20, 20)
-                        k3 = (r.exp()-1-r)*games
-                        weighted = weighted+self.row_weights.kl_weight*k3
-                        kl_sums.append(torch.stack([k3.detach().sum(), games.sum()]))
+                        r = reference_logp[index]-logp
+                        penalty = torch.nn.functional.huber_loss(r, torch.zeros_like(r), reduction='none',
+                                                                 delta=RowWeights.KL_HUBER)*games
+                        weighted = weighted+self.row_weights.kl_weight*penalty
+                        kl_sums.append(torch.stack([penalty.detach().sum(), games.sum()]))
                     self.scaler.scale(weighted.sum()/rows_total).backward()
                     pieces.append(rows_core.grad)
                 else:
