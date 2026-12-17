@@ -54,6 +54,7 @@ import gzip
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import subprocess
 import sys
@@ -68,7 +69,37 @@ FACTIONS = ('FactionAmerica', 'FactionChina', 'FactionGLA', 'FactionAmericaLaser
             'FactionGLAToxinGeneral', 'FactionAmericaAirForceGeneral', 'FactionChinaInfantryGeneral',
             'FactionGLADemolitionGeneral', 'FactionAmericaSuperWeaponGeneral', 'FactionChinaNukeGeneral',
             'FactionGLAStealthGeneral')
+# The fixed evaluation set's maps (games()); training games draw from the ranked 1v1 pool (RANKED_MAPS, 15 Dec, user:
+# not one map, no overfitting to Tournament Desert).
 MAPS = ('[RANK] TD NoBugsCars ZH v1', 'Tournament Desert')
+# Out (smoke 15 Dec, .cache/vs-ai/maps-smoke): Dammed Scorpion (the Advanced AI hoards $17-23k by 3 min from either
+# start) and Canyon of the Dead (stalls from one start: $11k at 3 min, $30k at 6, its base shrinking). Sand Scorpion
+# out after the all-maps evaluation (eval-u41-ranked): GLA, America and Stealth AIs hoard $15-58k there, our wins come in 5-8 min.
+RANKED_MAPS = (
+    '[RANK] AKAs Magic ZH v1',
+    '[RANK] Arctic Arena ZH v1',
+    '[RANK] Arctic Lagoon ZH v2',
+    '[RANK] Barren Badlands Balanced ZH v2',
+    '[RANK] Battle Plan ZH v1',
+    '[RANK] Black Hell ZH v1',
+    '[RANK] Blossoming Valley ZH v1',
+    '[RANK] Blue Hole ZH v1',
+    '[RANK] Desolated District ZH v1',
+    '[RANK] Drallim Desert ZH v2',
+    '[RANK] Egyptian Oasis ZH v1',
+    '[RANK] Farmlands of the Fallen ZH v1',
+    '[RANK] Hanamura Temple ZH v1',
+    '[RANK] Imminent Victory ZH v2',
+    '[RANK] Liquid Gold ZH v2',
+    '[RANK] Mountain Mayhem v2',
+    '[RANK] Natural Threats ZH v4',
+    '[RANK] Sakura Forest II ZH v1',
+    '[RANK] Snowy Drought ZH v5',
+    '[RANK] Sovereignty ZH v1',
+    '[RANK] TD NoBugsCars ZH v1',
+    '[RANK] Vendetta ZH v1',
+    '[RANK] ZH Carrier is Over v2',
+)
 SEEDS = 2
 FPS = 60
 START_RAM, STOP_RAM = 3*1024**3, 1024**3
@@ -89,12 +120,23 @@ def games():
     return out
 
 
-def training_games(start, count=100_000):
-    """Training games start .. start+count-1: generals cycle fastest, then maps, then sides (any prefix balanced)."""
+def training_games(start, count=100_000, weights=None, ranked=False):
+    """Training games start .. start+count-1: generals cycle fastest; the map is drawn from RANKED_MAPS, each block
+    of len(RANKED_MAPS) games a seeded shuffle of the pool (every map once a block, in random order); the side flips
+    each block. weights {faction: weight} (rl_vs_ai's matchup weighting): each game's general is drawn with these
+    weights instead, seeded by the game index (the same list on every restart). ranked False: MAPS instead, cycled
+    (generals fastest, then maps, then sides), as before the pool."""
     out = []
+    names = [f for f in FACTIONS if weights is None or weights.get(f, 0) > 0]
+    pool = len(RANKED_MAPS)
     for i in range(start, start+count):
-        f, m, side = i % len(FACTIONS), (i//len(FACTIONS)) % len(MAPS), (i//(len(FACTIONS)*len(MAPS))) % 2
-        out.append(dict(name=f'{FACTIONS[f][7:]}-m{m}-a{side}-t{i}', map=MAPS[m], side=side, faction=FACTIONS[f],
+        block = i//pool
+        f, m, side = i % len(FACTIONS), random.Random(f'maps {block}').sample(range(pool), pool)[i % pool], block % 2
+        if not ranked:
+            m, side = (i//len(FACTIONS)) % len(MAPS), (i//(len(FACTIONS)*len(MAPS))) % 2
+        if weights is not None:
+            f = FACTIONS.index(random.Random(TRAINING_SEED+i).choices(names, [weights[n] for n in names])[0])
+        out.append(dict(name=f'{FACTIONS[f][7:]}-m{m}-a{side}-t{i}', map=(RANKED_MAPS if ranked else MAPS)[m], side=side, faction=FACTIONS[f],
                         seed=TRAINING_SEED+i, match_id=TRAINING_MATCH_ID+i))
     return out
 
@@ -122,12 +164,14 @@ def post(folder, critic_path):
     shutil.copy2(folder/'episode.rep', replays/'episode.rep')
     os.environ[PROFILE_ENV] = str(profile)
     os.environ['GENERALS_AI_USER_DATA'] = str(profile)
-    result = {} if meta.get('critic_snapshots') else hand_judgement(folder, profile, runtime, output, critic_path)
-    if meta.get('export'):
-        result.update(export_rows(folder, game, profile, output, meta))
-    if meta.get('critic_snapshots'):
-        result.update(critic_snapshots(folder, game, profile, output))
-    shutil.rmtree(profile, ignore_errors=True)
+    try:  # the profile is a copy of the game (~0.85 GB): never leave one behind (failed jobs filled C:, 11 Dec)
+        result = {} if meta.get('critic_snapshots') else hand_judgement(folder, profile, runtime, output, critic_path)
+        if meta.get('export'):
+            result.update(export_rows(folder, game, profile, output, meta))
+        if meta.get('critic_snapshots'):
+            result.update(critic_snapshots(folder, game, profile, output))
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)
     (folder/'post.json').write_text(json.dumps(result))
     print(json.dumps({k: v for k, v in result.items() if k != 'series'}), flush=True)
 
@@ -175,7 +219,8 @@ def critic_snapshots(folder, game, profile, output):
         live = folder/'episode.rep.critic.bin'
         if meta.get('check_live_export'):
             difference = export_difference(live, playback_export(output/'runtime', profile, replay,
-                                                                 profile/'critic-check'))
+                                                                 profile/'critic-check',
+                                                                 meta.get('critic_interval_ms', 10000)))
             if difference:
                 raise SystemExit(f'live critic export differs from the playback export: {difference}')
         kept = live_snapshots(live, destination, crc)
@@ -304,6 +349,8 @@ def restat(output, mod, workers):
 def outcome(folder):
     summary = json.loads((folder/'summary.json').read_text(encoding='utf-8'))
     reward = summary['rewards'][str(summary['controlled_players'][0])]
+    if summary.get('ended') == 'hunted':  # the dozer curriculum's stop rule (evaluate_events --end-on-hunt)
+        return summary, 'hunted'
     if summary['truncated']:
         return summary, 'time limit'
     return summary, 'win' if reward > 0 else 'loss' if reward < 0 else 'draw'
@@ -378,6 +425,27 @@ def main():
                         help="Also both players' 10 s snapshots for the learned critic (OUTPUT/critic)")
     parser.add_argument('--inference-address', action='append', metavar='HOST:PORT',
                         help='Use these inference servers (repeatable; key in GENERALS_INFERENCE_KEY) instead of a local one')
+    parser.add_argument('--end-on-hunt', type=float, default=0.0, metavar='MINUTES',
+                        help='RL dozer curriculum: a game whose player is locked out (no dozer, no Command Center) '
+                             "before this minute ends there, outcome 'hunted' (evaluate_events --end-on-hunt); 0: never")
+    parser.add_argument('--full-game-every', type=int, default=4, metavar='N',
+                        help='With --end-on-hunt: a random 1 in N of the games (drawn from its seed) plays to the end (0: none): the '
+                             'honest win rate')
+    parser.add_argument('--faction-weights', metavar='JSON',
+                        help="With --training: {faction: weight}, each game's AI general drawn with these weights")
+    parser.add_argument('--money-scales', metavar='JSON',
+                        help="{faction: scale}: the AI's scripted money gifts times scale (the money curriculum; the "
+                             'engine reads GENERALS_AI_MONEY_SCALE). A share of games (--full-money-share, drawn from '
+                             "the seed) plays at full money: the benchmark. game.json records the game's money_scale")
+    parser.add_argument('--full-money-share', type=float, default=0.1)
+    parser.add_argument('--ranked-maps', action='store_true',
+                        help='Training games draw their maps from the ranked 1v1 pool (RANKED_MAPS), not MAPS')
+    parser.add_argument('--critic-interval-ms', type=int, default=10000,
+                        help="With --live-export --critic-snapshots: the critic's snapshot interval (default 10 s)")
+    parser.add_argument('--max-dozers', type=int, default=0,
+                        help='RL dozer curriculum (every game): drop dozer train orders past this many dozers alive or on order (0: off)')
+    parser.add_argument('--no-cc-before', type=float, default=0.0, metavar='MINUTES',
+                        help='RL dozer curriculum (every game): drop Command Center build orders before this minute')
     parser.add_argument('--rating', type=float, default=2500)
     parser.add_argument('--opponent-rating', type=float, default=2500, help='Rating input for the AI side')
     parser.add_argument('--rating-input', action='store_true', help='The model was trained with the rating input')
@@ -422,7 +490,12 @@ def main():
                 **({'training': args.training, 'export': args.export} if args.training is not None else {}),
                 **({'live_export': True} if args.live_export else {}),
                 **({'check_live_export': True} if args.check_live_export else {}),
-                **({'critic_snapshots': True} if args.critic_snapshots else {}))
+                **({'critic_snapshots': True} if args.critic_snapshots else {}),
+                **({'end_on_hunt': args.end_on_hunt, 'full_game_every': args.full_game_every}
+                   if args.end_on_hunt > 0 else {}),
+                **({'max_dozers': args.max_dozers} if args.max_dozers else {}),
+                **({'critic_interval_ms': args.critic_interval_ms} if args.critic_interval_ms != 10000 else {}),
+                **({'no_cc_before': args.no_cc_before} if args.no_cc_before else {}))
     previous = cycle.load(output/'meta.json')
     if previous and 'mod_ini_crc' in previous:  # read from the first preflight; checked again after this one
         meta['mod_ini_crc'] = previous['mod_ini_crc']
@@ -443,8 +516,8 @@ def main():
         if slot not in profiles:
             profile = output/f'profile-{slot}'
             if not (profile/'Maps').is_dir():
-                isolation_profile(ROOT/'replay-runtime/gameplay-profile', profile, maps=list(MAPS))
-            for name in MAPS:
+                isolation_profile(ROOT/'replay-runtime/gameplay-profile', profile, maps=list(MAPS+RANKED_MAPS))
+            for name in MAPS+RANKED_MAPS:
                 assert cycle.digest(profile/'Maps'/name/(name+'.map')) == MAP_SHA[name]
             profiles[slot] = profile
         return profiles[slot]
@@ -467,7 +540,13 @@ def main():
 
     results_path = output/'results.json'
     results = {r['game']['name']: r for r in (cycle.load(results_path) or [])}
-    pool = training_games(args.training) if args.training is not None else games()
+    weights = json.loads(Path(args.faction_weights).read_text(encoding='utf-8')) if args.faction_weights else None
+    pool = training_games(args.training, weights=weights, ranked=args.ranked_maps) if args.training is not None else games()
+    if args.money_scales:  # fixed per collection, so a restarted collector draws the same scales
+        scales = json.loads(Path(args.money_scales).read_text(encoding='utf-8'))
+        for g in pool:
+            full = random.Random(f"full-money {g['seed']}").random() < args.full_money_share
+            g['money_scale'] = 1.0 if full else float(scales.get(g['faction'], 1.0))
     todo = [g for g in pool[:args.limit] if g['name'] not in results]
     failures, running, posting, waiting = {}, {}, {}, []
     # Finished games whose post-game job had not run when the collector last stopped.
@@ -486,12 +565,22 @@ def main():
         server = start_inference_server(args, output, [frozen], 'a')
         addresses = [server[2]]
 
+    def hunt_rule(game):
+        """The game's --end-on-hunt minute (0: plays to the end)."""
+        # Drawn from the seed, not seed % N: the general cycles with the seed, so a modulus picked the same generals
+        # (12 Dec: every 4th = always America, China Tank and GLA Demolition). Its own stream, not Random(seed): the
+        # weighted general draw (training_games) takes Random(seed)'s first number too, so under PFSP the full games
+        # were exactly the generals early in FACTIONS (14 Dec: America/China/GLA always full, SWG/AFG/Infantry never).
+        # full_game_every 0: none plays on (15 Dec, user: a hunt is a loss whenever it happens).
+        full = args.full_game_every > 0 and random.Random(f"full-game {game['seed']}").random() < 1/args.full_game_every
+        return 0.0 if args.end_on_hunt <= 0 or full else args.end_on_hunt
+
     def record(game, folder, summary, engine_outcome, judgement=None):
         """judgement: the post-game job's result; a time limit's verdict is its critic's last p."""
         verdict = engine_outcome
         if engine_outcome == 'time limit' and judgement and 'p_ours' in judgement:
             verdict = 'win' if judgement['p_ours'] >= 0.5 else 'loss'
-        results[game['name']] = dict(game=game, outcome=engine_outcome, verdict=verdict,
+        results[game['name']] = dict(game=game, outcome=engine_outcome, verdict=verdict, hunt_rule=hunt_rule(game),
                                      minutes=round(summary['frame']/FPS/60, 2),
                                      **({'critic': {k: v for k, v in judgement.items() if k != 'series'}}
                                         if judgement else {}),
@@ -535,11 +624,16 @@ def main():
                            '--apm', str(args.apm), '--pace-bias', str(args.pace_bias), '--look-ms', str(args.look_ms),
                            '--record-replay', '--no-trajectory', '--inference-server', addresses[slot % len(addresses)],
                            *(['--export'] if meta.get('live_export') else []),
-                           *(['--critic-export'] if meta.get('live_export') and args.critic_snapshots else []),
-                           *(['--mod-ini-crc', str(meta['mod_ini_crc'])] if mod else [])]
+                           *(['--critic-export', '--critic-interval-ms', str(args.critic_interval_ms)]
+                             if meta.get('live_export') and args.critic_snapshots else []),
+                           *(['--mod-ini-crc', str(meta['mod_ini_crc'])] if mod else []),
+                           *(['--end-on-hunt', str(hunt_rule(game))] if hunt_rule(game) else []),
+                           *(['--max-dozers', str(args.max_dozers)] if args.max_dozers else []),
+                           *(['--no-cc-before', str(args.no_cc_before)] if args.no_cc_before else [])]
                 if args.rating_input:
                     command += ['--rating-input']
                 os.environ[PROFILE_ENV] = str(profile.resolve())
+                os.environ['GENERALS_AI_MONEY_SCALE'] = str(game.get('money_scale', 1.0))  # the engine reads it at start
                 log = (output/'logs'/(game['name']+'.log')).open('w', encoding='utf-8')
                 process, family = runner.spawn_owned_python(command, log)
                 running[slot] = (game, process, family, log, time.monotonic())

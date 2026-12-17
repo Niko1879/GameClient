@@ -392,6 +392,10 @@ void step(const Json &request)
 {
     const unsigned ticks = request.at("ticks").get<unsigned>();
     require(ticks > 0 && ticks <= 600, "Step ticks must be 1..600");
+    // The client ends the episode early (a curriculum's stop rule): the frame limit moves to this step's end, so the
+    // episode closes as a truncation (replay, live exports finished as at the time limit).
+    if (request.value("end_episode", false))
+        maxFrames = std::min(maxFrames, TheGameLogic->getFrame()+ticks);
     const float snapRadius = request.value("build_snap_radius", 0.0f), snapStep = request.value("build_snap_step", 4.0f);
     require(std::isfinite(snapRadius) && std::isfinite(snapStep) && snapRadius >= 0 && snapRadius <= 128
             && snapStep >= 1 && snapStep <= 32, "Invalid bounded placement search");
@@ -483,6 +487,9 @@ void reset(const Json &request)
     // critic_export: the critic's export of the same replay (every player's 10 s snapshots), also live.
     const std::string exportPath = request.value("export", std::string());
     const std::string criticPath = request.value("critic_export", std::string());
+    // The critic export's snapshot interval (default 10 s; the RL critic's per-decision values use ~2 s).
+    const int criticInterval = request.value("critic_interval_ms", 10000);
+    require(criticInterval >= 100 && criticInterval <= 60000, "critic_interval_ms must be 100..60000");
     const std::string exportReplay = request.value("export_replay", std::string("episode.rep"));
     require((exportPath.empty() && criticPath.empty()) || (format == "binary" && !headed && recordReplay.get<bool>()),
             "export needs binary observations, a headless engine and record_replay");
@@ -536,7 +543,7 @@ void reset(const Json &request)
     TheWritableGlobalData->m_pendingFile = map.c_str();
     TrainingObservationReset();
     require(exportPath.empty() || TrainingExporterBeginLive(exportReplay, exportPath, FALSE), "Cannot start the live export");
-    require(criticPath.empty() || TrainingExporterBeginLive(exportReplay, criticPath, TRUE),
+    require(criticPath.empty() || TrainingExporterBeginLive(exportReplay, criticPath, TRUE, criticInterval),
             "Cannot start the live critic export");
     InitRandom(seed);
     GameMessage *m = message(GameMessage::MSG_NEW_GAME, 0);

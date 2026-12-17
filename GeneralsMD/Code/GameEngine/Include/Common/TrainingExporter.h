@@ -20,7 +20,8 @@ void TrainingExporterCapturePreCommands();
 Bool TrainingExporterFinish(Bool playbackSucceeded, Bool crcMismatch);
 // Live export (self-play): the playback export of the replay this game records, written as the game runs.
 // criticSnapshots: the critic's export (every player, 10 s) instead of the training rows; both may run at once.
-Bool TrainingExporterBeginLive(const std::string &replay, const std::string &destination, Bool criticSnapshots);
+Bool TrainingExporterBeginLive(const std::string &replay, const std::string &destination, Bool criticSnapshots,
+                               Int criticIntervalMilliseconds = 10000);
 // completed: the game reached its end (terminated or truncated); otherwise the export is marked .failed.
 // No-op (FALSE) without a live export.
 Bool TrainingExporterFinishLive(Bool completed);

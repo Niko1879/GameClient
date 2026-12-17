@@ -73,5 +73,63 @@ class RowWeightTests(unittest.TestCase):
                                       [1., 0., 0.])
 
 
+class PPOTests(unittest.TestCase):
+    def test_ppo_rows_are_normalised_signed_advantages_and_need_the_old_policy(self):
+        with self.assertRaises(ValueError):
+            weights(0., weighting='ppo')
+        w = weights(0., weighting='ppo', ppo_old='ckpt/u3/weights.npz')
+        signed = np.array([.2, 0., -1., 0., -.2])  # the snapshot intervals' advantages (lambda 0), one row each
+        np.testing.assert_allclose(w[:5], (signed-signed.mean())/signed.std(), atol=1e-6)
+        self.assertAlmostEqual(float(w[5]), .5)
+
+    def test_surrogate_clips_and_dual_clips(self):
+        import torch
+        from types import SimpleNamespace
+        from train_events import EventLearner
+        advantage = torch.tensor([1., 1., -1., -1., -1., 7.])  # the last row is human: weight .5, game 0
+        games = torch.tensor([1., 1., 1., 1., 1., 0.])
+        class Weights:
+            ppo_clip, ppo_dual, human = .2, 3., .5
+            def __call__(self, rows): return advantage.numpy()
+            def game_rows(self, rows): return games.numpy()
+        stager = SimpleNamespace(stage=lambda d: {k: torch.as_tensor(v, dtype=torch.float32) for k, (v, _) in d.items()})
+        stub = SimpleNamespace(torch=torch, row_weights=Weights(), model=SimpleNamespace(stager=stager))
+        # log ratio per row: inside, above the clip with A > 0, inside with A < 0, below the clip with A < 0,
+        # far above with A < 0 (dual clip), anything for the human row
+        log_ratio = torch.log(torch.tensor([1.1, 1.5, 1.1, .5, 5., 1.]))
+        logp = (torch.zeros(6)+log_ratio).requires_grad_()
+        losses = torch.full((6,), 2.)
+        sums = []
+        loss = EventLearner.ppo_loss(stub, [None]*6, losses, {'decision': logp}, {'decision': torch.zeros(6)}, {}, sums)
+        loss.sum().backward()
+        ratio = log_ratio.exp()
+        # d(-term)/dlogp = -A*ratio where the unclipped term is chosen, else 0
+        np.testing.assert_allclose(logp.grad.numpy(), [-1.1, 0., 1.1, 0., 0., 0.], atol=1e-5)
+        np.testing.assert_allclose(loss.detach().numpy()[[3, 4, 5]], [.8, 3., 1.], atol=1e-5)  # clip, dual, human NLL
+        rows, clipped, drift, objective = torch.stack(sums).sum(dim=0).tolist()
+        self.assertEqual((rows, clipped), (5, 3))
+
+
 if __name__ == '__main__':
     unittest.main()
+
+
+class ShapingTests(unittest.TestCase):
+    def test_shaping_lands_in_the_interval_of_its_frame(self):
+        document = {'human_weight': .5, 'gae_lambda': 0., 'games': {'pgo:1': {'2': {
+            'reward': -1., 'frames': [600, 1200, 1800, 2400], 'values': [.6, .6, .1, .1],
+            'shaping': [[1500, -.4], [100, .3]]}}}}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'w.json'
+            path.write_text(json.dumps(document))
+            table = RowWeights(path)
+        rows = [{'match_key': 'pgo:1', 'player': 2, 'frame': f} for f in (0, 600, 1300, 1800, 2500)]
+        # As test_lambda_zero_blames_the_drop_where_it_happens, plus -0.4 in [1200, 1800) and +0.3 before 600.
+        np.testing.assert_allclose(table(rows), [.5, 0., -1.4, 0., -.2], atol=1e-6)
+
+    def test_dozer_shaping_is_the_capped_potential_difference(self):
+        from rl_vs_ai import dozer_shaping
+        timeline = [[0, 1], [300, 2], [600, 3], [900, 1], [1200, 0], [1500, 1], [1600, 2]]
+        self.assertEqual(dozer_shaping({'dozer_timeline': timeline}, .15), [[300, .3], [900, -.3], [1600, .3]])
+        self.assertEqual(dozer_shaping({'dozer_timeline': timeline}, 0.), [])
+        self.assertEqual(dozer_shaping({}, .15), [])

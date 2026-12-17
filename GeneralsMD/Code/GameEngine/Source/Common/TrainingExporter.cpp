@@ -2151,14 +2151,15 @@ Bool TrainingExporterBegin(const AsciiString &replay)
 // The export a playback of this game's replay would write: the training rows (replay_training.export's RL settings,
 // play_vs_hard_ai's export_rows), or with criticSnapshots the critic's (critic_export.ai_snapshots: every player,
 // 10 s, every quiet row observed). replay is its name as that playback is given it, destination the trajectory file.
-Bool TrainingExporterBeginLive(const std::string &replay, const std::string &destination, Bool criticSnapshots)
+Bool TrainingExporterBeginLive(const std::string &replay, const std::string &destination, Bool criticSnapshots,
+                               Int criticIntervalMilliseconds)
 {
     ExportContext &context = liveExports[criticSnapshots ? 1 : 0];
     if (context.active) return FALSE;  // the episode before was not finished (TrainingExporterFinishLive)
     context = ExportContext();
     liveExport = true;
     ExportContextScope scope(context);
-    intervalMilliseconds = criticSnapshots ? 10000 : 100;
+    intervalMilliseconds = criticSnapshots ? criticIntervalMilliseconds : 100;
     binaryFormat = true;
     scheduledQuietCapture = !criticSnapshots;
     fullPlacementMask = false;

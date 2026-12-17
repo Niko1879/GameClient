@@ -120,6 +120,23 @@ LIVE_ENGINES = {
     # and 6 + 24 checked games, rows and critic equal to playback (29,874 rows, 5,106 snapshots).
     '2b675abda0d9dea9e63f0f148ea8e106058aafb047adbfeb9353657e2819a9ef':
         '2a01799282a560d083acc6ac524e40fe2c9c2658d3cf3dae517c2a3d0e0e9105',
+    # 11 Dec 2026, + step's end_episode (the dozer curriculum's early end): 8 games vs Advanced AI, 3 ended 'hunted' at
+    # 3.3-5.5 min, every live export (rows, critic) equal to its playback (--check-live-export).
+    '0605622fcf0a80e16da22f331b02dcf0657da2c1da618445b55ab2510edb4312':
+        '2a01799282a560d083acc6ac524e40fe2c9c2658d3cf3dae517c2a3d0e0e9105',
+    # 11 Dec 2026, + step's end_episode (the RL dozer curriculum's early end: the frame limit moves to the step's end,
+    # so the episode closes as a truncation). + reset's critic_interval_ms (the live critic export's snapshot interval). Evidence (11 Dec, RL
+    # ai6 c0): 529 of 530 games' live exports (rows and 2 s critic snapshots, hunted early ends, vetoed orders) equal
+    # their playback; the other differed only in the footer's observed_sighting_removals counter, every record equal
+    # (likely a sighting retired on the playback's extra frame past a truncated end; its bins were pruned).
+    'edfe194854161c4b208c195177699a8941cd8077a33c36de9e764c78e07c68e0':
+        '2a01799282a560d083acc6ac524e40fe2c9c2658d3cf3dae517c2a3d0e0e9105',
+    # 14 Dec 2026, + the AI money curriculum (ScriptActions doGiveMoney: positive gifts times GENERALS_AI_MONEY_SCALE;
+    # unset = exactly as before). Unscaled games, .cache/vs-ai/money-qual-a: 8 games vs Advanced AI (u33), every live
+    # export (9,734 rows) and critic export equal to its playback on the pinned engine (--check-live-export).
+    # A scaled game's replay reproduces only on this build with the same GENERALS_AI_MONEY_SCALE (game.json money_scale).
+    '2bfe0807affbc8750781b6f96f6efcc773ccd216524e4758ab514a112f018314':
+        '2a01799282a560d083acc6ac524e40fe2c9c2658d3cf3dae517c2a3d0e0e9105',
 }
 
 

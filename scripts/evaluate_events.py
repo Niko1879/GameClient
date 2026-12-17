@@ -103,10 +103,49 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
         from game_stats import SideStats
         stats = {}
 
+        no_cc_sell = os.environ.get('GENERALS_NO_CC_SELL') == '1'  # side experiment (generals_policy's sell mask)
+        command_centers = {}
+
         def on_transition(observations, next_observations, next_frame, feedback, actions):
+            if no_cc_sell:
+                for player, observation in next_observations.items():
+                    command_centers[str(player)] = {e['id'] for e in observation.get('own_entities', ())
+                                                    if e['type'].endswith('CommandCenter')}
             for player in next_observations:
                 stats.setdefault(player, SideStats(player)).update(observations, next_observations, next_frame,
                                                                    feedback, actions)
+            frames[0] = next_frame
+        frames = [0]
+
+        def hunted():  # locked out: no dozer and no Command Center (one rebuilt can make dozers again)
+            if frames[0] < args.end_on_hunt*60*60 and any(s.locked_out for s in stats.values()):
+                return 'hunted'
+
+        def veto(actions):
+            """The dozer curriculum's rules: no dozer beyond --max-dozers, no Command Center before --no-cc-before."""
+            kept = {}
+            for player, batch in actions.items():
+                side, out = stats.get(str(player)), []
+                for action in batch or ():
+                    if not isinstance(action, dict):
+                        out.append(action)
+                        continue
+                    template = str(action.get('template', ''))
+                    if (args.max_dozers and action.get('kind') == 'train' and template.endswith('VehicleDozer')
+                            and side is not None and side.dozers_committed() >= args.max_dozers):
+                        continue
+                    if (action.get('kind') == 'build' and template.endswith('CommandCenter')
+                            and frames[0] < args.no_cc_before*60*60):
+                        continue
+                    if no_cc_sell and action.get('kind') == 'sell':
+                        ccs = command_centers.get(str(player), set())
+                        units = [u for u in action.get('units', ()) if u not in ccs]
+                        if not units:
+                            continue
+                        action = dict(action, units=units)
+                    out.append(action)
+                kept[player] = out
+            return kept
         summary = run_episode(env, actors, args.map, seed=args.seed, max_frames=args.max_frames,
                               ticks=args.ticks, trajectory=output/'episode.jsonl' if keep else None,
                               opponent_kind=args.opponent_kind,
@@ -114,7 +153,9 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                               record_replay=args.record_replay, policy_factions=policy_factions,
                               export=output/'episode.rep.training.bin' if args.export else None,
                               critic_export=output/'episode.rep.critic.bin' if args.critic_export else None,
-                              on_transition=on_transition,
+                              on_transition=on_transition, stop=hunted if args.end_on_hunt > 0 else None,
+                              veto=veto if args.max_dozers or args.no_cc_before or no_cc_sell else None,
+                              critic_interval_ms=args.critic_interval_ms if args.critic_export else None,
                               # Both sides wait on the inference server at once (one network round trip per look).
                               concurrent_sides=bool(getattr(args, 'inference_server', None)) and not args.headed)
         summary['side_stats'] = {player: s.result() for player, s in stats.items()}
@@ -210,6 +251,15 @@ def make_parser():
     parser.add_argument('--export', action='store_true',
                         help="With --record-replay: the engine writes the replay's export live (OUTPUT/"
                              "episode.rep.training.bin, as a playback export names it), so no export playback is needed")
+    parser.add_argument('--end-on-hunt', type=float, default=0.0, metavar='MINUTES',
+                        help="RL dozer curriculum: end the episode (summary 'ended': 'hunted') when a controlled player "
+                             "is locked out (no dozer, no Command Center) before this game minute; 0: never")
+    parser.add_argument('--critic-interval-ms', type=int, default=10000,
+                        help="With --critic-export: the critic's snapshot interval (the RL critic's per-decision values)")
+    parser.add_argument('--max-dozers', type=int, default=0,
+                        help='RL dozer curriculum: drop dozer train orders once this many dozers are alive or on order')
+    parser.add_argument('--no-cc-before', type=float, default=0.0, metavar='MINUTES',
+                        help='RL dozer curriculum: drop Command Center build orders before this game minute')
     return parser
 
 

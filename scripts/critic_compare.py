@@ -119,10 +119,11 @@ def _encode(arguments):
             cr.stage_rows(state['reference'], [p[1] for p in pairs]))
 
 
-def learned_predictions(model, config, games, workers, limit_frames=None):
-    """{game index: (frames, last frame, P(we win) per frame)}; jobs of CHUNK snapshots, a few in flight."""
+def learned_predictions(model, config, games, workers, limit_frames=None, interval_frames=600):
+    """{game index: (frames, last frame, P(we win) per frame)}; jobs of CHUNK snapshots, a few in flight.
+    interval_frames: the snapshots' spacing (600 = 10 s; the RL critic's finer live snapshots are closer)."""
     import torch
-    span = CHUNK*600
+    span = CHUNK*interval_frames
     jobs = []
     for i, g in enumerate(games):
         end = limit_frames or int(g['minutes']*3600)+600

@@ -164,12 +164,12 @@ def ai_snapshots(runtime, profile, replay, destination, exe_crc, work):
         shutil.rmtree(work, ignore_errors=True)
 
 
-def playback_export(runtime, profile, replay, work):
+def playback_export(runtime, profile, replay, work, interval_ms=INTERVAL_MS):
     """The critic's export of a replay against the AI on the pinned engine: its trajectory path under work."""
     import replay_conversion as rc
     from replay_training import export
     proof = export(SimpleNamespace(
-        exe=runtime/rc.ENGINE.name, replay=replay, output=work, user_data=profile, data_pack=None, interval_ms=INTERVAL_MS,
+        exe=runtime/rc.ENGINE.name, replay=replay, output=work, user_data=profile, data_pack=None, interval_ms=interval_ms,
         timeout=TIMEOUT, ticks_per_second=60, storage='binary', placement_mode='fast', audit_level='integrity',
         quiet_capture='all', capture_policy=None, replay_logic='current', engine_session=None, allow_ai=True,
         all_players=True))
@@ -198,7 +198,8 @@ def snapshots(trajectory, destination, exe_crc):
             kind = record['record']
             if kind == 'header':
                 ticks = record['ticks_per_second']
-                cadence = max(1, (INTERVAL_MS*ticks+999)//1000)
+                # The export's own interval (10 s, or the RL critic's finer live snapshots)
+                cadence = max(1, (record.get('interval_ms', INTERVAL_MS)*ticks+999)//1000)
             elif kind == 'sample':
                 frames = max(frames, record['frame'])
                 if record['frame'] % cadence or record.get('light') or 'observation' not in record:

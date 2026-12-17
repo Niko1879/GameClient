@@ -133,12 +133,13 @@ class GeneralsEnv:
 
     def reset(self, map_path, *, seed=1, max_frames=36000, starting_cash=10000,
               opponent_kind='policy', opponent_faction='random', learning_side=0, record_replay=False,
-              policy_factions=None, export=None, critic_export=None):
+              policy_factions=None, export=None, critic_export=None, critic_interval_ms=None):
         """record_replay writes the episode as the private profile's Last Replay (00000000.rep).
 
         export (binary observations, record_replay): the engine writes the replay export of this game live, to this
         trajectory file (TrainingExporterBeginLive), finished before the final state (.failed if left early).
-        critic_export: the same for the critic's export (every player's observations, 10 s; critic_export.py).
+        critic_export: the same for the critic's export (every player's observations, every critic_interval_ms:
+        default 10 s; critic_export.py).
 
         policy_factions: each slot's China general (vanilla/Tank/Nuke native name) for policy games;
         None plays vanilla China on both slots."""
@@ -157,7 +158,9 @@ class GeneralsEnv:
                                   if self.observation_format != 'json' else {}),
                                **({'observe': 'controlled'} if self.observe == 'controlled' else {}),
                                **({'export': str(export)} if export else {}),
-                               **({'critic_export': str(critic_export)} if critic_export else {}))
+                               **({'critic_export': str(critic_export)} if critic_export else {}),
+                               **({'critic_interval_ms': int(critic_interval_ms)}
+                                  if critic_export and critic_interval_ms else {}))
         if self.observation_format != 'json':
             from binary_replay import LiveObservationStream
             self.stream = LiveObservationStream()
@@ -167,8 +170,9 @@ class GeneralsEnv:
         self.done = result['terminated'] or result['truncated']
         return result
 
-    def step(self, actions=None, *, ticks=6, placement=None):
-        """Advance; placement carries the policy's construction execution settings."""
+    def step(self, actions=None, *, ticks=6, placement=None, end_episode=False):
+        """Advance; placement carries the policy's construction execution settings. end_episode: the episode ends
+        as a truncation at this step's last tick (a stop rule; replay and live exports finish as at the limit)."""
         if self.done:
             raise EnvironmentError('Episode finished; reset first')
         if not isinstance(ticks, int) or not 1 <= ticks <= 600:
@@ -176,7 +180,8 @@ class GeneralsEnv:
         actions = {str(p): batch for p, batch in (actions or {}).items()}
         if not set(actions).issubset(map(str, self.controlled_players)):
             raise ValueError('Unknown controlled player')
-        result = self._request('step', actions=actions, ticks=ticks, **(placement or {}))
+        result = self._request('step', actions=actions, ticks=ticks, **(placement or {}),
+                               **({'end_episode': True} if end_episode else {}))
         self._decode(result)
         self.done = result['terminated'] or result['truncated']
         return result
@@ -273,7 +278,8 @@ def placement_options(policies):
 
 def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, trajectory=None,
                 opponent_kind='policy', opponent_faction='random', learning_side=0, record_replay=False,
-                policy_factions=None, on_transition=None, concurrent_sides=False, export=None, critic_export=None):
+                policy_factions=None, on_transition=None, concurrent_sides=False, export=None, critic_export=None,
+                stop=None, veto=None, critic_interval_ms=None):
     """Each policy implements reset(), act(observation, map_features, frame) and feedback().
 
     concurrent_sides: the controlled players act in parallel threads (each actor's state, rng and connection are its
@@ -282,6 +288,10 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
 
     Reward is terminal win/loss only; timeout is truncation with zero reward. on_transition(observations,
     next_observations, next_frame, feedback, actions) sees every step, also without a trajectory file.
+    stop(): checked after each transition; a reason string ends the episode with one more 1-tick step, no actions
+    (the engine's end_episode: a truncation); summary['ended'] keeps the reason.
+    veto(actions) -> actions: drops orders before they reach the engine (a curriculum's rules); counts in
+    summary['vetoed'].
     """
     from event_schedule import step_ticks
     from generals_policy import OBSERVATION_VERSION
@@ -293,7 +303,7 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
     state = env.reset(map_path, seed=seed, max_frames=max_frames, opponent_kind=opponent_kind,
                       opponent_faction=opponent_faction, learning_side=learning_side,
                       record_replay=record_replay, policy_factions=policy_factions, export=export,
-                      critic_export=critic_export)
+                      critic_export=critic_export, critic_interval_ms=critic_interval_ms)
     map_features = state['map']
     if len(policies) != len(env.controlled_players):
         raise ValueError('Expected one policy per controlled player')
@@ -331,9 +341,12 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
                 if warm_up is not None:
                     warm_up(policy, state['observations'][str(p)], map_features, state['frame'])
         sides = ThreadPoolExecutor(len(policies)) if concurrent_sides and len(policies) > 1 else None
+        ended, vetoed = None, 0
         while not env.done:
             actions = {}
-            if sides:
+            if ended:
+                pass  # The closing step: no decisions.
+            elif sides:
                 acting = {p: sides.submit(policy.act, state['observations'][str(p)], map_features, state['frame'])
                           for p, policy in zip(env.controlled_players, policies)}
                 actions = {p: future.result() for p, future in acting.items()}
@@ -344,9 +357,13 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
                     actions[p] = policy.act(state['observations'][str(p)], map_features, state['frame'])
                     if getattr(env, 'headed', False) and policy.counters['decisions'] != before:
                         decision_ms.append((perf_counter()-start)*1000)
-            advance = step_ticks(policies, state['frame'], ticks, env.metadata['ticks_per_second'])
+            if veto and actions:
+                kept = veto(actions)
+                vetoed += sum(len(v or ()) for v in actions.values())-sum(len(v or ()) for v in kept.values())
+                actions = kept
+            advance = 1 if ended else step_ticks(policies, state['frame'], ticks, env.metadata['ticks_per_second'])
             try:
-                successor = env.step(actions, ticks=advance, placement=placement)
+                successor = env.step(actions, ticks=advance, placement=placement, end_episode=bool(ended))
             except EngineClosed:
                 if not getattr(env, 'headed', False):
                     raise
@@ -365,7 +382,13 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
                    **({'action_frame': successor['action_frame']} if 'action_frame' in successor else {})})
             state = successor
             steps += 1
+            if stop and not env.done and not ended:
+                ended = stop()
         summary = {k: state[k] for k in ('frame', 'rewards', 'terminated', 'truncated')}
+        if ended and not state['terminated']:
+            summary['ended'] = ended
+        if veto:
+            summary['vetoed'] = vetoed
         summary.update(steps=steps, setup=setup, execution_settings=placement, controlled_players=env.controlled_players,
                        event_scheduling={str(p): dict(policy.counters)
                                          for p, policy in zip(env.controlled_players, policies)})

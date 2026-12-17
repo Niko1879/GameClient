@@ -59,6 +59,26 @@ def playtest_runtime():
     return PLAYTEST_GAME
 
 
+def mod_runtime(base, mod):
+    """replay-runtime/<base>-<mod>: a linked copy of `base` with a script AI mod on top (play_vs_hard_ai --mod's
+    layout: DIR/INI/** over Data/INI, DIR/SkirmishScripts.scb as Data/Scripts/SkirmishScripts.scb). Headed play only."""
+    from engine_runtime import clone_file
+    mod = Path(mod).resolve()
+    target = base.parent/f"{base.name}-{mod.parent.name.lower().replace(' ', '-')}-{mod.name}"
+    marker = target/'MOD_RUNTIME.txt'
+    if not marker.exists():
+        shutil.copytree(base, target, copy_function=clone_file, dirs_exist_ok=True,
+                        ignore=lambda d, names: [n for n in names if n.lower().endswith(('.exe', '.log', '.dmp', '.tmp', '.jsonl'))])
+        files = [(mod/'SkirmishScripts.scb', target/'Data/Scripts/SkirmishScripts.scb')]
+        files += [(p, target/'Data'/p.relative_to(mod)) for p in sorted((mod/'INI').rglob('*')) if p.is_file()]
+        for source, destination in files:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.unlink(missing_ok=True)  # a cloned file is a hard link to the shared original: never write through it
+            shutil.copyfile(source, destination)
+        marker.write_text(f'{base.name} with the script AI mod {mod} (scripts/play_headed.py --mod): headed play only.' + chr(10))
+    return target
+
+
 def staged_engine(build, game=GAME):
     digest = _digest(build)
     target = game/f'engine-headed-{digest[:16]}.exe'
@@ -177,6 +197,8 @@ def main():
                         help='Order rate x exp(bias) in every state (evaluate_events --pace-bias)')
     parser.add_argument('--look-ms', type=float, default=1000*LOOK_TICKS/60, help='Game time between the model\'s looks')
     parser.add_argument('--windowed', action='store_true', help='--skirmish: run in a window (default fullscreen)')
+    parser.add_argument('--mod', type=Path, help="--skirmish: a script AI mod folder (INI/ + SkirmishScripts.scb), e.g. "
+                                                  "'advanced AI/community-patch-port': the skirmish AI is the mod's")
     parser.add_argument('--trajectory', action='store_true', help='Save the full observation and action log')
     parser.add_argument('--decisions', action='store_true',
                         help='Open a console that prints each look: game time, P(act), no-op or the order, '
@@ -202,7 +224,10 @@ def main():
         args.build = args.build or (BUILD if args.training_engine else PLAYTEST_BUILD)
         if not args.build.is_file() or not args.checkpoint.is_file():
             parser.error(f'Expected a local engine at {args.build} and a checkpoint at {args.checkpoint}')
-        engine = staged_engine(args.build.resolve(), GAME if args.training_engine else playtest_runtime())
+        if args.mod and not args.skirmish:
+            parser.error('--mod applies to --skirmish')
+        runtime = GAME if args.training_engine else playtest_runtime()
+        engine = staged_engine(args.build.resolve(), mod_runtime(runtime, args.mod) if args.mod else runtime)
         if args.skirmish:
             profile = isolation_profile(PROFILE, CACHE/'headed-play/skirmish-profile')
             os.environ['GENERALS_NEURAL_ACTOR'] = subprocess.list2cmdline([

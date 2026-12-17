@@ -79,7 +79,17 @@ class RowWeights:
     for small r) up to 4 nats, then linear, so no row's gradient passes 4. Not k3 = exp(r) - 1 - r: a row whose
     multi-unit selection drifts (its unit head sums ~10-40 nats; ai5 u1 moved 14 of 118k rows over 5 nats) had a
     gradient near exp(20) under the clamp, and with the norm clip that one row was the whole step. Human rows add
-    none."""
+    none.
+
+    "weighting": "ppo" (11 Dec, ai6: AWR's all-positive weights only down-weighted a hunted game's actions and the
+    hunt rate never moved; signed weights unclipped drifted, 7 Dec) with "ppo_old" (the checkpoint that played the
+    games, the update's start): PPO's clipped surrogate per head, against the frozen old policy's teacher-forced
+    log-probability, the head terms weighted as the NLL weighs them (decision 1, an argument head 1/its tokens), so
+    at ratio 1 its gradient is the signed policy gradient at the imitation loss's scale. rho_h = p_h/p_old_h, A the
+    row's advantage normalised over the update's snapshots ((A-mean)/std); term min(rho A, clip(rho, 1-e, 1+e) A),
+    and for A < 0 at least ppo_dual x A (dual-clip PPO, Ye et al. 2020: a negative advantage on an action already
+    far more likely than before cannot drive an unbounded step). Human rows keep their weighted NLL; the KL term is
+    unchanged."""
 
     KL_HUBER = 4.0
 
@@ -88,7 +98,7 @@ class RowWeights:
         self.human = float(document['human_weight'])
         self.gae_lambda = float(document.get('gae_lambda', 1.0))
         self.weighting = document.get('weighting', 'pg')
-        if self.weighting not in ('pg', 'awr', 'outcome', 'uniform'):
+        if self.weighting not in ('pg', 'awr', 'outcome', 'uniform', 'ppo'):
             raise ValueError(f'Unknown weighting {self.weighting}')
         self.awr_beta = float(document.get('awr_beta', 0.25))
         self.awr_max = float(document.get('awr_max', 3.0))
@@ -96,16 +106,31 @@ class RowWeights:
         self.kl_reference = document.get('kl_reference')
         if self.kl_weight > 0 and not self.kl_reference:
             raise ValueError('kl_weight needs kl_reference')
-        self.games = {key: {str(player): self.advantages(float(side['reward']), side['frames'], side['values'])
+        self.ppo_clip = float(document.get('ppo_clip', 0.2))
+        self.ppo_dual = float(document.get('ppo_dual', 3.0))
+        self.ppo_old = document.get('ppo_old')
+        if self.weighting == 'ppo' and not self.ppo_old:
+            raise ValueError('ppo needs ppo_old')
+        self.games = {key: {str(player): self.advantages(float(side['reward']), side['frames'], side['values'],
+                                                         side.get('shaping', ()))
                             for player, side in players.items()}
                       for key, players in document['games'].items()}
         self.rewards = {key: {str(player): float(side['reward']) for player, side in players.items()}
                         for key, players in document['games'].items()}
+        self.mean, self.scale = 0., 1.
+        if self.weighting == 'ppo':  # normalised over every snapshot interval of the update's games
+            every = np.concatenate([a for players in self.games.values() for _, a in players.values()] or [np.zeros(1)])
+            self.mean, self.scale = float(every.mean()), 1/max(float(every.std()), 1e-6)
 
-    def advantages(self, reward, frames, values):
-        """(frames, A): A[0] applies before the first snapshot, A[k+1] from snapshot k's frame on."""
+    def advantages(self, reward, frames, values, shaping=()):
+        """(frames, A): A[0] applies before the first snapshot, A[k+1] from snapshot k's frame on.
+
+        shaping: [[frame, amount], ...] in value units (potential-based: rl_vs_ai.dozer_shaping), each added to the
+        TD error of the snapshot interval holding its frame, so GAE blames the decisions just before it."""
         v = np.concatenate([[0.], 2*np.asarray(values, dtype=np.float64)-1, [reward]])
         delta = v[1:]-v[:-1]
+        for frame, amount in shaping:
+            delta[np.searchsorted(frames, frame, side='right')] += amount
         a = np.zeros(len(delta))
         running = 0.
         for k in range(len(delta)-1, -1, -1):
@@ -131,7 +156,12 @@ class RowWeights:
                 continue
             frames, a = game[str(row['player'])]
             advantage = a[int(np.searchsorted(frames, row['frame'], side='right'))]
-            weights[i] = min(np.exp(advantage/self.awr_beta), self.awr_max) if self.weighting == 'awr' else advantage
+            if self.weighting == 'awr':
+                weights[i] = min(np.exp(advantage/self.awr_beta), self.awr_max)
+            elif self.weighting == 'ppo':
+                weights[i] = (advantage-self.mean)*self.scale
+            else:
+                weights[i] = advantage
         return weights
 
 
@@ -366,6 +396,8 @@ class EventLearner:
         self.outliers = []  # Extreme-loss decisions since train() last wrote them.
         self.row_weights = None  # RowWeights (--advantages): RL's per-row loss weights.
         self.kl_model = None  # set_kl_reference: the frozen policy the game rows' KL term is measured against.
+        self.old_model = None  # set_old_policy: PPO's frozen behaviour policy (the update's start).
+        self.frozen_states = {}  # (which, split): a frozen policy's carried LSTM state, as self.states for the model.
         self.model = torch_policy(reference, device=device, dtype=torch.float32)
         self.parameter_list = list(self.model.parameters())
         if compile_encoder:
@@ -423,21 +455,36 @@ class EventLearner:
 
     def reset_lanes(self, split):
         self.states.pop(split, None)
+        for key in [key for key in self.frozen_states if key[1] == split]:
+            del self.frozen_states[key]
 
-    def set_kl_reference(self, path):
-        """RowWeights' kl_reference, loaded frozen beside the model (memory-free cores only: it runs no lane state)."""
+    def frozen(self, path):
+        """A checkpoint loaded frozen beside the model, for the teacher-forced log-probabilities of RowWeights."""
         from torch_policy_v3 import torch_policy
         reference, _, _ = NeuralPolicy.load(path)
         if reference.config != self.reference.config:
-            raise ValueError('kl_reference has a different model or feature configuration')
+            raise ValueError(f'{path} has a different model or feature configuration')
         reference.snapshot_rate = self.reference.snapshot_rate
-        self.kl_model = torch_policy(reference, device=self.model.device, dtype=self.torch.float32)
-        for parameter in self.kl_model.parameters():
+        model = torch_policy(reference, device=self.model.device, dtype=self.torch.float32)
+        for parameter in model.parameters():
             parameter.requires_grad_(False)
+        return model
 
-    def reference_logp(self, parts, staged_parts, selections, positions, prepared):
-        """Per microbatch: the reference's teacher-forced log-probability of each row's action (every head)."""
-        torch, reference = self.torch, self.kl_model
+    def set_kl_reference(self, path):
+        """RowWeights' kl_reference."""
+        self.kl_model = self.frozen(path)
+
+    def set_old_policy(self, path):
+        """RowWeights' ppo_old: the policy that played the games."""
+        self.old_model = self.frozen(path)
+
+    def reference_logp(self, parts, staged_parts, selections, positions, prepared, which='kl', split=None,
+                       heads=False):
+        """Per microbatch: a frozen policy's teacher-forced log-probability of each row's action (every head summed;
+        heads: {head: log-probability}). Its LSTM state is carried per split as the model's is, so a frozen copy of
+        the model's own weights gives the model's own log-probabilities (PPO's ratio starts at 1)."""
+        torch = self.torch
+        reference = self.kl_model if which == 'kl' else self.old_model
         from torch_training_inputs import teacher_heads
         with torch.no_grad():
             encoded, places = [], []
@@ -450,15 +497,40 @@ class EventLearner:
             inputs = torch.cat([out['core_input'] for out in encoded]).to(reference.dtype)
             grid = inputs.new_zeros((prepared['lanes'], prepared['steps'], inputs.shape[-1])).index_put(
                 (lane_index, step_index), inputs)
-            core, _ = reference.core(grid, reference.indices(prepared['resets']).bool(),
-                                     reference.initial_state(prepared['lanes']))
+            state = self.frozen_states.get((which, split)) if split is not None else None
+            if state is None or state[0][0].shape[0] != prepared['lanes']:
+                state = reference.initial_state(prepared['lanes'])
+            core, state = reference.core(grid, reference.indices(prepared['resets']).bool(), state)
+            if split is not None:
+                self.frozen_states[(which, split)] = state
             result = []
             for part, (lane, step), out, position in zip(parts, places, encoded, positions):
-                heads = teacher_heads(reference, core[lane, step], {'keys': out['keys'], 'summary': out['summary'],
+                heads_out = teacher_heads(reference, core[lane, step], {'keys': out['keys'], 'summary': out['summary'],
                                                                      'map': out['map'], **position}, part['plan'],
                                       loss_only=True)
-                result.append(sum(heads['by_head'].values()).float())
+                result.append({name: value.float() for name, value in heads_out['by_head'].items()} if heads
+                              else sum(heads_out['by_head'].values()).float())
             return result
+
+    def ppo_loss(self, rows, losses, by_head, old, factors, sums):
+        """Per row: a game row's negated clipped surrogate (RowWeights 'ppo'), a human row its weighted NLL."""
+        torch, weights = self.torch, self.row_weights
+        staged = self.model.stager.stage({'a': (weights(rows), 'float'), 'g': (weights.game_rows(rows), 'float')})
+        advantage, games = staged['a'], staged['g']
+        low, high = 1-weights.ppo_clip, 1+weights.ppo_clip
+        objective, outside = torch.zeros_like(advantage), torch.zeros_like(advantage, dtype=torch.bool)
+        for name, logp in by_head.items():
+            log_ratio = (logp.float()-old[name]).clamp(-20, 20)
+            ratio = log_ratio.exp()
+            term = torch.minimum(ratio*advantage, ratio.clamp(low, high)*advantage)
+            term = torch.where(advantage < 0, torch.maximum(term, weights.ppo_dual*advantage), term)
+            objective = objective+term*(1 if name == 'decision' else factors[name])
+            outside = outside | (ratio < low) | (ratio > high)
+            if name == 'decision':
+                drift = (log_ratio.detach().abs()*games).sum()
+        clipped = (outside.float()*games).sum()  # rows with any head outside the clip
+        sums.append(torch.stack([games.sum(), clipped.detach(), drift, (objective.detach()*games).sum()]))
+        return losses*(1-games)*weights.human-objective*games
 
     def run(self, prepared, *, train, split='train'):
         """One update from event_training_batches.assemble's lanes (training_preparation arrays).
@@ -528,8 +600,12 @@ class EventLearner:
                 self.states[split] = [(h.detach(), c.detach()) for h, c in state]
             core_values = core.detach() if parts else None
             kl = train and parts and self.kl_model is not None and self.row_weights is not None
-            reference_logp = self.reference_logp(parts, staged_parts, selections, positions, prepared) if kl else None
-            kl_sums = []
+            reference_logp = self.reference_logp(parts, staged_parts, selections, positions, prepared,
+                                                 split=split, heads=True) if kl else None
+            ppo = train and parts and self.old_model is not None and self.row_weights is not None
+            old_logp = self.reference_logp(parts, staged_parts, selections, positions, prepared, which='old',
+                                           split=split, heads=True) if ppo else None
+            kl_sums, ppo_sums, kl_rows_by_part = [], [], []
             for index, (part, (lane, step), (_, keys, summary, spatial), position) in enumerate(
                     zip(parts, places, encoded, positions)):
                 rows, plan = part['rows'], part['plan']
@@ -546,7 +622,9 @@ class EventLearner:
                     decision = output['predictions'][0][2]
                     by_head = {name: output['by_head'][name] for name in names}
                     weighted = losses
-                    if self.row_weights is not None:
+                    if ppo:
+                        weighted = self.ppo_loss(rows, losses, output['by_head'], old_logp[index], factors, ppo_sums)
+                    elif self.row_weights is not None:
                         row_weights = self.row_weights(rows)
                         totals['weighted_rows'] += int((row_weights != self.row_weights.human).sum())
                         totals['row_weight_sum'] += float(row_weights.sum())
@@ -554,11 +632,18 @@ class EventLearner:
                     if kl:
                         games = model.stager.stage({'g': (self.row_weights.game_rows(rows), 'float')})['g']
                         logp = sum(output['by_head'].values()).float()
-                        r = reference_logp[index]-logp
+                        reference = reference_logp[index]
+                        r = sum(reference.values())-logp
                         penalty = torch.nn.functional.huber_loss(r, torch.zeros_like(r), reduction='none',
                                                                  delta=RowWeights.KL_HUBER)*games
                         weighted = weighted+self.row_weights.kl_weight*penalty
                         kl_sums.append(torch.stack([penalty.detach().sum(), games.sum()]))
+                        # Diagnostic only (16 Dec): where the anchor's distance sits, by head, command kind and
+                        # minute. Per row: the penalty, then each head's log ratio (reference - current).
+                        heads = [name for name in output['by_head'] if name in reference]
+                        kl_rows_by_part.append((rows, heads, torch.stack(
+                            [penalty.detach(), games]+[(reference[name]-output['by_head'][name].detach().float())*games
+                                                       for name in heads])))
                     self.scaler.scale(weighted.sum()/rows_total).backward()
                     pieces.append(rows_core.grad)
                 else:
@@ -616,6 +701,14 @@ class EventLearner:
             kl_total, kl_rows = torch.stack(kl_sums).sum(dim=0).cpu().tolist()
             totals['kl_sum'] += kl_total
             totals['kl_rows'] += int(kl_rows)
+        if train and kl_rows_by_part:
+            self._kl_breakdown(totals, kl_rows_by_part)
+        if train and ppo_sums:  # One transfer: game rows, rows any head clipped, decision |log ratio|, objective.
+            rows_, clipped, drift, objective = torch.stack(ppo_sums).sum(dim=0).cpu().tolist()
+            totals['ppo_rows'] += int(rows_)
+            totals['ppo_clipped'] += int(clipped)
+            totals['ppo_abs_log_ratio'] += drift
+            totals['ppo_objective'] += objective
         if position_errors:  # One transfer for the whole update.
             sizes = [len(expected) for _, expected, _ in position_errors]
             errors = torch.stack([torch.cat([e for _, e, _ in position_errors]),
@@ -650,6 +743,32 @@ class EventLearner:
                                   'terms': terms, 'target': _plain(source['target']), 'after_update': bool(train)})
             totals['outliers'] += 1
             totals['outlier_loss_sum'] += float(row_losses[row])
+
+    def _kl_breakdown(self, totals, kl_rows_by_part):
+        """Diagnostic: the game rows' anchor penalty by command kind and minute band (kl_kind:<kind>:sum/rows,
+        kl_minute:<band>:sum/rows), and per head the summed log ratio and its square/2 (kl_head:<head>:sum, :sq;
+        the Huber penalty applies to the heads' total, so the heads' squares need not add up to it)."""
+        names = [f'{low:02d}-{high:02d}' if high is not None else f'{low:02d}+' for low, high in PHASES]
+        for rows, heads, values in kl_rows_by_part:
+            values = values.cpu().numpy().astype(np.float64)
+            penalty, games = values[0], values[1] > 0
+            if not games.any():
+                continue
+            for name, ratio in zip(heads, values[2:]):
+                totals['kl_head:'+name+':sum'] += float(ratio[games].sum())
+                totals['kl_head:'+name+':sq'] += float((ratio[games]**2).sum()/2)
+                totals['kl_head:'+name+':rows'] += int((ratio[games] != 0).sum())
+            for row, value, game in zip(rows, penalty, games):
+                if not game:
+                    continue
+                kind = row['target']['kind']
+                totals['kl_kind:'+kind+':sum'] += float(value)
+                totals['kl_kind:'+kind+':rows'] += 1
+                if row.get('frame') is not None:
+                    band = names[int(np.searchsorted([bounds[1] for bounds in PHASES[:-1]], row['frame']/3600,
+                                                     side='right'))]
+                    totals['kl_minute:'+band+':sum'] += float(value)
+                    totals['kl_minute:'+band+':rows'] += 1
 
     def _count(self, totals, rows, predicted, row_losses):
         """Per-row decision statistics of one microbatch, vectorised; same sums and order."""
@@ -1121,6 +1240,8 @@ def train(args, ranks=None):
         learner.row_weights = RowWeights(args.advantages)
         if learner.row_weights.kl_weight > 0:
             learner.set_kl_reference(learner.row_weights.kl_reference)
+        if learner.row_weights.weighting == 'ppo':
+            learner.set_old_policy(learner.row_weights.ppo_old)
     if ranks.world > 1:  # Same seed or checkpoint: every rank must start from identical weights.
         weights = hashlib.sha256()
         for name in sorted(reference.parameters):

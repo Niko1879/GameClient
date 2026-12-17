@@ -53,7 +53,7 @@ CONFIG = dict(
     mod='advanced AI/community-patch-port', minutes=25, apm=50, pace_bias=0.85, look_ms=500, rating=2500,
     opponent_rating=2500,
     # Collection.
-    collect_minutes=60, min_games=60, servers=2,
+    collect_minutes=60, min_games=60, servers=2, gpus=1,  # inference server i on GPU i % gpus
     # Post-game jobs at once, at least (the collector also runs one per 3 games at once): the training-row export and
     # the critic snapshot export (learned; 'hand' plays back stats instead), ~40 s a game.
     post_workers=3,
@@ -64,7 +64,10 @@ CONFIG = dict(
     gae_lambda=0.9,
     # Row weights (train_events.RowWeights): 'awr' = min(exp(A/awr_beta), awr_max), all positive (7 Dec: signed
     # 'pg' weights barely moved the policy at LR 3e-5 and drifted NLL +11% at 6e-5).
-    weighting='awr', awr_beta=0.25, awr_max=3.0,
+    # 'ppo' (11 Dec, from ai7): PPO's clipped surrogate against the checkpoint that played the games (ratio clip
+    # ppo_clip, dual clip ppo_dual x A for A < 0), advantages normalised per update; ai6's AWR never moved the hunt
+    # rate, since it can only down-weight a bad action, never push it away.
+    weighting='awr', awr_beta=0.25, awr_max=3.0, ppo_clip=0.2, ppo_dual=3.0,
     # The critic is refitted at every update on our games against this AI (+ critic_games), alone: a human-fit
     # critic read the AI's normal early lead as our mistake and u1 unlearned its economy (7 Dec; rl_critic.py).
     critic_games=['.cache/vs-ai/v16-advanced-ai'],
@@ -77,6 +80,19 @@ CONFIG = dict(
     # (none: below critic_min_games; None = never, the start critic frozen); 'hand': the stats critic (rl_critic.py).
     critic='learned', critic_start='.cache/critic-runs/ft-ai-v1/critic.npz', critic_min_games=30, critic_workers=3,
     critic_train=dict(passes=2, trunk_lr=1e-5, head_lr=1e-4, warmup=10, validation_share=0.15),
+    # Sliding-window critic (user, 14 Dec; rl_critic_learned.retrain, replaces the fine-tune when set): every update,
+    # a fresh critic from base (a learner path under ~/rl) on the latest ~window_games decided games before the
+    # previous update's, gated (critic_gate) against the current critic on the previous update's decided games.
+    # exclude_collections: games never trained on (ai7: c27-c29, the drifted policy). v3's recipe: 3 passes,
+    # 1e-5/1e-4, warmup 30, validation 0.1. from_update: the first update scored by a retrained critic (made in the
+    # background after the update before it; the gate needs that update's games to carry 'general'). None: off.
+    critic_retrain=None,
+    # The AI money curriculum (user, 14 Dec): the Advanced AI's scripted money gifts (its cheat bonus and build
+    # funding) times a per-general scale (engine: GENERALS_AI_MONEY_SCALE, only gifts scaled), starting at start
+    # {general: scale} (default 1), +step when our win rate against that general at its scale passes threshold over
+    # >= min_games decided games of a collection, up to 1. full_money_share of the games play at full money: the
+    # benchmark (tally, the stop guards). State: RUN/money.json. None: off.
+    money_curriculum=None,
     # No update is trained when its mean advantage in any of the first 10 minutes (>= 200 snapshots) is beyond this.
     max_minute_advantage=0.15,
     # Overnight guards (the loop stops, draining the collection): human validation NLL above nll_baseline (u0's,
@@ -89,7 +105,30 @@ CONFIG = dict(
     max_gpu_mib=16000,
     # KL(current || u0) on our game rows, weight per row beside its AWR-weighted loss (train_events.RowWeights): a
     # trust region around the start on the states RL meets, which the human anchor never sees (ai4 collapsed, 10 Dec).
-    kl_weight=0.0)
+    kl_weight=0.0,
+    # The KL anchor: the run's start, or a later checkpoint that clearly beats it (15 Dec, user: u0 -> u34, the best
+    # pre-curriculum policy; u0 held the policy at a fixed distance from a far weaker player).
+    kl_reference='ckpt/u0/weights.npz',
+    # Dozer curriculum (11 Dec, from ai5): a game locked out (no dozer, no CC) before end_on_hunt minutes ends there as
+    # a loss ('hunted'), except every full_game_every-th game, which plays to the end (the honest win rate). Shaping:
+    # dozer_shaping (win-probability units) when our live dozers cross 2 <-> 1 (potential w x [dozers >= 2]: losing
+    # the first dozer costs it, rebuilding earns it back; capped at 2, so extra dozers earn nothing). 0: off.
+    # Rules in every curriculum game (orders dropped before the engine, so they never reach the training rows):
+    # at most max_dozers dozers alive or on order at once (0: no cap), no Command Center build before no_cc_before
+    # minutes (human China players rebuild one at 4-8 min; none before 2).
+    # stop_on_cc_kept: stop the loop when over 10% of a curriculum collection keeps its Command Center (off: the
+    # policy may learn to keep it against this AI).
+    end_on_hunt=0.0, full_game_every=4, dozer_shaping=0.0, max_dozers=0, no_cc_before=0.0, stop_on_cc_kept=True,
+    # Matchup weighting (12 Dec, AlphaStar's prioritised fictitious self-play 'hard' weighting): 'pfsp' draws each
+    # collection's AI generals with weight max((1-p)^pfsp_power, pfsp_floor), p = our score against that general
+    # (win 1, time limit 0.5, loss/hunted 0) over the last pfsp_window collections (0.5 under 10 games). None: the
+    # balanced cycle. The benchmark is then 'balanced_win' (the mean of the per-general win rates), not the raw rate.
+    matchup_weighting=None, pfsp_power=2.0, pfsp_floor=0.05, pfsp_window=3,
+    # The learned critic's snapshot interval (live critic export, 11 Dec): finer values per decision; gae_lambda is
+    # per snapshot, so rescale it with the interval (0.9 at 10 s ~ 0.98 at 2 s for the same horizon).
+    critic_interval_ms=10000,
+    # Collections (from c0) whose games also play back each replay and check the live export equals it.
+    check_collections=0)
 
 
 def load(path, default=None):
@@ -144,9 +183,13 @@ def ssh(run, script, check=True, stdin=None):
 def scp(run, source, destination):
     host, port = ssh_base(run)
     remote = lambda path: str(path).replace('REMOTE:', f'root@{host}:')  # either side may be the GPU's
-    subprocess.run(['scp', '-q', '-i', KEY, '-P', port, '-o', 'StrictHostKeyChecking=accept-new',
-                    *[remote(s) for s in (source if isinstance(source, list) else [source])],
-                    remote(destination)], check=True)
+    command = ['scp', '-q', '-i', KEY, '-P', port, '-o', 'StrictHostKeyChecking=accept-new',
+               *[remote(s) for s in (source if isinstance(source, list) else [source])], remote(destination)]
+    for attempt in range(5):  # a dropped connection (exit 255, 11 Dec) is retried, not the loop's end
+        if subprocess.run(command).returncode == 0:
+            return
+        time.sleep(30*(attempt+1))
+    subprocess.run(command, check=True)
 
 
 def push_code(run):
@@ -232,13 +275,23 @@ def server_ports(config, j):
     return [BASE_PORT+10*(j % 2)+i for i in range(config['servers'])]
 
 
+def servers_up(run, config, j):
+    """Whether every inference server of uJ's port set runs (a resumed loop or a full learner disk can leave none:
+    13 Dec, every game failed for 2 h)."""
+    ports = server_ports(config, j)
+    out = ssh(run, '; '.join(f"pgrep -f -- '--port {p} ' >/dev/null && echo up || echo down" for p in ports), check=False)
+    return out.split().count('up') == len(ports)
+
+
 def start_servers(run, config, state, j):
-    """Inference servers for uJ on port set J % 2 (one CPU thread each: OMP/BLAS threads 1, as play_head_to_head)."""
+    """Inference servers for uJ on port set J % 2 (one CPU thread each: OMP/BLAS threads 1, as play_head_to_head);
+    server i on GPU i % config 'gpus'."""
     ports = server_ports(config, j)
     starts = '\n'.join(
+        f'CUDA_VISIBLE_DEVICES={i % config.get("gpus", 1)} '
         f'OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 GENERALS_INFERENCE_KEY={state["key"]} '
         f'nohup .venv/bin/python -B code/inference_server.py --device cuda --checkpoint ckpt/u{j}/weights.npz '
-        f'--port {p} --ready servers/ready-{p}.json > servers/server-{p}.log 2>&1 &' for p in ports)
+        f'--port {p} --ready servers/ready-{p}.json > servers/server-{p}.log 2>&1 &' for i, p in enumerate(ports))
     kills = '\n'.join(f"pkill -f -- '--port {p} ' || true" for p in ports)
     print(ssh(run, f"""cd ~/rl; mkdir -p servers
 {kills}
@@ -305,28 +358,188 @@ def start_collector(run, config, state, j):
                '--rating-input', '--output', str(folder), '--training', str(j*GAMES_PER_COLLECTION), '--export',
                # The game's engine writes its export as it plays (9 Dec 2026: checked equal to the playback export).
                '--live-export',
+               # ...and each of the first check_collections collections checks it again (a new engine build).
+               *(['--check-live-export'] if j < config.get('check_collections', 0) else []),
                '--mod', str(ROOT/config['mod']), '--parallel-file', str(run/'parallel.txt'),
                '--workers', str(config['post_workers']), '--minutes', str(config['minutes']),
                '--apm', str(config['apm']), '--pace-bias', str(config['pace_bias']), '--look-ms', str(config['look_ms']),
                '--rating', str(config['rating']), '--opponent-rating', str(config['opponent_rating']),
+               *(['--end-on-hunt', str(config['end_on_hunt']), '--full-game-every', str(config['full_game_every'])]
+                 if config.get('end_on_hunt') else []),
+               *(['--max-dozers', str(config['max_dozers'])] if config.get('max_dozers') else []),
+               *(['--no-cc-before', str(config['no_cc_before'])] if config.get('no_cc_before') else []),
                *[arg for p in server_ports(config, j) for arg in ('--inference-address', f'127.0.0.1:{p}')],
-               *(['--critic-snapshots'] if config.get('critic') == 'learned' else [])]
+               *(['--critic-snapshots', '--critic-interval-ms', str(config.get('critic_interval_ms', 10000))]
+                 if config.get('critic') == 'learned' else [])]
+    if config.get('matchup_weighting') == 'pfsp':
+        weights_file = folder/'faction-weights.json'
+        if not weights_file.exists():  # a restarted collector keeps its collection's draw
+            folder.mkdir(parents=True, exist_ok=True)
+            save(weights_file, matchup_weights(run, config, j))
+            log(run, event='matchup_weights', collection=f'c{j}', weights=load(weights_file))
+        command += ['--faction-weights', str(weights_file)]
+    money = config.get('money_curriculum')
+    if money:
+        scales_file = folder/'money-scales.json'
+        if not scales_file.exists():  # a restarted collector keeps its collection's scales
+            folder.mkdir(parents=True, exist_ok=True)
+            save(scales_file, money_scales(run, config)['scales'])
+            log(run, event='money_scales', collection=f'c{j}', scales=load(scales_file))
+        command += ['--money-scales', str(scales_file), '--full-money-share', str(money.get('full_money_share', 0.1))]
+    if config.get('ranked_maps'):  # 15 Dec, user: the whole ranked 1v1 pool (play_vs_hard_ai RANKED_MAPS)
+        command += ['--ranked-maps']
     env = dict(os.environ, GENERALS_INFERENCE_KEY=state['key'])
     with open(run/f'c{j}.log', 'a') as out:
         process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT,
                                    creationflags=subprocess.CREATE_NO_WINDOW)
     disable_power_throttling(int(process._handle))
+    (folder/'collector.pid').write_text(str(process.pid))  # the serve phase stops it if its drain hangs
     log(run, event='collect', collection=f'c{j}', checkpoint=f'u{j}', pid=process.pid,
         games_at_once=(run/'parallel.txt').read_text().strip())
     return process.pid
 
 
+def critic_retrain(run, config, j):
+    """critic.json's 'retrain' (rl_critic_learned.retrain: uJ's carries u(J+1)'s settings), or None: the settings and
+    the excluded match keys."""
+    spec = config.get('critic_retrain')
+    if not spec:
+        return None
+    exclude = sorted(load(folder/'post.json')['match_key'] for name in spec.get('exclude_collections', [])
+                     for folder in (run/name/'games').glob('*') if (folder/'post.json').exists())
+    return dict({k: v for k, v in spec.items() if k != 'exclude_collections'}, exclude=exclude)
+
+
+def drain_timeout(run, config, folder):
+    """A drain past drain_minutes (default 45: the 25-minute game limit plus its export) has hung: stop the collector's
+    process tree and mark the collection DONE. 14 Dec: c30's collector stopped logging 10 minutes into its drain
+    (games lost their inference servers) and never finished; the loop waited on it."""
+    drain, pid_file = folder/'DRAIN', folder/'collector.pid'
+    if not drain.exists() or time.time()-drain.stat().st_mtime < config.get('drain_minutes', 45)*60:
+        return
+    pid = int(pid_file.read_text()) if pid_file.exists() else None
+    if pid and alive(pid):
+        subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True)
+    if not pid:
+        return  # unknown process: keep waiting rather than mark a running collection DONE
+    (folder/'DONE').touch()
+    log(run, event='drain_timeout', collection=folder.name, pid=pid)
+
+
+def money_scales(run, config):
+    """RUN/money.json {scales: {faction: scale}, stepped: [collections judged]}, made from the config's start."""
+    from play_vs_hard_ai import FACTIONS
+    state = load(run/'money.json')
+    if not state:
+        start = config['money_curriculum'].get('start', {})
+        state = dict(scales={f: float(start.get(f[7:], start.get(f, 1.0))) for f in FACTIONS}, stepped=[])
+        save(run/'money.json', state)
+    return state
+
+
+def money_step(run, config, collection):
+    """At each build: each general below full money whose games at its current scale (not the full-money benchmark
+    draws), pooled over every curriculum collection, won more than threshold of >= min_games decided ones steps up by
+    step (at most 1). A step changes the scale, so the games before it stop counting. Pooled, not per collection: a
+    build can come minutes into a collection (15 Dec: u36 judged c35 11 minutes in, 2-11 games a general).
+    collection: the one playing (logged only)."""
+    spec = config['money_curriculum']
+    state = money_scales(run, config)
+    by = {}
+    for folder in collections(run):
+        if not (folder/'money-scales.json').exists():
+            continue
+        for r in load(folder/'results.json', []):
+            f, scale = r['game']['faction'], r['game'].get('money_scale', 1.0)
+            if scale == state['scales'][f] < 1 and r['verdict'] in ('win', 'loss', 'hunted'):
+                entry = by.setdefault(f, [0, 0])
+                entry[0] += r['verdict'] == 'win'
+                entry[1] += 1
+    steps = {}
+    for f, (wins, n) in by.items():
+        if n >= spec.get('min_games', 40) and wins/n > spec.get('threshold', 0.5):
+            state['scales'][f] = min(1.0, round(state['scales'][f]+spec.get('step', 0.1), 2))
+            steps[f[7:]] = [wins, n, state['scales'][f]]
+    state['stepped'].append(collection.name)  # a record of the judgements only
+    save(run/'money.json', state)
+    log(run, event='money_step', collection=collection.name, steps=steps,
+        eased={f[7:]: v for f, v in sorted(by.items())})
+
+
+def matchup_weights(run, config, j):
+    """{faction: weight} for collection cJ (config matchup_weighting 'pfsp')."""
+    from play_vs_hard_ai import FACTIONS
+    score, games = {}, {}
+    for collection in [c for c in collections(run) if int(c.name[1:]) < j][-config['pfsp_window']:]:
+        for r in load(collection/'results.json', []):
+            f = r['game']['faction']
+            games[f] = games.get(f, 0)+1
+            score[f] = score.get(f, 0)+{'win': 1.0, 'time limit': 0.5}.get(r['verdict'], 0.0)
+    p = {f: score[f]/games[f] if games.get(f, 0) >= 10 else 0.5 for f in FACTIONS}
+    return {f: round(max((1-p[f])**config['pfsp_power'], config['pfsp_floor']), 4) for f in FACTIONS}
+
+
+def balanced(results):
+    """(the mean of the per-general win rates over decided games (win, loss, hunted), {general: [wins, decided]})."""
+    by = {}
+    for r in results:
+        if r['verdict'] in ('win', 'loss', 'hunted'):
+            entry = by.setdefault(r['game']['faction'][7:], [0, 0])
+            entry[0] += r['verdict'] == 'win'
+            entry[1] += 1
+    rate = round(sum(w/n for w, n in by.values())/len(by), 3) if by else None
+    return rate, dict(sorted(by.items()))
+
+
 def tally(folder):
-    results = load(folder/'results.json', [])
+    # The money curriculum's eased games are left out: the benchmark is the full-money games.
+    results = [r for r in load(folder/'results.json', []) if r['game'].get('money_scale', 1.0) == 1.0]
     count = {}
     for r in results:
         count[r['verdict']] = count.get(r['verdict'], 0)+1
-    return dict(games=len(results), **count)
+    full = {}
+    if any(r.get('hunt_rule') for r in results):  # the dozer curriculum: its full games are the honest win rate
+        for r in results:
+            if not r.get('hunt_rule'):
+                full[r['verdict']] = full.get(r['verdict'], 0)+1
+    rate, by = balanced(results)
+    return dict(games=len(results), **count, **({'full': full} if full else {}), balanced_win=rate, by_general=by,
+                habits=habits(results))
+
+
+def habits(results):
+    """The dozer curriculum's watch list (user, 11 Dec): games keeping the CC past minute 1, rebuilding one before
+    minute 10, and the most dozers alive at once."""
+    sides = [next(iter(r['side_stats'].values())) for r in results if r.get('side_stats')]
+    most = {}
+    for s in sides:
+        most[str(min(s['max_dozers'], 3))] = most.get(str(min(s['max_dozers'], 3)), 0)+1
+    return dict(cc_kept=sum((s.get('no_cc_from_min') or 99) > 1 for s in sides),
+                cc_rebuilt_early=sum((s.get('cc_rebuilt_from_min') or 99) < 10 for s in sides),
+                max_dozers=dict(sorted(most.items())), **dozer_survival(results))
+
+
+def dozer_survival(results):
+    """Leading indicators (user, 11 Dec: RL should find dozer safety before the win rate shows it): the share of
+    games with a dozer lost by minute 5 / 10 and with 2+ dozers alive at minute 5 / 10. A hunted game counts as 0
+    dozers from its end on; any other game that ended before the minute is left out."""
+    out = {}
+    for minute in (5, 10):
+        frame, lost, two, n = minute*3600, 0, 0, 0
+        for r in results:
+            s = next(iter((r.get('side_stats') or {}).values()), None)
+            if not s or not s.get('dozer_timeline'):
+                continue
+            if r['minutes'] < minute and r['outcome'] != 'hunted':
+                continue
+            timeline = [(f, alive) for f, alive in s['dozer_timeline'] if f <= frame]
+            alive = 0 if r['minutes'] < minute else (timeline[-1][1] if timeline else 0)
+            n += 1
+            lost += any(b < a for (_, a), (_, b) in zip(timeline, timeline[1:])) or alive == 0
+            two += alive >= 2
+        out[f'dozer_lost_by_{minute}'] = round(lost/n, 3) if n else None
+        out[f'two_dozers_at_{minute}'] = round(two/n, 3) if n else None
+    return out
 
 
 def collections(run):
@@ -334,32 +547,69 @@ def collections(run):
     return sorted((p for p in run.glob('c[0-9]*') if p.is_dir() and p.name[1:].isdigit()), key=lambda p: int(p.name[1:]))
 
 
-def exported_games(run, used):
-    """Every exported game not used by an update yet: (collection folder, game folder, post)."""
-    out = []
+_FEATURE_KEY = []
+
+
+def feature_key():
+    """The legality key (event_store.feature_identity) of the code as it stands: an update's games must all carry it."""
+    if not _FEATURE_KEY:
+        import event_store
+        from generals_policy import NeuralPolicy
+        _FEATURE_KEY.append(event_store.feature_identity(NeuralPolicy(load(BASE/'human.json')['config'], parameters=False)))
+    return _FEATURE_KEY[0]
+
+
+def exported_games(run, used, mismatched=None):
+    """Every exported game not used by an update yet: (collection folder, game folder, post). A game exported by other
+    feature code (another legality key) is left out, into `mismatched` if given: one update mixing keys fails on the
+    learner (14 Dec: u31, a side experiment's edit to NeuralPolicy._actor_mask mid-collection)."""
+    out, key = [], feature_key()
     for collection in collections(run):
         if not collection.is_dir():
             continue
         for folder in sorted((collection/'games').glob('*')) if (collection/'games').exists() else []:
             post = load(folder/'post.json')
             if post and 'match_key' in post and post['match_key'] not in used:
+                manifest = load(collection/'shards'/Path(post['manifest']).name)
+                if manifest['entries'][0]['index']['legality_key'] != key:
+                    if mismatched is not None:
+                        mismatched.append(post['match_key'])
+                    continue
                 out.append((collection, folder, post))
     return out
 
 
-def build_update(run, config, j):
-    """updates/uJ: rl.json (dataset entries), advantages.json, settings.json, shards.txt, summary.json."""
+def dozer_shaping(stats, weight):
+    """[[frame, amount], ...] in value units (2p-1, as RowWeights' values): the potential weight x [dozers >= 2]
+    changes where our live dozer count crosses 2 <-> 1 (game_stats dozer_timeline)."""
+    events, before = [], None
+    for frame, count in stats.get('dozer_timeline', []) if weight else ():
+        now = count >= 2
+        if before is not None and now != before:
+            events.append([int(frame), round(2*weight*(1 if now else -1), 6)])
+        before = now
+    return events
+
+
+def build_update(run, config, j, carry=()):
+    """updates/uJ: rl.json (dataset entries), advantages.json, settings.json, shards.txt, summary.json. carry: match
+    keys of a build whose critic was rejected (same policy): built again with the new games."""
     import gzip
     import rl_critic
     from generals_policy import NeuralPolicy
-    used = set(load(run/'used.json', []))
+    used = set(load(run/'used.json', [])) - set(carry)
     learned = config.get('critic') == 'learned'
     if not learned:
         # Refit the hand critic on the last critic_window collections (values for this update's games come from it).
         sources = [ROOT/g for g in config['critic_games']] + [c for c in collections(run) if (c/'results.json').exists()]
         rl_critic.fit(rl_critic.CRITIC, sources[-config['critic_window']:], ai_only=True)
         critic = load(rl_critic.CRITIC)
-    games = exported_games(run, used)
+    mismatched = []
+    games = exported_games(run, used, mismatched)
+    if mismatched:  # never trainable with this code: marked used so they stop counting as ready
+        used |= set(mismatched)
+        save(run/'used.json', sorted(used))
+        log(run, event='excluded', reason='feature key differs from the current code', games=len(mismatched))
     identity = NeuralPolicy(load(BASE/'human.json')['config'], parameters=False).encoder.identity
     china = list(identity.player_identity('FactionChina'))
     entries, advantages, shards, rows, critic_games, critic_files = [], {}, [], [], [], []
@@ -374,25 +624,30 @@ def build_update(run, config, j):
         entries.append(dict(entry, split='train', apm_input=float(config['apm']),
                             ratings={str(ours): rated(config['rating']), str(post['ai_player']): rated(config['opponent_rating'])},
                             faction_identities=[china, list(identity.player_identity(game['faction']))]))
-        reward = 0.0 if summary['truncated'] else float(summary['rewards'][str(ours)])
+        hunted = summary.get('ended') == 'hunted'  # the dozer curriculum's early end: a loss
+        truncated = summary['truncated'] and not hunted
+        reward = -1.0 if hunted else 0.0 if truncated else float(summary['rewards'][str(ours)])
+        shaping = dozer_shaping(summary['side_stats'][str(ours)], config.get('dozer_shaping', 0.0))
         if not learned:
             stats = json.load(gzip.open(collection/'stats'/f'{folder.name}.json.gz'))
             values = rl_critic.series(stats, ours-1, critic)
-            if summary['truncated'] and config['time_limit_reward'] == 'critic':
+            if truncated and config['time_limit_reward'] == 'critic':
                 reward = float(2*values[-1][1]-1)
             advantages[post['match_key']] = {str(ours): dict(reward=reward, frames=[f for f, _ in values],
-                                                              values=[p for _, p in values])}
+                                                              values=[p for _, p in values], shaping=shaping)}
         else:
             if 'critic_snapshots' not in post:
                 raise SystemExit(f'{collection.name}/{folder.name}: no critic snapshots (collector without --critic-snapshots)')
             name = f'{collection.name}~{folder.name}.jsonl.gz'
             critic_files.append((collection/'critic'/post['critic_snapshots'], name))
             critic_games.append(dict(match_key=post['match_key'], file=name, ours=ours, ai=post['ai_player'],
-                                     minutes=post['critic_minutes'],
-                                     reward=None if summary['truncated'] else reward))
+                                     minutes=post['critic_minutes'], general=game['faction'][7:],
+                                     money_scale=game.get('money_scale', 1.0),
+                                     reward=None if truncated else reward, shaping=shaping))
         rows.append(dict(game=f'{collection.name}/{folder.name}', match_key=post['match_key'],
                          faction=game['faction'][7:], reward=round(float(reward), 3),
-                         truncated=summary['truncated'], minutes=round(summary['frame']/3600, 2), rows=post['rows']))
+                         truncated=truncated, hunted=hunted, shaping=round(sum(a for _, a in shaping), 3),
+                         minutes=round(summary['frame']/3600, 2), rows=post['rows']))
     out = run/'updates'/f'u{j}'
     out.mkdir(parents=True, exist_ok=True)
     save(out/'rl.json', entries)
@@ -402,17 +657,20 @@ def build_update(run, config, j):
         save(out/'critic.json', dict(games=critic_games, init='ckpt/u0/weights.npz', window=config['critic_window'],
                                      min_games=config['critic_min_games'], workers=config['critic_workers'],
                                      train=config['critic_train'], gae_lambda=config['gae_lambda'],
-                                     max_minute_advantage=config['max_minute_advantage']))
+                                     max_minute_advantage=config['max_minute_advantage'],
+                                     critic_interval_ms=config.get('critic_interval_ms', 10000),
+                                     retrain=critic_retrain(run, config, j)))
         (out/'critic-files.txt').write_text('\n'.join(f'{path}\t{name}' for path, name in critic_files))
     save(out/'settings.json', dict(init=f'ckpt/u{j-1}/weights.npz', seed=j,
                                    **{k: config[k] for k in ('lr', 'epochs', 'human_per_game', 'human_weight', 'lanes',
                                                              'unroll', 'reader_processes', 'max_gpu_mib',
                                                              'gae_lambda', 'weighting', 'awr_beta', 'awr_max',
-                                                             'kl_weight')}))
+                                                             'kl_weight', 'kl_reference', 'ppo_clip', 'ppo_dual')}))
     (out/'shards.txt').write_text('\n'.join(shards))
     wins = sum(r['reward'] > 0 for r in rows)
     summary = dict(update=f'u{j}', games=len(rows), wins=wins, win_rate=round(wins/max(1, len(rows)), 3),
-                   time_limits=sum(r['truncated'] for r in rows), rows=sum(r['rows'] for r in rows),
+                   time_limits=sum(r['truncated'] for r in rows), hunted=sum(r['hunted'] for r in rows),
+                   rows=sum(r['rows'] for r in rows),
                    mean_minutes=round(sum(r['minutes'] for r in rows)/max(1, len(rows)), 2),
                    collections=sorted({r['game'].split('/')[0] for r in rows}))
     # Win lengths (user, 8 Dec: does it learn only to rush?): our wins by game length, and the win rate per band.
@@ -431,6 +689,20 @@ def build_update(run, config, j):
             raise SystemExit(f'u{j}: critic biased against our play at minutes {biased} (mean advantage); not trained')
     save(run/'used.json', sorted(used | {r['match_key'] for r in rows}))
     return summary
+
+
+def prune(folder):
+    """A finished collection's disposables (~38 of ~45 GB per 300 games; C: filled on 11 Dec): its game profiles
+    and runtime (copies of the game), post-job profiles a failed job left, and each game's raw live-export bins
+    (already in critic/ and shards/, and reproducible from the kept replay). Keeps replays, summaries, critic
+    snapshots, shards, results and logs. Only after the collector is DONE (no post job running)."""
+    if not (folder/'DONE').exists() or (folder/'PRUNED').exists():
+        return
+    for path in [*folder.glob('profile-*'), folder/'runtime', folder/'post-profiles']:
+        shutil.rmtree(path, ignore_errors=True)
+    for path in folder.glob('games/*/episode.rep.*.bin'):
+        path.unlink()
+    (folder/'PRUNED').touch()
 
 
 def upload_update(run, j):
@@ -453,20 +725,26 @@ def upload_update(run, j):
 
 
 def train(run, j):
-    """Start the learner there (unless running or done) and wait for DONE; FAILED raises."""
+    """Start the learner there (unless running or done) and wait for DONE (True) or CRITIC_REJECTED (False: its
+    critic lost the gate, no training); FAILED raises."""
     status = ssh(run, f"""cd ~/rl/updates/u{j}; if [ -f DONE ]; then echo DONE; elif [ -f FAILED ]; then echo FAILED;
+elif [ -f CRITIC_REJECTED ]; then echo REJECTED;
 elif pgrep -f 'rl_learner.py u{j}$' >/dev/null; then echo RUNNING; else echo NONE; fi""").strip()
     if status == 'NONE':
         ssh(run, f'cd ~/rl && nohup .venv/bin/python -B code/rl_learner.py u{j} > updates/u{j}.out 2>&1 &')
         log(run, event='train', update=f'u{j}')
-    while status not in ('DONE', 'FAILED'):
+    while status not in ('DONE', 'FAILED', 'REJECTED'):
         time.sleep(60)
-        status = ssh(run, f'cd ~/rl/updates/u{j}; [ -f DONE ] && echo DONE || {{ [ -f FAILED ] && echo FAILED || echo WAIT; }}',
+        status = ssh(run, f'cd ~/rl/updates/u{j}; [ -f DONE ] && echo DONE || {{ [ -f FAILED ] && echo FAILED || '
+                          f'{{ [ -f CRITIC_REJECTED ] && echo REJECTED || echo WAIT; }}; }}',
                      check=False).strip().splitlines()[-1:] or ['WAIT']
         status = status[0]
+    if status == 'REJECTED':
+        return False
     if status == 'FAILED':
         raise SystemExit(ssh(run, f'tail -30 ~/rl/updates/u{j}/FAILED; tail -20 ~/rl/updates/u{j}/critic.log; '
                                   f'tail -20 ~/rl/updates/u{j}/train.log', check=False))
+    return True
 
 
 def fetch(run, j):
@@ -499,6 +777,7 @@ def loop(run):
                 old = run/f'c{j-2}'
                 while j >= 2 and old.exists() and not (old/'DONE').exists():
                     log(run, event='waiting', on=old.name)
+                    drain_timeout(run, config, old)
                     time.sleep(60)
                 start_servers(run, config, state, j)
                 state.update(phase='collect', started=time.time(), pid=None)
@@ -508,8 +787,13 @@ def loop(run):
                 if not (run/f'c{j}'/'DONE').exists() and not alive(state.get('pid')):
                     state['pid'] = start_collector(run, config, state, j)
                     save(run/'state.json', state)
+                checks = 0
                 while True:
                     tunnel.ensure()
+                    if checks % 10 == 0 and not servers_up(run, config, j):
+                        log(run, event='servers_down', checkpoint=f'u{j}')
+                        start_servers(run, config, state, j)
+                    checks += 1
                     ready = len(exported_games(run, set(load(run/'used.json', []))))
                     if time.time()-state['started'] >= config['collect_minutes']*60 and ready >= config['min_games']:
                         break
@@ -520,20 +804,42 @@ def loop(run):
                     time.sleep(60)
                 config = load(run/'config.json')  # learner settings may change between updates
                 playing = tally(run/f'c{j}')
-                played = playing.get('win', 0)+playing.get('loss', 0)
-                if j >= 1 and played >= 60 and playing.get('win', 0)/played < config['stop_win_rate']:
+                played = playing.get('win', 0)+playing.get('loss', 0)+playing.get('hunted', 0)  # hunted: lost
+                if config.get('end_on_hunt') and config.get('stop_on_cc_kept', True) and playing['games'] >= 60 and playing['habits']['cc_kept'] > .1*playing['games']:
+                    (run/f'c{j}'/'DRAIN').touch()
+                    log(run, event='stopped', note=f'u{j} keeps its Command Center: {playing}; c{j} drains')
+                    return
+                # Weighted matchups skew the raw rate towards the hard generals: judge the balanced one.
+                rate = playing['balanced_win'] if config.get('matchup_weighting') else playing.get('win', 0)/max(played, 1)
+                if j >= 1 and played >= 60 and rate < config['stop_win_rate']:
                     (run/f'c{j}'/'DRAIN').touch()
                     log(run, event='stopped', note=f'u{j} collapsed: {playing}; c{j} drains')
                     return
-                summary = build_update(run, config, j+1)
+                if config.get('money_curriculum'):
+                    money_step(run, config, run/f'c{j}')
+                summary = build_update(run, config, j+1, state.get('carry', ()))
                 log(run, event='built', **summary, playing=tally(run/f'c{j}'))
                 upload_update(run, j+1)
                 state['phase'] = 'train'
                 save(run/'state.json', state)
             if state['phase'] == 'train':
                 started = time.time()
-                train(run, j+1)
+                if not train(run, j+1):
+                    # 17 Dec (user): never an update on a stale critic. Its retry runs on the GPU now (held out: this
+                    # build's games); uJ keeps playing until min_games more, then u(J+1) is built again with them.
+                    scp(run, f'REMOTE:/root/rl/updates/u{j+1}/critic-summary.json',
+                        str(run/'updates'/f'u{j+1}'/'critic-summary.json'))
+                    carry = sorted(set(state.get('carry', ())) |
+                                   {r['match_key'] for r in load(run/'updates'/f'u{j+1}'/'summary.json')['games_list']})
+                    log(run, event='critic_rejected', update=f'u{j+1}', carry=len(carry),
+                        **load(run/'updates'/f'u{j+1}'/'critic-summary.json'))
+                    state.update(phase='collect', started=time.time(), carry=carry)
+                    save(run/'state.json', state)
+                    continue
                 result = fetch(run, j+1)
+                # The previous update's intermediates (~6 GB: shards, data links, epoch checkpoints) on the learner;
+                # its ckpt/, logs and result stay. The 150 GB learner disk filled at u22 (12 Dec).
+                ssh(run, f'cd ~/rl/updates && rm -rf u{j}/run u{j}/shards u{j}/data u{j}/weights.json', check=False)
                 log(run, event='updated', seconds=round(time.time()-started), **result)
                 critic_summary = load(run/'updates'/f'u{j+1}'/'critic-summary.json')
                 if critic_summary:
@@ -547,7 +853,10 @@ def loop(run):
                     return
                 (run/f'c{j}'/'DRAIN').touch()
                 log(run, event='drain', collection=f'c{j}', result=tally(run/f'c{j}'))
+                for done in sorted(run.glob('c*/DONE')):
+                    prune(done.parent)
                 state = dict(state, j=j+1, phase='serve')
+                state.pop('carry', None)
                 save(run/'state.json', state)
                 if (run/'STOP_LOOP').exists():
                     log(run, event='stopped', note='c{} drains; next run resumes at serve u{}'.format(j, j+1))

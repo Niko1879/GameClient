@@ -31,8 +31,13 @@ def main(update):
     python = str(HOME/'.venv/bin/python')
     if (u/'critic.json').exists():  # before the learner: the critic's fine-tune and scoring have the GPU alone
         with (u/'critic.log').open('a') as log:
-            subprocess.run([python, '-B', str(HOME/'code/rl_critic_learned.py'), update], check=True, env=env,
-                           cwd=HOME/'code', stdout=log, stderr=subprocess.STDOUT)
+            code = subprocess.run([python, '-B', str(HOME/'code/rl_critic_learned.py'), update], env=env,
+                                  cwd=HOME/'code', stdout=log, stderr=subprocess.STDOUT).returncode
+        if code == 3:  # the retrained critic lost its gate: no update on a stale critic (rl_critic_learned.reject)
+            (u/'CRITIC_REJECTED').touch()
+            return False
+        if code:
+            raise subprocess.CalledProcessError(code, 'rl_critic_learned.py')
     data = u/'data'
     data.mkdir(parents=True, exist_ok=True)
     human = json.loads((HOME/'human.json').read_text())
@@ -59,9 +64,14 @@ def main(update):
     (u/'weights.json').write_text(json.dumps({'human_weight': settings['human_weight'],
                                               'gae_lambda': settings['gae_lambda'], 'weighting': settings['weighting'],
                                               'awr_beta': settings['awr_beta'], 'awr_max': settings['awr_max'],
-                                              # KL to the run's start policy on the game rows (RowWeights)
+                                              # KL to the anchor policy on the game rows (RowWeights): the run's
+                                              # start, or a later checkpoint (settings kl_reference, 15 Dec)
                                               'kl_weight': settings['kl_weight'],
-                                              'kl_reference': str(HOME/'ckpt/u0/weights.npz'),
+                                              'kl_reference': str(HOME/settings.get('kl_reference', 'ckpt/u0/weights.npz')),
+                                              # PPO's behaviour policy: the checkpoint that played these games
+                                              'ppo_old': str(HOME/settings['init']),
+                                              'ppo_clip': settings.get('ppo_clip', 0.2),
+                                              'ppo_dual': settings.get('ppo_dual', 3.0),
                                               'games': advantages}))
     command = [python, '-B', str(HOME/'code/train_events.py'), 'train',
                '--dataset', str(data/'dataset.json'), '--output', str(u/'run'), '--init', str(HOME/settings['init']),
@@ -92,14 +102,21 @@ def main(update):
                   validation_nll=round(last['validation']['mean_nll'], 4),
                   validation_accuracy=round(last['validation']['decision_accuracy'], 4))
     (u/'result.json').write_text(json.dumps(result, default=str))
+    if json.loads((u/'critic.json').read_text()).get('retrain') if (u/'critic.json').exists() else False:
+        # The next update's sliding-window critic, on the GPU while its games are collected (rl_critic_learned.retrain).
+        following = f'u{int(update[1:])+1}'
+        with (HOME/'critic'/f'{following}.prepare.log').open('a') as log:
+            subprocess.Popen([python, '-B', str(HOME/'code/rl_critic_learned.py'), following, '--prepare'], env=env,
+                             cwd=HOME/'code', stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     print(json.dumps(result, default=str))
+    return True
 
 
 if __name__ == '__main__':
     done = HOME/'updates'/sys.argv[1]
     try:
-        main(sys.argv[1])
-        (done/'DONE').touch()
+        if main(sys.argv[1]):
+            (done/'DONE').touch()
     except BaseException:
         (done/'FAILED').write_text(traceback.format_exc())
         raise

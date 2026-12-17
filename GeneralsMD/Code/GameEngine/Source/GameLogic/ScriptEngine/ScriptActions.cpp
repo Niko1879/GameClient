@@ -29,6 +29,8 @@
 
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
+#include <cstdlib>
+
 #include "Common/AudioAffect.h"
 #include "Common/AudioHandleSpecialValues.h"
 #include "Common/FramePacer.h"
@@ -4082,6 +4084,23 @@ void ScriptActions::doSetMoney(const AsciiString& playerName, Int money)
 //-------------------------------------------------------------------------------------------------
 /** doGiveMoney */
 //-------------------------------------------------------------------------------------------------
+// RL curriculum (14 Dec 2026): GENERALS_AI_MONEY_SCALE (>= 0, read once per process; unset = 1, retail behaviour)
+// scales the positive amounts of the script action "give/take player's money", i.e. a script AI's cash bonuses
+// (the Advanced AI's). Withdrawals (an AI paying for an upgrade) are untouched. One engine process plays one game,
+// so the collector sets it per game from the AI general's scale.
+static Real aiMoneyScale()
+{
+	static Real scale = -1.0f;
+	if (scale < 0.0f)
+	{
+		const char* text = std::getenv("GENERALS_AI_MONEY_SCALE");
+		scale = text ? (Real)std::atof(text) : 1.0f;
+		if (!(scale >= 0.0f))
+			scale = 0.0f;
+	}
+	return scale;
+}
+
 void ScriptActions::doGiveMoney(const AsciiString& playerName, Int money)
 {
 	Player* player = TheScriptEngine->getPlayerFromAsciiString(playerName);
@@ -4097,7 +4116,13 @@ void ScriptActions::doGiveMoney(const AsciiString& playerName, Int money)
 	if (money < 0)
 		m->withdraw(-money);
 	else
-		m->deposit(money);
+	{
+		const Real scale = aiMoneyScale();
+		if (scale == 1.0f)
+			m->deposit(money);  // unset: exactly as before
+		else if (const UnsignedInt amount = (UnsignedInt)(money*scale + 0.5f))
+			m->deposit(amount);
+	}
 }
 
 //-------------------------------------------------------------------------------------------------

@@ -25,7 +25,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'scripts'))
 WORK = ROOT/'.cache/value-metrics'
 STATS = WORK/'stats'
-BUILD = ROOT/'build/win32-vcpkg/GeneralsMD/Release/GeneralsOnlineZH.exe'
+# GENERALS_STATS_BUILD: another build under test (a new engine's qualification batch, its own output folder).
+BUILD = Path(os.environ.get('GENERALS_STATS_BUILD', ROOT/'build/win32-vcpkg/GeneralsMD/Release/GeneralsOnlineZH.exe'))
 EXE = 'engine-stats.exe'
 
 

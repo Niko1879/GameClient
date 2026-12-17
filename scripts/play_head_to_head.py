@@ -32,7 +32,34 @@ import run_prepared_training as runner
 MAPS = {'[RANK] TD NoBugsCars ZH v1': 'ed468fe5a5cb4e2145fa0b37bc5d2a1d4eec58b55fba58395deebe9f17dbd083',
         'Tournament Desert': 'db429b884bc593971feb9d545ada1f1d0aea114f2262b052fe46d81f9f034d01',
         # The top-10k training set's commonest map (10.6% of its matches; the TD maps are 3.5%).
-        '[RANK] Vendetta ZH v1': 'bb57fdd9ae1a876d3a1296690ae452dadc35b76b8dd4f741ca1bf2231dda5ab4'}
+        '[RANK] Vendetta ZH v1': 'bb57fdd9ae1a876d3a1296690ae452dadc35b76b8dd4f741ca1bf2231dda5ab4',
+        # The ranked 1v1 pool (15 Dec, user: random draws from the whole pool, not Tournament Desert): every 2-start
+        # [RANK] map of replay-runtime/profile/Maps (Muddy Madness and Wastelands Dust have 8 starts).
+        '[RANK] AKAs Magic ZH v1': 'f395eabdb91b49a4a67393aef70e8b57f3b86030c9a58ee552089a1b38917a7e',
+        '[RANK] Arctic Arena ZH v1': '2eb85558096903966136455360519e0a471cc92969c16d64183f37a6eb905235',
+        '[RANK] Arctic Lagoon ZH v2': 'd5b03d5b1e181a48683b6b0fced4c9b4933aa43bab7042cefcce8cd16b73c28b',
+        '[RANK] Barren Badlands Balanced ZH v2': 'f01daf622b9ecba68e2971cbf64915edb643b34483b44cf1fce13549f6bcab09',
+        '[RANK] Battle Plan ZH v1': '89c251dcba4896519fc32eef23c33ef75de98511bf77b6078f52983ed00de559',
+        '[RANK] Black Hell ZH v1': '7a577ce06b3b09b82865d24103b0a9aed1efb8a83e6d150dfd0eb7852363160f',
+        '[RANK] Blossoming Valley ZH v1': '136a7ef90c87da6e286e8f8c60e7f6e9cddbe69a81fb0d6cf26efe13c85ffba3',
+        '[RANK] Blue Hole ZH v1': 'ce59a2d05499a71e3cc6cf8e55f0134d66cc348b76a6304d9c95184e23866fb2',
+        '[RANK] Canyon of the Dead ZH v2': '6b4c5940fc74ff154ad3793b0494409250dd2fa6c281d9a53b7a4cf42013ea2f',
+        '[RANK] Dammed Scorpion ZH v1': '4682a3a5cdf648129aa2558f5081b989452902470a8640fd5f2b92ee30c59deb',
+        '[RANK] Desolated District ZH v1': '78c3ae8a91745bac44749d9350229acbb6eb551ac4e0da8194043ced3571ebe8',
+        '[RANK] Drallim Desert ZH v2': 'ad63ae1581a28ec35f9f807918c5ed5c31c0c082c4021d101dfbb7b3baa12cca',
+        '[RANK] Egyptian Oasis ZH v1': '5652f588cabe1c49df48695508823d9d69a36e23273702bbfcab51b834636c78',
+        '[RANK] Farmlands of the Fallen ZH v1': '729308f4a77a06523039afbd1674e18b8258f2e1997454a70e42d159f6d4545b',
+        '[RANK] Hanamura Temple ZH v1': '203157c811528ecbfa35654af9fbc5ce5ff0aa2a882be4add53a5d96e6f91169',
+        '[RANK] Imminent Victory ZH v2': 'fcc13e1132044aafa606973bc901e7a72cae17466af54d379d37ecac1ffa29d7',
+        '[RANK] Liquid Gold ZH v2': '5528436940ac4673b45473c4bcdcbba31054af09d4ddf097175f09d54cea1e19',
+        '[RANK] Mountain Mayhem v2': 'da1c50f2466491185504a153c8899c2ba7d65d94f8e9980a84798981c2666ef0',
+        '[RANK] Natural Threats ZH v4': 'c3c1eb638f00acbb3d7c72af567288802b586d18a1122383acd33a535c13076f',
+        '[RANK] Sakura Forest II ZH v1': 'd1643108553d93eb5ec4b2b18a33ae8a982bba5f4e502095d7feac210aa0fede',
+        '[RANK] Sand Scorpion': '19de5251fcc5c0d43532e462281b13c3ece302e8c4e9e360bc3b6ea59431964e',
+        '[RANK] Snowy Drought ZH v5': '56e57f666291ece7ef16c6110329d4e8016dbcf3e6d6c7473e507212beb2e1cf',
+        '[RANK] Sovereignty ZH v1': 'e0be856bb23ab941889896cb7c89ddb211554c711112c936385b1eefe22ee13c',
+        '[RANK] ZH Carrier is Over v2': '4961257f40d2bd6b9a2fdb11bc4a032e75f2ec39a62ff39f2c9999703dc6d5c7',
+}
 DEFAULT_MAPS = ('[RANK] TD NoBugsCars ZH v1', 'Tournament Desert')
 START_RAM, STOP_RAM = 3*1024**3, 1024**3
 FPS = 60
