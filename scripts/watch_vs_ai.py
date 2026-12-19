@@ -1,13 +1,17 @@
 """Watch a play_vs_hard_ai run's replays (the benchmark or an RL collection) in a window.
 
 The replays play back only on the engine and AI files that recorded them, so this builds replay-watch/vs-ai: a
-runtime (the run's engine, its SkirmishScripts.scb and --mod INI overrides, checked against the run's meta.json)
+runtime (the engine that played the games, its SkirmishScripts.scb and --mod INI overrides, checked against the run's
+meta.json; 19 Dec: with binary observations, every RL collection, play_vs_hard_ai plays on its stats engine, not the
+pinned one: the pinned engine greyed the replays out and desynced them)
 and a private profile whose Replays/ holds every finished game, named so the in-game list sorts losses first and
 shortest first: "L 08m GLAToxinGeneral m1 a1 s0" (W/L/T result, minutes, AI general, map, our side, seed).
+Only games at one AI money scale (--money-scale, default full money) are listed: the engine reads the scale from
+GENERALS_AI_MONEY_SCALE at start, so one session plays back one scale.
 Rerun with another run folder to replace them. Your own Generals profile is not used or changed.
 
   python -B scripts/watch_vs_ai.py .cache/vs-ai/v16-advanced-ai [--mod "advanced AI/community-patch-port"] [--no-launch]
-      [--windowed]
+      [--windowed] [--money-scale 1.0]
 """
 import argparse
 import json
@@ -31,6 +35,8 @@ def main():
     parser.add_argument('--mod', type=Path, default=ROOT/'advanced AI/community-patch-port',
                         help='The mod folder the run used (checked against meta.json; ignored for a run without one)')
     parser.add_argument('--no-launch', action='store_true')
+    parser.add_argument('--money-scale', type=float, default=1.0,
+                        help="List only games at this AI money scale (the session's GENERALS_AI_MONEY_SCALE)")
     parser.add_argument('--windowed', action='store_true', help='A 1600x900 window (default: full screen at the '
                                                                 'primary screen\'s resolution)')
     args = parser.parse_args()
@@ -46,6 +52,14 @@ def main():
     scripts = mod/'SkirmishScripts.scb' if overrides else ROOT/'SkirmishScripts.scb'
     if cycle.digest(scripts) != meta['scripts_sha256']:
         raise SystemExit(f'{scripts} differs from the run\'s scripts')
+    recorder = runner.ENGINE
+    if meta.get('observation_format', 'json') != 'json':  # play_vs_hard_ai's live engine is then its stats engine
+        candidates = [run/'runtime/engine-stats.exe', *sorted((ROOT/'.cache/engines').glob('*/*.exe')),
+                      ROOT/'build/win32-vcpkg/GeneralsMD/Release/GeneralsOnlineZH.exe',
+                      *sorted(ROOT.glob('.cache/rl-ai/*/c*/runtime/engine-stats.exe'))]
+        recorder = next((p for p in candidates if p.exists() and cycle.digest(p) == meta['stats_engine_sha256']), None)
+        if recorder is None:
+            raise SystemExit(f"No engine here matches the one that played the run ({meta['stats_engine_sha256'][:12]})")
     runtime, profile = WATCH/'runtime', WATCH/'profile'
     shutil.rmtree(runtime, ignore_errors=True)
     keep = lambda d, names: [n for n in names if n.lower().endswith(('.exe', '.log', '.dmp', '.tmp', '.jsonl'))
@@ -59,24 +73,33 @@ def main():
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.unlink(missing_ok=True)
         shutil.copyfile(path, destination)
+    engine = runtime/runner.ENGINE.name
+    if recorder != runner.ENGINE:
+        engine = runtime/'engine-watch.exe'
+        shutil.copy2(recorder, engine)
     results = json.loads((run/'results.json').read_text(encoding='utf-8'))
     isolation_profile(ROOT/'replay-runtime/gameplay-profile', profile, maps=sorted({r['game']['map'] for r in results}))
     replays = profile/'Replays'
     for old in replays.glob('*.rep'):
         old.unlink()
+    other_scales = 0
     for r in results:
         source = run/'games'/r['game']['name']/'episode.rep'
         if not source.exists():
+            continue
+        if r['game'].get('money_scale', 1.0) != args.money_scale:
+            other_scales += 1
             continue
         g = r['game']
         tag = g['name'].split('-')[-1]
         map_number = re.search(r'-m(\d+)-', g['name']).group(1)
         name = f"{r['verdict'][0].upper()} {r['minutes']:02.0f}m {g['faction'][7:]} m{map_number} a{g['side']} {tag}"
         shutil.copy2(source, replays/f'{name}.rep')
-    print(f'{len(list(replays.glob("*.rep")))} replays in {replays}')
+    print(f'{len(list(replays.glob("*.rep")))} replays in {replays} (engine {recorder.name}, money scale '
+          f'{args.money_scale}; {other_scales} at other scales left out)')
     if not args.no_launch:
         import os
-        env = dict(os.environ, GENERALS_AI_USER_DATA=str(profile))
+        env = dict(os.environ, GENERALS_AI_USER_DATA=str(profile), GENERALS_AI_MONEY_SCALE=str(args.money_scale))
         if args.windowed:
             size = ['-win', '-xres', '1600', '-yres', '900']
         else:
@@ -84,7 +107,7 @@ def main():
             user32 = ctypes.windll.user32
             user32.SetProcessDPIAware()  # the real pixel size, not a scaled one
             size = ['-xres', str(user32.GetSystemMetrics(0)), '-yres', str(user32.GetSystemMetrics(1))]
-        subprocess.Popen([str(runtime/runner.ENGINE.name), *size, '-quickstart', '-noshellmap'], cwd=runtime, env=env)
+        subprocess.Popen([str(engine), *size, '-quickstart', '-noshellmap'], cwd=runtime, env=env)
 
 
 if __name__ == '__main__':
