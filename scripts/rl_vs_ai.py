@@ -407,7 +407,9 @@ def critic_retrain(run, config, j):
         return None
     exclude = sorted(load(folder/'post.json')['match_key'] for name in spec.get('exclude_collections', [])
                      for folder in (run/name/'games').glob('*') if (folder/'post.json').exists())
-    return dict({k: v for k, v in spec.items() if k != 'exclude_collections'}, exclude=exclude)
+    # base None (19 Dec, user): fresh critics start from the current best, the KL anchor, unless 'init' is given.
+    fresh = {'init': config['kl_reference']} if spec.get('base') is None and 'init' not in spec else {}
+    return dict({k: v for k, v in spec.items() if k != 'exclude_collections'}, exclude=exclude, **fresh)
 
 
 def drain_timeout(run, config, folder):

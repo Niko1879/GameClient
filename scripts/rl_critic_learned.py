@@ -117,13 +117,13 @@ def retrain(home, j):
         # 17 Dec: after a retry the rebuilt update's games are all held out, so the next retrain had the very window
         # the current critic was trained on (u72: a seed's noise, rejected). No newer games: the current critic is as
         # fresh as it gets; it goes on, no retrain, no gate.
-        info = dict(start=previous.name, mode='carried', base=spec['base'], games=len(window), window=fingerprint,
+        info = dict(start=previous.name, mode='carried', base=spec.get('base'), games=len(window), window=fingerprint,
                     held=len(held), fine_tuned=False, adopted=False, note='same window as the current critic')
         shutil.copy2(previous, critic/f'u{j}.part.npz')
         os.replace(critic/f'u{j}.part.npz', target)
         info_path.write_text(json.dumps(info))
         return info
-    info = dict(start=previous.name, mode='retrain', base=spec['base'], games=len(window), window=fingerprint,
+    info = dict(start=previous.name, mode='retrain', base=spec.get('base'), init=spec.get('init'), games=len(window), window=fingerprint,
                 wins=sum(won(r) for r in window), updates=[min(r['update'] for r in window), max(r['update'] for r in window)] if window else None,
                 held=len(held), retry=held_path.exists(), fine_tuned=False, adopted=False)
     if len(held) < spec['min_held'] or len(window) < spec['min_games']:
@@ -135,7 +135,10 @@ def retrain(home, j):
         (run/'labels.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in window))
         settings = spec['train']
         command = [sys.executable, '-B', str(Path(__file__).resolve().parent/'critic_train.py'),
-                   '--init', str(home/previous_doc['init']), '--from', str(home/spec['base']), '--output', str(run),
+                   # 19 Dec (user): base None = a fresh critic: the current best's encoder and core (spec 'init',
+                   # rl_vs_ai.critic_retrain) and a new head, no earlier critic as the start.
+                   '--init', str(home/(spec.get('init') or previous_doc['init'])),
+                   *(['--from', str(home/spec['base'])] if spec.get('base') else []), '--output', str(run),
                    '--games', str(critic/'games'), '--labels', str(run/'labels.jsonl'), '--device', 'cuda',
                    '--passes', str(settings['passes']), '--trunk-lr', str(settings['trunk_lr']),
                    '--head-lr', str(settings['head_lr']), '--warmup', str(settings['warmup']),

@@ -37,14 +37,16 @@ BANDS = ('0-2', '2-5', '5-10', '10-15', '15+')
 
 
 def load_games(games_dir, labels_path):
-    """[(match_key, path, won {player_index: label})] for labelled games present on disk, sorted by key."""
+    """[(match_key, path, won {player_index: label}, ours)] for labelled games present on disk, sorted by key. ours:
+    the label's 'ours' (RL games: our policy's player) or None (human replays: either side)."""
     games = []
     with open(labels_path, encoding='utf-8') as stream:
         for line in stream:
             row = json.loads(line)
             path = Path(games_dir)/(row['replay_sha256']+'.jsonl.gz')
             if path.exists():
-                games.append((row['match_key'], str(path), {int(k): float(v) for k, v in row['won'].items()}))
+                games.append((row['match_key'], str(path), {int(k): float(v) for k, v in row['won'].items()},
+                              row.get('ours')))
     return sorted(games)
 
 
@@ -58,9 +60,11 @@ def fixed_frames(key, count):
 
 
 def pairs_of_game(state, game, frames_choice, rng):
-    """Encoded (ours, theirs, target, frame, key, frames to the last snapshot) per chosen snapshot; 'us' drawn at
-    random per snapshot."""
-    key, path, won = game
+    """Encoded (ours, theirs, target, frame, key, frames to the last snapshot) per chosen snapshot. 'us': the game's
+    ours when labelled (19 Dec: RL games vs the scripted AI are asymmetric and the critic is only asked about our
+    policy; a random side taught it the AI's chances on half the rows, so early on, when the sides look alike, it
+    hedged to ~50% against our ~64%), else drawn at random per snapshot (human replays: symmetric)."""
+    key, path, won, ours_player = game
     last = []
     def choose(frames):
         last.append(frames[-1] if frames else 0)
@@ -71,7 +75,7 @@ def pairs_of_game(state, game, frames_choice, rng):
         views = snapshots[frame]
         if set(views) != set(won):
             continue
-        us = rng.choice(sorted(views))
+        us = int(ours_player) if ours_player is not None else rng.choice(sorted(views))
         ours, theirs = cr.encode_pair(state['encoder'], terrain, homes, frame, views, us)
         result.append((ours, theirs, won[us], frame, key, last[0]-frame))
     return result
