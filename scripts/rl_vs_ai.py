@@ -183,7 +183,12 @@ def ssh(run, script, check=True, stdin=None):
 def scp(run, source, destination):
     host, port = ssh_base(run)
     remote = lambda path: str(path).replace('REMOTE:', f'root@{host}:')  # either side may be the GPU's
+    # Upload cap (config upload_kbit, Kbit/s, reread per transfer; 0 = none): 19 Dec, a slow home uplink was
+    # saturated for hours by each ~13 GB update, which made the user's own connection unusable.
+    limit = int(json.loads((run/'config.json').read_text(encoding='utf-8')).get('upload_kbit', 0) or 0)
+    uploading = str(destination).startswith('REMOTE:')
     command = ['scp', '-q', '-i', KEY, '-P', port, '-o', 'StrictHostKeyChecking=accept-new',
+               *(['-l', str(limit)] if limit and uploading else []),
                *[remote(s) for s in (source if isinstance(source, list) else [source])], remote(destination)]
     for attempt in range(5):  # a dropped connection (exit 255, 11 Dec) is retried, not the loop's end
         if subprocess.run(command).returncode == 0:
