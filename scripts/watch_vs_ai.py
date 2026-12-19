@@ -11,6 +11,7 @@ Rerun with another run folder to replace them. Your own Generals profile is not 
 import argparse
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -66,7 +67,8 @@ def main():
             continue
         g = r['game']
         tag = g['name'].split('-')[-1]
-        name = f"{r['verdict'][0].upper()} {r['minutes']:02.0f}m {g['faction'][7:]} m{g['name'].split('-m')[1][0]} a{g['side']} {tag}"
+        map_number = re.search(r'-m(\d+)-', g['name']).group(1)
+        name = f"{r['verdict'][0].upper()} {r['minutes']:02.0f}m {g['faction'][7:]} m{map_number} a{g['side']} {tag}"
         shutil.copy2(source, replays/f'{name}.rep')
     print(f'{len(list(replays.glob("*.rep")))} replays in {replays}')
     if not args.no_launch:
