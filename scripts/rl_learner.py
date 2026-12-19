@@ -29,7 +29,10 @@ def main(update):
     settings = json.loads((u/'settings.json').read_text())
     env = dict(os.environ, PYTHONPATH=str(HOME/'code'))
     python = str(HOME/'.venv/bin/python')
-    if (u/'critic.json').exists():  # before the learner: the critic's fine-tune and scoring have the GPU alone
+    # A rerun after a crash (19 Dec: u81's training ran out of GPU memory at epoch 2) keeps what is done: the critic
+    # stage wrote advantages.json last, and the training resumes from its latest checkpoint.
+    if (u/'critic.json').exists() and not (u/'advantages.json').exists():
+        # before the learner: the critic's fine-tune and scoring have the GPU alone
         with (u/'critic.log').open('a') as log:
             code = subprocess.run([python, '-B', str(HOME/'code/rl_critic_learned.py'), update], env=env,
                                   cwd=HOME/'code', stdout=log, stderr=subprocess.STDOUT).returncode
@@ -82,7 +85,8 @@ def main(update):
                '--lr', str(settings['lr']), '--lr-schedule', 'constant', '--precision', 'bf16',
                '--reader-processes', str(settings['reader_processes']), '--prefetch-batches', '2',
                '--min-free-ram-mib', '4096', '--max-private-mib', '1048576', '--min-free-disk-gib', '5',
-               '--max-gpu-mib', str(settings['max_gpu_mib'])]
+               '--max-gpu-mib', str(settings['max_gpu_mib']),
+               *(['--resume', str(u/'run'/'latest.npz')] if (u/'run'/'latest.npz').exists() else [])]
     (u/'run').mkdir(exist_ok=True)
     (u/'run'/'RATING_INPUT').touch()
     with (u/'train.log').open('w') as log:
