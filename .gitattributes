@@ -6,3 +6,6 @@
 # Upstream tools in the same directory keep the normal line-ending rules.
 /scripts/fix_compile_commands.py text=auto
 /scripts/run-clang-tidy.py text=auto
+
+# Shell scripts run under bash: LF always (a CRLF checkout breaks them).
+/scripts/*.sh text eol=lf
