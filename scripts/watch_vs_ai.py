@@ -4,14 +4,16 @@ The replays play back only on the engine and AI files that recorded them, so thi
 runtime (the engine that played the games, its SkirmishScripts.scb and --mod INI overrides, checked against the run's
 meta.json; 19 Dec: with binary observations, every RL collection, play_vs_hard_ai plays on its stats engine, not the
 pinned one: the pinned engine greyed the replays out and desynced them)
-and a private profile whose Replays/ holds every finished game, named so the in-game list sorts losses first and
-shortest first: "L 08m GLAToxinGeneral m1 a1 s0" (W/L/T result, minutes, AI general, map, our side, seed).
+and a private profile whose Replays/ holds the finished games, named so the in-game list groups them by AI general,
+then result, then length: "GLAToxinGeneral L 08m m12 a1 t7900617" (AI general, H/L/T/W = hunted/loss/time limit/win,
+minutes, map, our side, game). --result and --general narrow the list (19 Dec: sorted result-first, a run's ~360
+hunted games filled the whole list before any other).
 Only games at one AI money scale (--money-scale, default full money) are listed: the engine reads the scale from
 GENERALS_AI_MONEY_SCALE at start, so one session plays back one scale.
 Rerun with another run folder to replace them. Your own Generals profile is not used or changed.
 
   python -B scripts/watch_vs_ai.py .cache/vs-ai/v16-advanced-ai [--mod "advanced AI/community-patch-port"] [--no-launch]
-      [--windowed] [--money-scale 1.0]
+      [--windowed] [--money-scale 1.0] [--result HLTW] [--general TEXT]
 """
 import argparse
 import json
@@ -37,6 +39,9 @@ def main():
     parser.add_argument('--no-launch', action='store_true')
     parser.add_argument('--money-scale', type=float, default=1.0,
                         help="List only games at this AI money scale (the session's GENERALS_AI_MONEY_SCALE)")
+    parser.add_argument('--result', default='HLTW', help='Results to list: letters of H(unted) L(oss) T(ime limit) '
+                                                            'W(in), e.g. W or HL')
+    parser.add_argument('--general', default='', help="List only AI generals whose name contains this, e.g. Toxin")
     parser.add_argument('--windowed', action='store_true', help='A 1600x900 window (default: full screen at the '
                                                                 'primary screen\'s resolution)')
     args = parser.parse_args()
@@ -90,10 +95,12 @@ def main():
         if r['game'].get('money_scale', 1.0) != args.money_scale:
             other_scales += 1
             continue
+        if r['verdict'][0].upper() not in args.result.upper() or args.general.lower() not in r['game']['faction'].lower():
+            continue
         g = r['game']
         tag = g['name'].split('-')[-1]
         map_number = re.search(r'-m(\d+)-', g['name']).group(1)
-        name = f"{r['verdict'][0].upper()} {r['minutes']:02.0f}m {g['faction'][7:]} m{map_number} a{g['side']} {tag}"
+        name = f"{g['faction'][7:]} {r['verdict'][0].upper()} {r['minutes']:02.0f}m m{map_number} a{g['side']} {tag}"
         shutil.copy2(source, replays/f'{name}.rep')
     print(f'{len(list(replays.glob("*.rep")))} replays in {replays} (engine {recorder.name}, money scale '
           f'{args.money_scale}; {other_scales} at other scales left out)')
