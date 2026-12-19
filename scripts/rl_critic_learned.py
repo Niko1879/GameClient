@@ -92,16 +92,12 @@ def retrain(home, j):
     previous_doc = json.loads((home/'updates'/f'u{j-1}'/'critic.json').read_text())
     spec = previous_doc['retrain']
     target, info_path = critic/f'u{j}.npz', critic/f'u{j}.json'
-    if info_path.exists() and (target.exists() or json.loads(info_path.read_text()).get('rejected')):
+    if info_path.exists() and target.exists():
         return json.loads(info_path.read_text())
     previous = critic/f'u{j-1}.npz'
     previous = previous if previous.exists() else critic/'start.npz'
     exclude = set(spec['exclude'])
-    # A retry (uJ.held.json, written by reject()): the rejected attempt's build games are the gate's, and the games
-    # it held out (u(J-1)'s) join the window: more games, judged on games neither critic trained on.
-    held_path = critic/f'u{j}.held.json'
-    held_source = json.loads(held_path.read_text()) if held_path.exists() else previous_doc['games']
-    held_meta = {g['match_key']: g for g in held_source
+    held_meta = {g['match_key']: g for g in previous_doc['games']
                  if g['reward'] is not None and g.get('money_scale', 1.0) == 1.0}  # the critic is a full-money one
     stored = lambda r: (critic/'games'/f"{r['replay_sha256']}.jsonl.gz").exists()
     labels = [r for r in read_lines(critic/'labels.jsonl') if r['update'] <= j and r['match_key'] not in exclude and stored(r)]
@@ -125,7 +121,7 @@ def retrain(home, j):
         return info
     info = dict(start=previous.name, mode='retrain', base=spec.get('base'), init=spec.get('init'), games=len(window), window=fingerprint,
                 wins=sum(won(r) for r in window), updates=[min(r['update'] for r in window), max(r['update'] for r in window)] if window else None,
-                held=len(held), retry=held_path.exists(), fine_tuned=False, adopted=False)
+                held=len(held), fine_tuned=False, adopted=False)
     if len(held) < spec['min_held'] or len(window) < spec['min_games']:
         info['skipped'] = 'too few games'
     else:
@@ -155,12 +151,12 @@ def retrain(home, j):
                     bands={k: d['log_loss'] for k, d in gate['bands'].items()})
         if gate['adopt']:
             shutil.copy2(run/'critic.npz', critic/f'u{j}.part.npz')
-        else:  # 17 Dec (user): no update trains on a stale critic; uJ waits for more games (reject())
-            info['rejected'] = True
-    if not info['adopted'] and not info.get('rejected'):  # too few games: the run's start, the previous critic goes on
+    # Not adopted (lost the gate, or too few games): the previous critic goes on. 19 Dec (user): no waiting for fresh
+    # games for the critic; it lost on the newest games, so the previous one is the better critic of them, not stale.
+    # (17-19 Dec a lost gate held uJ back for ~1,000 more games and a retry: ~5 h per rejection.)
+    if not info['adopted']:
         shutil.copy2(previous, critic/f'u{j}.part.npz')
-    if not info.get('rejected'):
-        os.replace(critic/f'u{j}.part.npz', target)
+    os.replace(critic/f'u{j}.part.npz', target)
     info_path.write_text(json.dumps(info))
     for old in critic.glob('u*.npz'):  # as fine_tune: the last two and the start
         if old.stem[1:].isdigit() and int(old.stem[1:]) < j-1:
@@ -231,23 +227,6 @@ def label(home, j, games):
                                          ours=g['ours'], won={str(g['ours']): won, str(g['ai']): 1-won},
                                          update=j))+'\n')
     return fresh
-
-
-def reject(home, j, doc, info, u):
-    """uJ's retrain lost the gate (17 Dec, user: never train an update on a stale critic; retry with more games).
-    uJ's build games are labelled and become the retry's gate set (uJ.held.json); the retry starts now, on the GPU while
-    the loop collects more games, and the rebuilt uJ (these games and the new ones) waits for it. Exit 3: rl_learner
-    marks uJ CRITIC_REJECTED, no training."""
-    critic = home/'critic'
-    fresh = label(home, j, doc['games'])
-    (critic/f'u{j}.held.json').write_text(json.dumps(fresh))
-    (critic/f'u{j}.json').rename(critic/f'u{j}.rejected-{int(time.time())}.json')
-    (u/'critic-summary.json').write_text(json.dumps(dict(critic=info, rejected=True, retry_held=len(fresh))))
-    with (critic/f'u{j}.prepare.log').open('a') as log:
-        subprocess.Popen([sys.executable, '-B', str(Path(__file__).resolve()), f'u{j}', '--prepare'], cwd=Path(__file__).resolve().parent,
-                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    print(json.dumps(dict(rejected=info, retry_held=len(fresh))), flush=True)
-    raise SystemExit(3)
 
 
 def retraining(home, j):
@@ -352,8 +331,6 @@ def main(argv=None):
         while lock.exists() and pid_alive(int(lock.read_text() or 0)):  # its --prepare run is still going
             time.sleep(30)
         info = retrain(home, j)  # made by --prepare, or (it failed or never ran) here
-        if info.get('rejected'):
-            reject(home, j, doc, info, u)
     else:
         info = fine_tune(home, j, doc)
     scored = score(home, j, doc)

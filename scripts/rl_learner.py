@@ -36,9 +36,6 @@ def main(update):
         with (u/'critic.log').open('a') as log:
             code = subprocess.run([python, '-B', str(HOME/'code/rl_critic_learned.py'), update], env=env,
                                   cwd=HOME/'code', stdout=log, stderr=subprocess.STDOUT).returncode
-        if code == 3:  # the retrained critic lost its gate: no update on a stale critic (rl_critic_learned.reject)
-            (u/'CRITIC_REJECTED').touch()
-            return False
         if code:
             raise subprocess.CalledProcessError(code, 'rl_critic_learned.py')
     data = u/'data'

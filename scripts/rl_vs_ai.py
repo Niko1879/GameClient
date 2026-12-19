@@ -599,13 +599,12 @@ def dozer_shaping(stats, weight):
     return events
 
 
-def build_update(run, config, j, carry=()):
-    """updates/uJ: rl.json (dataset entries), advantages.json, settings.json, shards.txt, summary.json. carry: match
-    keys of a build whose critic was rejected (same policy): built again with the new games."""
+def build_update(run, config, j):
+    """updates/uJ: rl.json (dataset entries), advantages.json, settings.json, shards.txt, summary.json."""
     import gzip
     import rl_critic
     from generals_policy import NeuralPolicy
-    used = set(load(run/'used.json', [])) - set(carry)
+    used = set(load(run/'used.json', []))
     learned = config.get('critic') == 'learned'
     if not learned:
         # Refit the hand critic on the last critic_window collections (values for this update's games come from it).
@@ -808,26 +807,20 @@ def clean_stage(run, j):
 
 
 def train(run, j):
-    """Start the learner there (unless running or done) and wait for DONE (True) or CRITIC_REJECTED (False: its
-    critic lost the gate, no training); FAILED raises."""
+    """Start the learner there (unless running or done) and wait for DONE; FAILED raises."""
     status = ssh(run, f"""cd ~/rl/updates/u{j}; if [ -f DONE ]; then echo DONE; elif [ -f FAILED ]; then echo FAILED;
-elif [ -f CRITIC_REJECTED ]; then echo REJECTED;
 elif pgrep -f 'rl_learner.py u{j}$' >/dev/null; then echo RUNNING; else echo NONE; fi""").strip()
     if status == 'NONE':
         ssh(run, f'cd ~/rl && nohup .venv/bin/python -B code/rl_learner.py u{j} > updates/u{j}.out 2>&1 &')
         log(run, event='train', update=f'u{j}')
-    while status not in ('DONE', 'FAILED', 'REJECTED'):
+    while status not in ('DONE', 'FAILED'):
         time.sleep(60)
-        status = ssh(run, f'cd ~/rl/updates/u{j}; [ -f DONE ] && echo DONE || {{ [ -f FAILED ] && echo FAILED || '
-                          f'{{ [ -f CRITIC_REJECTED ] && echo REJECTED || echo WAIT; }}; }}',
+        status = ssh(run, f'cd ~/rl/updates/u{j}; [ -f DONE ] && echo DONE || {{ [ -f FAILED ] && echo FAILED || echo WAIT; }}',
                      check=False).strip().splitlines()[-1:] or ['WAIT']
         status = status[0]
-    if status == 'REJECTED':
-        return False
     if status == 'FAILED':
         raise SystemExit(ssh(run, f'tail -30 ~/rl/updates/u{j}/FAILED; tail -20 ~/rl/updates/u{j}/critic.log; '
                                   f'tail -20 ~/rl/updates/u{j}/train.log', check=False))
-    return True
 
 
 def fetch(run, j):
@@ -902,25 +895,14 @@ def loop(run):
                     return
                 if config.get('money_curriculum'):
                     money_step(run, config, run/f'c{j}')
-                summary = build_update(run, config, j+1, state.get('carry', ()))
+                summary = build_update(run, config, j+1)
                 log(run, event='built', **summary, playing=tally(run/f'c{j}'))
                 upload_update(run, j+1)
                 state['phase'] = 'train'
                 save(run/'state.json', state)
             if state['phase'] == 'train':
                 started = time.time()
-                if not train(run, j+1):
-                    # 17 Dec (user): never an update on a stale critic. Its retry runs on the GPU now (held out: this
-                    # build's games); uJ keeps playing until min_games more, then u(J+1) is built again with them.
-                    scp(run, f'REMOTE:/root/rl/updates/u{j+1}/critic-summary.json',
-                        str(run/'updates'/f'u{j+1}'/'critic-summary.json'))
-                    carry = sorted(set(state.get('carry', ())) |
-                                   {r['match_key'] for r in load(run/'updates'/f'u{j+1}'/'summary.json')['games_list']})
-                    log(run, event='critic_rejected', update=f'u{j+1}', carry=len(carry),
-                        **load(run/'updates'/f'u{j+1}'/'critic-summary.json'))
-                    state.update(phase='collect', started=time.time(), carry=carry)
-                    save(run/'state.json', state)
-                    continue
+                train(run, j+1)
                 result = fetch(run, j+1)
                 # The previous update's intermediates (~6 GB: shards, data links, epoch checkpoints) on the learner;
                 # its ckpt/, logs and result stay. The 150 GB learner disk filled at u22 (12 Dec).
@@ -942,7 +924,6 @@ def loop(run):
                 for done in sorted(run.glob('c*/DONE')):
                     prune(done.parent)
                 state = dict(state, j=j+1, phase='serve')
-                state.pop('carry', None)
                 save(run/'state.json', state)
                 if (run/'STOP_LOOP').exists():
                     log(run, event='stopped', note='c{} drains; next run resumes at serve u{}'.format(j, j+1))
