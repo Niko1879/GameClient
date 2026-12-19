@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from pathlib import Path
 
@@ -712,23 +713,98 @@ def prune(folder):
     (folder/'PRUNED').touch()
 
 
+# --- streaming upload (19 Dec: a slow home uplink) ------------------------------------------------------------------
+# Finished games' files (shard zip, critic snapshots) go to the learner's ~/rl/stage/ while the collection plays (config
+# stream_upload), so at a build only the metadata and the last few games are left to send: the new policy serves
+# ~45 min after the build instead of ~4.5 h (upload + training). upload_update hard-links staged files into the update
+# and sends whatever the stage lacks, so a lost or partial stage only costs time.
+STAGE_LOCK = threading.Lock()
+STAGE_BATCH = 500*2**20  # bytes per staging transfer: the build waits for at most one batch
+
+
+def update_file_names(collection, folder, post):
+    """(local path, name inside the update folder) of a game's shard zip and critic snapshots."""
+    manifest = collection/'shards'/Path(post['manifest']).name
+    shard = manifest.parent/load(manifest)['entries'][0]['path']
+    files = [(shard, 'shards/'+shard.name)]
+    if 'critic_snapshots' in post:
+        files.append((collection/'critic'/post['critic_snapshots'], f'critic/{collection.name}~{folder.name}.jsonl.gz'))
+    return files
+
+
+def stage_once(run):
+    """Send one batch of unstaged files of unused games to ~/rl/stage/. False when there was nothing to send."""
+    staged = set(load(run/'staged.json', []))
+    pending = []
+    for collection, folder, post in exported_games(run, set(load(run/'used.json', []))):
+        pending += [(path, name) for path, name in update_file_names(collection, folder, post)
+                    if name not in staged and path.exists()]
+    batch, size = [], 0
+    for path, name in pending:
+        if batch and size+path.stat().st_size > STAGE_BATCH:
+            break
+        batch.append((path, name))
+        size += path.stat().st_size
+    if not batch:
+        return False
+    archive = run/'stage-up.tar'
+    with tarfile.open(archive, 'w') as tar:
+        for path, name in batch:
+            tar.add(path, name)
+    scp(run, archive, 'REMOTE:/root/rl/stage-up.tar')
+    ssh(run, 'set -e; mkdir -p ~/rl/stage; tar -xf ~/rl/stage-up.tar -C ~/rl/stage; rm ~/rl/stage-up.tar')
+    archive.unlink()
+    save(run/'staged.json', sorted(staged | {name for _, name in batch}))
+    return True
+
+
+def stream_uploads(run, stop):
+    """Background thread: stage finished games while config stream_upload is on; never blocks the loop."""
+    while not stop.wait(300):
+        try:
+            while load(run/'config.json', {}).get('stream_upload') and not stop.is_set():
+                with STAGE_LOCK:
+                    if not stage_once(run):
+                        break
+        except Exception as error:  # the build sends whatever is missing, so a failed batch only costs time
+            log(run, event='stream_error', error=str(error)[-300:])
+
+
 def upload_update(run, j):
     u = run/'updates'/f'u{j}'
     archive = run/f'up-u{j}.tar'
-    with tarfile.open(archive, 'w') as tar:
-        for name in ('rl.json', 'advantages.json', 'settings.json', 'critic.json'):
-            if (u/name).exists():
-                tar.add(u/name, name)
-        if (u/'critic-files.txt').exists():
-            for line in (u/'critic-files.txt').read_text().splitlines():
-                path, name = line.split('\t')
-                tar.add(path, 'critic/'+name)
-        for line in (u/'shards.txt').read_text().splitlines():
-            tar.add(line, 'shards/'+Path(line).name)
-    scp(run, archive, f'REMOTE:/root/rl/up-u{j}.tar')
-    ssh(run, f'set -e; rm -rf ~/rl/updates/u{j}; mkdir -p ~/rl/updates/u{j}; '
-             f'tar -xf ~/rl/up-u{j}.tar -C ~/rl/updates/u{j}; rm ~/rl/up-u{j}.tar')
-    archive.unlink()
+    with STAGE_LOCK:
+        files = [tuple(line.split('\t')) for line in (u/'critic-files.txt').read_text().splitlines()] \
+            if (u/'critic-files.txt').exists() else []
+        files = [(path, 'critic/'+name) for path, name in files]
+        files += [(line, 'shards/'+Path(line).name) for line in (u/'shards.txt').read_text().splitlines()]
+        listing = ssh(run, 'cd ~/rl/stage 2>/dev/null && find . -type f -printf "%P\t%s\n"', check=False)
+        remote = dict(line.split('\t') for line in listing.splitlines() if '\t' in line)
+        linked = [name for path, name in files if remote.get(name) == str(Path(path).stat().st_size)]
+        with tarfile.open(archive, 'w') as tar:
+            for name in ('rl.json', 'advantages.json', 'settings.json', 'critic.json'):
+                if (u/name).exists():
+                    tar.add(u/name, name)
+            sent = set(linked)
+            for path, name in files:
+                if name not in sent:
+                    tar.add(path, name)
+            (u/'staged.txt').write_bytes(('\n'.join(linked)+'\n').encode())  # LF: read on the learner
+            tar.add(u/'staged.txt', 'staged.txt')
+        scp(run, archive, f'REMOTE:/root/rl/up-u{j}.tar')
+        ssh(run, f'set -e; rm -rf ~/rl/updates/u{j}; mkdir -p ~/rl/updates/u{j}/critic ~/rl/updates/u{j}/shards; '
+                 f'tar -xf ~/rl/up-u{j}.tar -C ~/rl/updates/u{j}; rm ~/rl/up-u{j}.tar; cd ~/rl/updates/u{j}; '
+                 f'while read -r n; do [ -n "$n" ] && ln -f ~/rl/stage/"$n" "$n"; done < staged.txt')
+        archive.unlink()
+    if linked:
+        log(run, event='upload', update=f'u{j}', staged=len(linked), sent=len(files)-len(linked))
+
+
+def clean_stage(run, j):
+    """After uJ trained: its staged copies (hard links: the update keeps its own) and anything staged > 3 days ago."""
+    ssh(run, f'cd ~/rl/stage 2>/dev/null || exit 0; [ -f ~/rl/updates/u{j}/staged.txt ] && '
+             f'while read -r n; do [ -n "$n" ] && rm -f "$n"; done < ~/rl/updates/u{j}/staged.txt; '
+             f'find ~/rl/stage -type f -mtime +3 -delete', check=False)
 
 
 def train(run, j):
@@ -776,6 +852,8 @@ def loop(run):
     if state['phase'] == 'drifted':
         raise SystemExit(f"u{state['j']+1} drifted (log.jsonl): decide, then set state.json's phase back to 'serve'")
     tunnel = Tunnel(run, config)
+    stop_stream = threading.Event()
+    threading.Thread(target=stream_uploads, args=(run, stop_stream), daemon=True).start()
     try:
         while True:
             j = state['j']
@@ -847,6 +925,7 @@ def loop(run):
                 # The previous update's intermediates (~6 GB: shards, data links, epoch checkpoints) on the learner;
                 # its ckpt/, logs and result stay. The 150 GB learner disk filled at u22 (12 Dec).
                 ssh(run, f'cd ~/rl/updates && rm -rf u{j}/run u{j}/shards u{j}/data u{j}/weights.json', check=False)
+                clean_stage(run, j+1)
                 log(run, event='updated', seconds=round(time.time()-started), **result)
                 critic_summary = load(run/'updates'/f'u{j+1}'/'critic-summary.json')
                 if critic_summary:
@@ -869,6 +948,7 @@ def loop(run):
                     log(run, event='stopped', note='c{} drains; next run resumes at serve u{}'.format(j, j+1))
                     return
     finally:
+        stop_stream.set()
         tunnel.close()
 
 
