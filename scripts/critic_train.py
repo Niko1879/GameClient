@@ -109,8 +109,14 @@ def worker_state(config):
 
 
 class TrainStream(torch.utils.data.IterableDataset):
-    """Endless shuffled passes over the training games: each pass draws `snapshots` random frames per game, mixes
-    pairs from many games in a shuffle buffer and yields staged batches. Pass p of worker w uses seed (seed, p, w)."""
+    """Endless shuffled passes over the training games: each pass draws random frames per game, `snapshots` for a game
+    of average length and in proportion to its length otherwise, mixes pairs from many games in a shuffle buffer and
+    yields staged batches. Pass p of worker w uses seed (seed, p, w).
+
+    In proportion to length (19 Dec 2026): a fixed count per game let short games fill the early minutes. Losses are
+    short (ai7 c79: median 6.7 minutes against 12.7 for wins), so the early snapshots of a 64.5% policy won ~50% and
+    every critic was ~15-20 points pessimistic in the first minutes. With the count in proportion to length every
+    minute of play weighs the same and the early win rate is the true one."""
 
     def __init__(self, config, games, *, snapshots, batch, seed, buffer_games=64):
         super().__init__()
@@ -126,11 +132,18 @@ class TrainStream(torch.utils.data.IterableDataset):
             rng = random.Random(f'{self.seed}:{passes}:{worker}')
             order = list(range(worker, len(self.games), workers))
             rng.shuffle(order)
-            buffer = []
+            buffer, lengths = [], [0, 0]
+
+            def choose(frames):
+                # The running mean length (this worker's games so far) sets the rate; the count is rounded at random.
+                lengths[0] += len(frames)
+                lengths[1] += 1
+                k = self.snapshots*len(frames)/(lengths[0]/lengths[1])
+                k = int(k)+(rng.random() < k-int(k))
+                return rng.sample(frames, min(k, len(frames)))
             for count, index in enumerate(order, 1):
-                k = self.snapshots
                 try:
-                    buffer += pairs_of_game(state, self.games[index], lambda frames: rng.sample(frames, min(k, len(frames))), rng)
+                    buffer += pairs_of_game(state, self.games[index], choose, rng)
                 except Exception as error:  # A damaged game must not end a night's run; it is reported and skipped.
                     print(f'skip {self.games[index][0]}: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
                 if count % self.buffer_games == 0 or count == len(order):
