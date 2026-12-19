@@ -7,6 +7,7 @@ shortest first: "L 08m GLAToxinGeneral m1 a1 s0" (W/L/T result, minutes, AI gene
 Rerun with another run folder to replace them. Your own Generals profile is not used or changed.
 
   python -B scripts/watch_vs_ai.py .cache/vs-ai/v16-advanced-ai [--mod "advanced AI/community-patch-port"] [--no-launch]
+      [--windowed]
 """
 import argparse
 import json
@@ -30,6 +31,8 @@ def main():
     parser.add_argument('--mod', type=Path, default=ROOT/'advanced AI/community-patch-port',
                         help='The mod folder the run used (checked against meta.json; ignored for a run without one)')
     parser.add_argument('--no-launch', action='store_true')
+    parser.add_argument('--windowed', action='store_true', help='A 1600x900 window (default: full screen at the '
+                                                                'primary screen\'s resolution)')
     args = parser.parse_args()
     run = args.run.resolve()
     meta = json.loads((run/'meta.json').read_text(encoding='utf-8'))
@@ -74,8 +77,14 @@ def main():
     if not args.no_launch:
         import os
         env = dict(os.environ, GENERALS_AI_USER_DATA=str(profile))
-        subprocess.Popen([str(runtime/runner.ENGINE.name), '-win', '-xres', '1600', '-yres', '900', '-quickstart',
-                          '-noshellmap'], cwd=runtime, env=env)
+        if args.windowed:
+            size = ['-win', '-xres', '1600', '-yres', '900']
+        else:
+            import ctypes
+            user32 = ctypes.windll.user32
+            user32.SetProcessDPIAware()  # the real pixel size, not a scaled one
+            size = ['-xres', str(user32.GetSystemMetrics(0)), '-yres', str(user32.GetSystemMetrics(1))]
+        subprocess.Popen([str(runtime/runner.ENGINE.name), *size, '-quickstart', '-noshellmap'], cwd=runtime, env=env)
 
 
 if __name__ == '__main__':
