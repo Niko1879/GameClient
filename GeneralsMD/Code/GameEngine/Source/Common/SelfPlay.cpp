@@ -454,20 +454,22 @@ void reset(const Json &request)
     }
     require(china >= 0, "Vanilla China faction unavailable");
     require(opponent == "policy" || faction == "random" || botFaction >= 0, "Unknown playable opponent faction");
-    // Policy slots play vanilla China unless policy_factions names one of the China generals the
-    // exporter observes (vanilla, Tank, Nuke) per slot (three-faction evaluation, 15 Nov 2026).
+    // Policy slots play vanilla China unless policy_factions names a playable faction per slot. Was vanilla, Tank or
+    // Nuke China only (15 Nov 2026), which kept refusing the Infantry General after the Python side took it
+    // (29 Nov); 20 Dec: any skirmish faction, for the per-faction models (China, USA, GLA; user). Which factions a
+    // checkpoint can actually play is the policy's check (its production scope), not the engine's.
     int policyFaction[2] = {china, china};
     const Json policyFactions = request.value("policy_factions", Json::array());
     require(policyFactions.is_array() && (policyFactions.empty() || policyFactions.size() == 2),
             "policy_factions must list both slots");
     for (int slot = 0; slot < (int)policyFactions.size(); ++slot) {
         const std::string name = policyFactions[slot].get<std::string>();
-        require(name == "FactionChina" || name == "FactionChinaTankGeneral" || name == "FactionChinaNukeGeneral",
-                "Policy slots play vanilla, Tank or Nuke China");
         policyFaction[slot] = -1;
-        for (int i = 0; i < ThePlayerTemplateStore->getPlayerTemplateCount(); ++i)
-            if (ThePlayerTemplateStore->getNthPlayerTemplate(i)->getName() == AsciiString(name.c_str())) policyFaction[slot] = i;
-        require(policyFaction[slot] >= 0, "Policy faction unavailable");
+        for (int i = 0; i < ThePlayerTemplateStore->getPlayerTemplateCount(); ++i) {
+            const PlayerTemplate *p = ThePlayerTemplateStore->getNthPlayerTemplate(i);
+            if (skirmishFaction(p) && p->getName() == AsciiString(name.c_str())) policyFaction[slot] = i;
+        }
+        require(policyFaction[slot] >= 0, "Policy slots play a playable skirmish faction");
     }
     maxFrames = request.value("max_frames", 36000u);
     require(maxFrames > 0 && maxFrames <= 3600000, "Invalid episode frame limit");

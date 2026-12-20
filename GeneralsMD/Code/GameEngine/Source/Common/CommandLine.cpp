@@ -487,6 +487,14 @@ Int parseTrainingAllPlayers(char *args[], int num)
     return 1;
 }
 
+Int parseTrainingBaseFaction(char *args[], int num)
+{
+    if (num < 2 || !TrainingExporterSetBaseFaction(args[1])) {
+        printf("-trainingBaseFaction requires China, USA or GLA\n"); exit(1);
+    }
+    return 2;
+}
+
 Int parseSelfPlay(char *args[], int num)
 {
     SelfPlayConfigure();
@@ -1261,6 +1269,7 @@ static CommandLineParam paramsForStartup[] =
     { "-trainingFormat", parseTrainingFormat },
     { "-trainingQuietCapture", parseTrainingQuietCapture },
     { "-trainingAllPlayers", parseTrainingAllPlayers },
+    { "-trainingBaseFaction", parseTrainingBaseFaction },
     { "-trainingInterval", parseTrainingInterval },
     { "-selfPlay", parseSelfPlay },
 

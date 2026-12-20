@@ -1386,11 +1386,17 @@ Json mapFeatures()
     return result;
 }
 
-// The China factions whose players are exported (13 Nov 2026: vanilla, Tank and Nuke; 29 Nov: the Infantry
-// General too, user, learned through its vanilla twins). Players of any other faction are only observed.
-// Infantry is last, so replays without one keep their faction string.
-static const char *const EXPORTED_FACTIONS[] = {"FactionChina", "FactionChinaTankGeneral", "FactionChinaNukeGeneral",
-                                                "FactionChinaInfantryGeneral"};
+// The factions whose players are exported: one base faction's vanilla side and its three generals, learned through
+// their vanilla twins. China (13 Nov 2026: vanilla, Tank and Nuke; 29 Nov: the Infantry General, user) is the default;
+// -trainingBaseFaction USA|GLA picks another for the per-faction models (20 Dec, user). Players of any other faction
+// are only observed. China's Infantry is last, so replays without one keep their faction string.
+static const char *const EXPORTED_FACTION_SETS[3][4] = {
+    {"FactionChina", "FactionChinaTankGeneral", "FactionChinaNukeGeneral", "FactionChinaInfantryGeneral"},
+    {"FactionAmerica", "FactionAmericaAirForceGeneral", "FactionAmericaLaserGeneral",
+     "FactionAmericaSuperWeaponGeneral"},
+    {"FactionGLA", "FactionGLAToxinGeneral", "FactionGLADemolitionGeneral", "FactionGLAStealthGeneral"}};
+static int exportedBase = 0;  // index into EXPORTED_FACTION_SETS; process-wide (not part of an ExportContext)
+#define EXPORTED_FACTIONS (EXPORTED_FACTION_SETS[exportedBase])
 
 static Bool exportedFaction(Player *p)
 {
@@ -2082,6 +2088,13 @@ void TrainingExporterSetPlacementMode(Bool fullMask) { fullPlacementMask = fullM
 void TrainingExporterSetBinaryFormat(Bool binary) { binaryFormat = binary; }
 void TrainingExporterSetScheduledQuietCapture(Bool scheduled) { scheduledQuietCapture = scheduled; }
 void TrainingExporterSetAllPlayers(Bool all) { allPlayersExport = all; }
+Bool TrainingExporterSetBaseFaction(const char *base)
+{
+    static const char *const BASES[] = {"China", "USA", "GLA"};
+    for (int i = 0; i < 3; ++i)
+        if (base && !strcmp(base, BASES[i])) { exportedBase = i; return TRUE; }
+    return FALSE;
+}
 void TrainingExporterBuildResult(const GameMessage *message, const Object *building)
 {
     forEachExport([&] {
@@ -2216,7 +2229,7 @@ static Bool beginExport(const std::string &replay, const std::filesystem::path &
         pendingHeader["interval_ms"] = intervalMilliseconds;
         pendingHeader["quiet_capture"] = scheduledQuietCapture ? "scheduled" : "all";
         pendingHeader["replay_logic"] = replayLogicName(TheReplayLogic);
-        pendingHeader["controlled_faction"] = "FactionChina";
+        pendingHeader["controlled_faction"] = EXPORTED_FACTIONS[0];
         pendingHeader["placement_mode"] = fullPlacementMask ? "full_mask" : "fast";
         pendingHeader["template_catalog"] = templateCatalog();
         pendingHeader["observation_boundary"] = "after recorder update, before this tick's command batch";
