@@ -61,8 +61,9 @@ def audit_rollout(path):
             for feedback in record['action_feedback']:
                 require(feedback['player'] in header['controlled_players'], 'Command issued to a built-in AI player')
                 if 'placement_attempts' in feedback:
+                    limit = feedback.get('placement_candidates', placement_limit)  # a policy's ranked search
                     require(feedback['action']['kind'] == 'build' and type(feedback['placement_attempts']) is int
-                            and 1 <= feedback['placement_attempts'] <= placement_limit, 'Invalid placement retry count')
+                            and 1 <= feedback['placement_attempts'] <= limit, 'Invalid placement retry count')
                 if 'executed_action' in feedback:
                     original, executed = feedback['action'], feedback['executed_action']
                     require(feedback['accepted'] and original['kind'] == 'build', 'Unexpected resolved action')

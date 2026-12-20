@@ -249,6 +249,51 @@ def scalar_input_size(config):
     return scalar_input_slices(config)['available_actions'].stop
 
 
+# The engine's cap on a ranked placement search (SelfPlay.cpp MAX_PLACEMENT_CANDIDATES).
+MAX_PLACEMENT_CANDIDATES = 512
+
+
+def placement_candidates(config, encoded, logits, x, y):
+    """Fast placement's ranked search (TODO #6, user 20 Dec 2026: reuse the model's "where to build" probabilities
+    rather than snapping its first choice to the nearest legal point).
+
+    The sampled site (x, y on the position grid) first, then the model's build_search_sites most likely sites anywhere
+    and the snap lattice around the sample (build_snap_radius, build_snap_step), all ranked by the location head's
+    log-probability of the grid square they fall in (nearer the sample first on ties). World points; the engine tries
+    them in order and builds at the first legal one."""
+    torch_tensor = type(logits).__module__.startswith('torch')  # live play (TorchLivePolicy); else the numpy reference
+    values = logits.detach().float().cpu().numpy() if torch_tensor else np.asarray(getattr(logits, 'data', logits))
+    values = values.astype(np.float64).reshape(-1)  # (cell, offset), row-major as the draw
+    logp = values-(values.max()+np.log(np.exp(values-values.max()).sum()))
+    bins, n = config['position_bins'], config['map_side']
+    fine = bins//n
+    low, span, rotated = np.asarray(encoded['low'], float), np.asarray(encoded['span'], float), bool(encoded['rotated'])
+
+    def world(gx, gy):
+        normalized = (np.stack([gx, gy], axis=-1)+.5)/bins
+        return low+span*(1-normalized if rotated else normalized)
+
+    def index(points):
+        normalized = (points-low)/span
+        g = np.clip(np.floor((1-normalized if rotated else normalized)*bins), 0, bins-1).astype(np.int64)
+        gx, gy = g[..., 0], g[..., 1]
+        return ((gy//fine)*n+gx//fine)*(fine*fine)+(gy % fine)*fine+gx % fine
+
+    sample = world(np.asarray(x), np.asarray(y))
+    top = np.argsort(-logp, kind='stable')[:int(config.get('build_search_sites', 64))]
+    cell, offset = top//(fine*fine), top % (fine*fine)
+    sites = world((cell % n)*fine+offset % fine, (cell//n)*fine+offset//fine)
+    radius, step = float(config['build_snap_radius']), float(config['build_snap_step'])
+    extent = int(radius//step)
+    grid = np.asarray([(i, j) for j in range(-extent, extent+1) for i in range(-extent, extent+1)
+                       if (i*i+j*j)*step*step <= radius*radius and (i or j)], dtype=float).reshape(-1, 2)
+    points = np.concatenate([sites, sample+grid*step])
+    points = points[np.all((points >= low) & (points <= low+span), axis=1) & np.any(points != sample, axis=1)]
+    order = np.lexsort((((points-sample)**2).sum(axis=1), -logp[index(points)]))
+    ranked = [sample, *points[order]][:MAX_PLACEMENT_CANDIDATES]
+    return [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in ranked]
+
+
 def selection_limit(config, kind):
     return 1 if kind not in GROUP_KINDS or kind in ('exit', 'cancel_construction') else config['max_group']
 
@@ -1927,6 +1972,8 @@ class NeuralPolicy:
                 normalized = 1-normalized
             xy = encoded['low']+encoded['span']*normalized
             result['position'] = [float(xy[0]), float(xy[1]), 0]
+            if kind == 'build' and teacher is None and config.get('placement_search') == 'model':
+                result['candidates'] = placement_candidates(config, encoded, logits, x, y)
         return ([] if placement_unavailable else [result]), trace, trunk['state'], trunk['value'], logp, entropy
 
     def weight_hash(self):

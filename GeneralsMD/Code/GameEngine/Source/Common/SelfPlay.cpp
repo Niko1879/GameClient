@@ -190,6 +190,8 @@ void select(int player, const Json &units)
     m->appendBooleanArgument(TRUE);
     for (const Json &id : units) m->appendObjectIDArgument(static_cast<ObjectID>(id.get<unsigned>()));
 }
+// A policy's ranked placement search (validateAction `candidates`): scripts/generals_policy.py placement_candidates.
+static const size_t MAX_PLACEMENT_CANDIDATES = 512;
 void validateAction(int player, Json &a, float snapRadius, float snapStep, Json &feedback)
 {
     const std::string kind = a.at("kind").get<std::string>();
@@ -243,25 +245,46 @@ void validateAction(int player, Json &a, float snapRadius, float snapStep, Json 
             // Full-mask policies choose an exact site. Fast policies choose an
             // approximate site and snap to the nearest legal point in a bounded
             // disc, deterministically and without advancing time.
-            std::vector<std::pair<int, int>> nearby{{0, 0}};
-            if (snapRadius > 0) {
-                nearby.clear();
-                const int extent = static_cast<int>(std::floor(snapRadius / snapStep));
-                for (int y = -extent; y <= extent; ++y) for (int x = -extent; x <= extent; ++x)
-                    if ((x*x + y*y)*snapStep*snapStep <= snapRadius*snapRadius) nearby.emplace_back(x, y);
-                std::sort(nearby.begin(), nearby.end(), [](const auto &a, const auto &b) {
-                    const int da = a.first*a.first + a.second*a.second, db = b.first*b.first + b.second*b.second;
-                    return da != db ? da < db : a < b;
-                });
+            //
+            // A policy may instead send `candidates`: sites ranked by its own placement probabilities (TODO #6; the
+            // first is its sampled site). They are tried in that order and replace the disc.
+            std::vector<std::pair<float, float>> tries;
+            if (a.contains("candidates")) {
+                const Json &candidates = a.at("candidates");
+                require(candidates.is_array() && !candidates.empty() && candidates.size() <= MAX_PLACEMENT_CANDIDATES,
+                        "Invalid placement candidates");
+                for (const Json &c : candidates) {
+                    require(c.is_array() && c.size() >= 2 && c[0].is_number() && c[1].is_number(), "Invalid placement candidate");
+                    const float x = c[0].get<float>(), y = c[1].get<float>();
+                    require(std::isfinite(x) && std::isfinite(y), "Invalid placement candidate");
+                    tries.emplace_back(x, y);
+                }
+                feedback["placement_candidates"] = static_cast<int>(tries.size());
+                // The list is the policy's search, not the order: the executed action and feedback omit it.
+                a.erase("candidates");
+                feedback["action"].erase("candidates");
+            } else {
+                std::vector<std::pair<int, int>> nearby{{0, 0}};
+                if (snapRadius > 0) {
+                    nearby.clear();
+                    const int extent = static_cast<int>(std::floor(snapRadius / snapStep));
+                    for (int y = -extent; y <= extent; ++y) for (int x = -extent; x <= extent; ++x)
+                        if ((x*x + y*y)*snapStep*snapStep <= snapRadius*snapRadius) nearby.emplace_back(x, y);
+                    std::sort(nearby.begin(), nearby.end(), [](const auto &a, const auto &b) {
+                        const int da = a.first*a.first + a.second*a.second, db = b.first*b.first + b.second*b.second;
+                        return da != db ? da < db : a < b;
+                    });
+                }
+                for (const auto &n : nearby) tries.emplace_back(requested.x + n.first*snapStep, requested.y + n.second*snapStep);
             }
             Region3D bounds;
             TheTerrainLogic->getExtent(&bounds);
             bool found = false;
-            for (unsigned attempt = 0; attempt < nearby.size(); ++attempt) {
+            for (unsigned attempt = 0; attempt < tries.size(); ++attempt) {
                 feedback["placement_attempts"] = attempt + 1;
                 Coord3D p = requested;
-                p.x += nearby[attempt].first * snapStep;
-                p.y += nearby[attempt].second * snapStep;
+                p.x = tries[attempt].first;
+                p.y = tries[attempt].second;
                 if (p.x < bounds.lo.x || p.x > bounds.hi.x || p.y < bounds.lo.y || p.y > bounds.hi.y) continue;
                 p.z = TheTerrainLogic->getGroundHeight(p.x, p.y);
                 if (TheBuildAssistant->isLocationLegalToBuild(&p, what, angle,
@@ -272,6 +295,7 @@ void validateAction(int player, Json &a, float snapRadius, float snapStep, Json 
                 feedback["placement_adjusted"] = attempt != 0;
                 feedback["placement_distance"] = std::hypot(p.x-requested.x, p.y-requested.y);
                 feedback["placement_snap_radius"] = snapRadius;
+                feedback["placement_candidate"] = static_cast<int>(attempt);  // the try used: its rank in the search
                 found = true;
                 break;
             }

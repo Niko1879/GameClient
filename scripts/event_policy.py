@@ -91,7 +91,12 @@ def placement_config(config, mode):
     """Fast mode trains on accepted sites and snaps locally; full-mask mode uses exact native grids."""
     if mode not in PLACEMENT_MODES:
         raise ValueError('Placement mode must be fast or full_mask')
-    return dict(config, placement_mode=mode, build_snap_radius=32.0 if mode == 'fast' else 0.0, build_snap_step=4.0)
+    # placement_search 'model' (TODO #6): an illegal fast site falls back to the model's next most likely sites
+    # (generals_policy.placement_candidates); absent, as in checkpoints from before 20 Dec, the nearest legal point.
+    fast = mode == 'fast'
+    config = {k: v for k, v in config.items() if k not in ('placement_search', 'build_search_sites')}
+    return dict(config, placement_mode=mode, build_snap_radius=32.0 if fast else 0.0, build_snap_step=4.0,
+                **({'placement_search': 'model', 'build_search_sites': 64} if fast else {}))
 
 
 SCIENCE_ORDERS = Path(__file__).resolve().parents[1]/'replay-runtime/science-orders.json'
@@ -316,3 +321,8 @@ class EventActor:
             if result.get('placement_adjusted'):
                 self.counters['placement_adjusted'] += 1
                 self.counters['placement_distance_total'] += result.get('placement_distance', 0)
+            # Build orders and their failures, for placement search comparisons (TODO #6).
+            if result.get('action', {}).get('kind') == 'build':
+                self.counters['build_orders'] += 1
+                if not result['accepted']:
+                    self.counters['build_rejected:'+str(result.get('reason', 'unknown'))[:48]] += 1
