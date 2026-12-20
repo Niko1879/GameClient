@@ -72,7 +72,10 @@ def default_config(vocabulary, placement_mode='fast'):
               # No 'argument_loss_weights': every head weighs 1, the true full-action likelihood (user, 1 Dec 2026:
               # the hand-set defaults (angle .1, unit/target/offset .5, cell .75) matched all-1 in an A/B at 5.75
               # epochs; weighting is added deliberately when there is call for it, as a model-only config entry).
-              'variant_l2': 1e-4}
+              'variant_l2': 1e-4,
+              # Positions relative to references, not map coordinates (relative_positions; user, 20 Dec 2026).
+              # Model-only: checkpoints without the entry are 'absolute' and read the same shards.
+              'positions': 'relative'}
     return placement_config(vanilla_china_production(config), placement_mode)
 
 

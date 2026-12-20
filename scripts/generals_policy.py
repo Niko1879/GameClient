@@ -319,11 +319,19 @@ def position_bits(xy):
     return np.unpackbits(cells[..., None], axis=-1).reshape(*cells.shape[:-1], POSITION_BITS)
 
 
-def derived_inputs(numeric):
-    """Model-only entity inputs from stored columns: position bits and the cooldown one-hot."""
+def derived_inputs(numeric, position=None):
+    """Model-only entity inputs from stored columns: position bits (or, for relative positions, the
+    relative_positions block in their place) and the cooldown one-hot."""
     numeric = np.asarray(numeric, dtype=np.float64)
     bins = np.minimum((numeric[..., COOLDOWN_COLUMN]/COOLDOWN_BIN_SECONDS+1e-6).astype(np.int64), COOLDOWN_BINS-1)
-    return np.concatenate([position_bits(numeric[..., :2]), np.eye(COOLDOWN_BINS)[bins]], axis=-1)
+    position = position_bits(numeric[..., :2]) if position is None else position
+    return np.concatenate([position, np.eye(COOLDOWN_BINS)[bins]], axis=-1)
+
+
+def map_channels(config):
+    """Map planes the network reads: MAP_CHANNELS, plus relative_positions.RELATIVE_MAP_CHANNELS when relative."""
+    from relative_positions import RELATIVE_MAP_CHANNELS, relative
+    return MAP_CHANNELS+(RELATIVE_MAP_CHANNELS if relative(config) else 0)
 
 
 # The factions the policy plays and learns from (13 Nov 2026: vanilla China plus the Tank and Nuke
@@ -351,10 +359,21 @@ def pool_grid(values, side, pool=MAP_POOL):
     return values.reshape(*values.shape[:-1], coarse, pool, coarse, pool).mean(axis=(-3, -1)).reshape(*values.shape[:-1], coarse*coarse)
 
 
-def map_planes(encoded, pool=1):
-    """(MAP_CHANNELS, side, side): terrain, visibility, entity counts and the under-attack alert.
+def map_planes(encoded, pool=1, config=None):
+    """(map_channels(config), side, side): terrain, visibility, entity counts and the under-attack alert; for
+    relative positions (relative_positions) the relative static map and then the idle-builder distance.
 
     pool > 1: on a grid pooled pool-fold per axis (terrain and visibility shares averaged, entities recounted)."""
+    from relative_positions import idle_builder_plane, relative, relative_static
+    if config is not None and relative(config):
+        static = relative_static(encoded)
+        planes = map_planes({**encoded, 'map_static': static[:, :STATIC_MAP_CHANNELS]}, pool)
+        side = planes.shape[-1]
+        full = int(math.isqrt(len(static)))
+        extra = pool_grid(static[:, STATIC_MAP_CHANNELS:].T, full, full//side)
+        return np.concatenate([planes[:STATIC_MAP_CHANNELS], extra.reshape(-1, side, side),
+                               planes[STATIC_MAP_CHANNELS:],
+                               idle_builder_plane(encoded, side).reshape(1, side, side)])
     numeric, pixels = np.asarray(encoded['numeric']), np.asarray(encoded['cells'])
     count = len(encoded['entities']) if 'entities' in encoded else encoded['entity_count']
     visibility = np.asarray(encoded['map_visibility'])
@@ -764,6 +783,10 @@ class Encoder:
                        entity_command_states=command_states, player_flags=player_flags,
                        purchasable_sciences=purchasable_sciences,
                        player_identity=self.identity.player_identity(p['faction']))
+        # Own start, enemy start (two-start maps: public) and its known flag, canonical and normalised like the
+        # entity columns: the references for relative positions (relative_positions; model-only, read time).
+        from relative_positions import enemy_start, references
+        encoded['references'] = references(home_position, enemy_start(terrain, home_position), low, span, rotated)
         from unit_tasks import encode
         # Unit-task coordinates remain native world coordinates in the
         # transport snapshot; this helper rotates them exactly once.
@@ -888,7 +911,7 @@ class NeuralPolicy:
                 w(f'scatter_{group}_w', (d, W['scatter']), .5); b(f'scatter_{group}_b', W['scatter'])
         # Spatial (plan Â§1d): map planes and unit maps, our ResNet, a 1x1 conv, flatten and FC.
         scatter = W['scatter']
-        c('map_project', scatter, MAP_CHANNELS+scatter, 1)
+        c('map_project', scatter, map_channels(config)+scatter, 1)
         c('map_down0', max(1, m//2), scatter, 4)
         c('map_down1', m, max(1, m//2), 4)
         for block in range(MAP_RESIDUAL_BLOCKS):
@@ -1420,7 +1443,15 @@ class NeuralPolicy:
     def _entity_inputs(self, encoded):
         """(units (count, d), effect tokens (k, d) or None): each unit's embedded input (plan Â§1a)."""
         p, e = self.parameters, self.config['embedding']
-        features = np.concatenate([encoded['numeric'], encoded['extra_numeric'], derived_inputs(encoded['numeric'])], axis=1)
+        from relative_positions import relative, relative_view
+        view = relative_view(self.config, encoded) if relative(self.config) else None
+        if view is not None:
+            features = np.concatenate([view['numeric'], view['extra_numeric'],
+                                       derived_inputs(encoded['numeric'], view['position'])], axis=1)
+        else:
+            features = np.concatenate([encoded['numeric'], encoded['extra_numeric'], derived_inputs(encoded['numeric'])], axis=1)
+        task_numeric = encoded['task_numeric'] if view is None else view['task_numeric']
+        effect_numeric = encoded['effect_numeric'] if view is None else view['effect_numeric']
         offset = features.shape[1]
         slots = encoded['entity_upgrades']
         filled = Tensor((slots.reshape(-1) > 0).astype(float)[:, None])
@@ -1435,7 +1466,7 @@ class NeuralPolicy:
                 + commands @ p['entity_w'][offset+4*e:offset+5*e]
                 + p['entity_b']).tanh()
         from unit_tasks import RELATIONS
-        addition = Tensor(encoded['task_numeric']) @ p['task_w']
+        addition = Tensor(task_numeric) @ p['task_w']
         for i, role in enumerate(RELATIONS):
             linked = base[encoded['task_relations'][:, i]]
             addition = addition + (linked @ p['task_'+role+'_w']) * Tensor(encoded['task_relation_valid'][:, i:i+1])
@@ -1443,7 +1474,7 @@ class NeuralPolicy:
         units = (base+addition).tanh()
         effects = None
         if len(encoded['effect_numeric']):
-            effects = (Tensor(encoded['effect_numeric']) @ p['effect_w']
+            effects = (Tensor(effect_numeric) @ p['effect_w']
                        + self.type_embedding(encoded['effect_types']) @ p['effect_type_w']
                        + p['power_embedding'][encoded['effect_powers']] @ p['effect_power_w'] + p['effect_b']).tanh()
         return units, effects
@@ -1507,7 +1538,7 @@ class NeuralPolicy:
         real[:len(encoded['entities'])] = True
         pixels = coarse_pixels(encoded['cells'], side*MAP_POOL)
         image = scatter_sum(scattered*Tensor(scatter_weights(pixels, real, side)[:, None]), pixels, side)
-        x = self._conv(concatenate([Tensor(map_planes(encoded, MAP_POOL)), image]), 'map_project').relu()
+        x = self._conv(concatenate([Tensor(map_planes(encoded, MAP_POOL, config)), image]), 'map_project').relu()
         for stage in range(MAP_STAGES):
             x = self._conv(x, f'map_down{stage}', 2, 1).relu()
         for block in range(MAP_RESIDUAL_BLOCKS):

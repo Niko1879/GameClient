@@ -223,7 +223,9 @@ class AlphaStarTorchPolicy(TorchPolicyV3):
         planes = (planes[:, :4*area].reshape(batch, 4, area)+1).log()/4
         attacked = (inputs['numeric'][:, :, UNDER_ATTACK_COLUMN]*real).to(static.dtype)
         alert = torch.zeros((batch, area), dtype=static.dtype, device=self.device).scatter_add(1, pixels, attacked).clamp_max(1)[:, None]
-        maps = torch.cat([static, visibility, planes, alert], dim=1).reshape(batch, -1, side, side)
+        # Relative positions: the idle-builder distance plane last (relative_positions, generals_policy.map_planes).
+        extra = [inputs['map_extra'].to(static.dtype)] if 'map_extra' in inputs else []
+        maps = torch.cat([static, visibility, planes, alert, *extra], dim=1).reshape(batch, -1, side, side)
         x = F.relu(F.conv2d(maps.to(image.dtype), p['map_project'][:, :planes_in], p['map_project_b'].flatten())+image)
         x = x.contiguous(memory_format=torch.channels_last)
         for stage in range(MAP_STAGES):

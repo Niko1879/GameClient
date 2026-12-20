@@ -1374,8 +1374,17 @@ Json mapFeatures()
             tech.push_back({{"id", static_cast<unsigned>(o->getID())}, {"type", o->getTemplate()->getName().str()},
                             {"position", position(o->getPosition())},
                             {"income", o->findUpdateModule(autoDeposit) != nullptr}});
-    Json result = reservedObject(8);
+    // The map's start positions (Player_N_Start waypoints): public, the lobby preview shows them. Relative positions
+    // read the enemy's start from them on two-start maps (scripts/relative_positions.py, 20 Dec 2026).
+    Json starts = Json::array();
+    for (int i = 1; i <= MAX_SLOTS; ++i) {
+        AsciiString name;
+        name.format("Player_%d_Start", i);
+        if (const Waypoint *w = TheTerrainLogic->getWaypointByName(name)) starts.push_back(position(w->getLocation()));
+    }
+    Json result = reservedObject(9);
     result["record"] = "map";
+    result["start_positions"] = std::move(starts);
     result["grid_size"] = gridSize;
     result["supply_sources"] = std::move(sources);
     result["tech_buildings"] = std::move(tech);

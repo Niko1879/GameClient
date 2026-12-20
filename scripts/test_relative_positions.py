@@ -1,0 +1,171 @@
+"""Relative positions (relative_positions.py, TODO #4, user 20 Dec 2026)."""
+from __future__ import annotations
+
+import copy
+import unittest
+
+import numpy as np
+import torch
+
+from generals_policy import MAP_CHANNELS, MAP_POOL, STATIC_MAP_CHANNELS, NeuralPolicy, map_planes
+from relative_positions import (RELATIVE_MAP_CHANNELS, RELATIVE_SCALE, enemy_start, idle_builder_plane, references,
+                                relative_static, relative_view)
+from test_alphagenerals import numpy_logp, observations, rows_for
+from test_network_alphastar import DeepNetworkTests
+from torch_policy_v3 import TorchPolicyV3
+
+
+def relative_fixture(starts=True):
+    """The effects fixture (entities, effects, cues) on a two-start map, relative config."""
+    name, config, observation, terrain = observations()[2]
+    config = {**config, 'positions': 'relative'}
+    terrain = dict(terrain)
+    if starts:
+        low, high = np.asarray(terrain['extent_low'][:2]), np.asarray(terrain['extent_high'][:2])
+        home = np.mean([e['position'][:2] for e in observation['own_entities']], axis=0)
+        terrain['start_positions'] = [[*home, 0.], [*(low+high-home), 0.]]
+    return config, observation, terrain
+
+
+class ReferenceTests(unittest.TestCase):
+    def test_enemy_start_is_the_other_of_two_starts_only(self):
+        home = [100., 100.]
+        self.assertEqual(enemy_start({'start_positions': [[110, 90, 0], [900, 900, 0]]}, home), [900, 900, 0])
+        self.assertIsNone(enemy_start({'start_positions': [[110, 90, 0], [900, 900, 0], [100, 900, 0]]}, home))
+        self.assertIsNone(enemy_start({}, home))
+        self.assertIsNone(enemy_start({'start_positions': [[1, 1, 0], [2, 2, 0]]}, None))
+
+    def test_references_use_the_canonical_frame(self):
+        low, span = np.asarray([0., 0.]), np.asarray([1000., 1000.])
+        plain = references([200, 300], [800, 700], low, span, False)
+        np.testing.assert_allclose(plain, [.2, .3, .8, .7, 1.])
+        rotated = references([800, 700], [200, 300], low, span, True)
+        np.testing.assert_allclose(rotated, [.2, .3, .8, .7, 1.])
+        np.testing.assert_allclose(references([200, 300], None, low, span, False), [.2, .3, 0, 0, 0])
+
+
+class ViewTests(unittest.TestCase):
+    def setUp(self):
+        config, observation, terrain = relative_fixture()
+        self.policy = NeuralPolicy(config, 5)
+        self.encoded = self.policy.encoder.encode(observation, terrain, 6)
+
+    def test_encoded_rows_carry_references(self):
+        refs = self.encoded['references']
+        self.assertEqual(refs[4], 1.)
+        # The canonical frame puts the own start in the low half, the enemy's opposite it.
+        np.testing.assert_allclose(refs[:2]+refs[2:4], [1., 1.], atol=1e-9)
+
+    def test_entities_see_offsets_never_coordinates(self):
+        e, view = self.encoded, relative_view(self.policy.config, self.encoded)
+        count, span, refs = e['entity_count'] if 'entity_count' in e else len(e['entities']), e['span'], e['references']
+        xy = e['numeric'][:count, :2]
+        np.testing.assert_allclose(view['numeric'][:count, :2], (xy-refs[:2])*span/RELATIVE_SCALE)
+        np.testing.assert_array_equal(view['numeric'][:, 2:], e['numeric'][:, 2:])
+        np.testing.assert_array_equal(e['numeric'][:count, :2], xy)  # the row is unchanged
+        position = view['position'][:count]
+        np.testing.assert_allclose(position[:, :2], (refs[:2]-xy)*span/RELATIVE_SCALE)
+        np.testing.assert_allclose(position[:, 2], np.hypot(*position[:, :2].T))
+        np.testing.assert_allclose(position[:, 3:5], (refs[2:4]-xy)*span/RELATIVE_SCALE)
+        self.assertTrue((position[:, 6] == 1).all())
+
+    def test_moving_the_whole_scene_leaves_entity_offsets_alone(self):
+        shifted = dict(self.encoded, numeric=self.encoded['numeric'].copy(), references=self.encoded['references'].copy())
+        count = len(self.encoded['entities'])
+        shifted['numeric'][:count, :2] += .05
+        shifted['references'][:4] += .05
+        a = relative_view(self.policy.config, self.encoded)['numeric'][:count, :2]
+        b = relative_view(self.policy.config, shifted)['numeric'][:count, :2]
+        np.testing.assert_allclose(a, b, atol=1e-12)
+
+    def test_rally_tasks_and_effects_are_relative(self):
+        e, view = self.encoded, relative_view(self.policy.config, self.encoded)
+        span, refs = e['span'], e['references']
+        placed = e['effect_numeric'][:, 3] > 0
+        self.assertTrue(placed.any())
+        np.testing.assert_allclose(view['effect_numeric'][placed, :2], (e['effect_numeric'][placed, :2]-refs[:2])*span/RELATIVE_SCALE)
+        from unit_tasks import TASKS
+        flag, point = len(TASKS)+2, len(TASKS)+3
+        has = e['task_numeric'][:, flag] > .5
+        np.testing.assert_allclose(view['task_numeric'][has, point:point+2],
+                                   (e['task_numeric'][has, point:point+2]-refs[:2])*span/RELATIVE_SCALE)
+        np.testing.assert_array_equal(view['task_numeric'][~has, point:point+2], 0)
+
+    def test_the_static_map_holds_offsets_and_the_enemy_start(self):
+        static = relative_static(self.encoded)
+        self.assertEqual(static.shape[1], STATIC_MAP_CHANNELS+3)
+        side = int(round(len(static)**.5))
+        refs, span = self.encoded['references'], self.encoded['span']
+        corner = np.asarray([.5, .5])/side
+        np.testing.assert_allclose(static[0, 3:5], (corner-refs[:2])*span/RELATIVE_SCALE)
+        np.testing.assert_allclose(static[0, -3:-1], (corner-refs[2:4])*span/RELATIVE_SCALE)
+        self.assertTrue((static[:, -1] == 1).all())
+        np.testing.assert_array_equal(static[:, [0, 1, 2, 5, 6]], self.encoded['map_static'][:, [0, 1, 2, 5, 6]])
+        planes = map_planes(self.encoded, MAP_POOL, self.policy.config)
+        self.assertEqual(planes.shape[0], MAP_CHANNELS+RELATIVE_MAP_CHANNELS)
+
+    def test_idle_builder_plane_is_zero_at_an_idle_dozer_and_one_without(self):
+        from unit_tasks import TASKS
+        e = dict(self.encoded, task_numeric=self.encoded['task_numeric'].copy(),
+                 production_ready=self.encoded['production_ready'].copy())
+        count = len(e['entities'])
+        e['task_numeric'][:count, TASKS.index('idle')] = 0
+        np.testing.assert_array_equal(idle_builder_plane(e, 16), 1)
+        e['production_ready'][0, 0] = True
+        e['task_numeric'][0, TASKS.index('idle')] = 1
+        plane = idle_builder_plane(e, 16)
+        x, y = np.clip((e['numeric'][0, :2]*16).astype(int), 0, 15)
+        self.assertLess(plane[y*16+x], 1/16*max(e['span'])/RELATIVE_SCALE)
+        self.assertLess(plane.min(), plane.max())
+
+    def test_rows_without_references_are_refused(self):
+        plain = {k: v for k, v in self.encoded.items() if k != 'references'}
+        with self.assertRaises(ValueError):
+            relative_view(self.policy.config, plain)
+
+    def test_absolute_is_the_default_and_unknown_modes_fail(self):
+        from relative_positions import relative
+        self.assertFalse(relative({}))
+        with self.assertRaises(ValueError):
+            relative({'positions': 'polar'})
+
+
+class RelativeHeadAgreementTests(unittest.TestCase):
+    def test_numpy_and_torch_agree_with_relative_positions(self):
+        for starts in (True, False):
+            config, observation, terrain = relative_fixture(starts)
+            policy = NeuralPolicy(config, 5)
+            self.assertEqual(policy.parameters['map_project'].data.shape[1],
+                             MAP_CHANNELS+RELATIVE_MAP_CHANNELS+policy.parameters['map_project'].data.shape[0])
+            rows = rows_for(policy, observation, terrain)
+            model = TorchPolicyV3(policy, dtype=torch.float64)
+            encoded = [row['encoded'] for row in rows]
+            output = model.teacher_heads(encoded, [row['target'] for row in rows], *model.events(encoded))
+            expected = [numpy_logp(policy, row)[0] for row in rows]
+            with self.subTest(starts=starts):
+                np.testing.assert_allclose(output['logp'].detach().numpy(), expected, rtol=1e-9, atol=1e-9)
+
+    def test_relative_inputs_change_the_scores(self):
+        config, observation, terrain = relative_fixture()
+        absolute = NeuralPolicy({k: v for k, v in config.items() if k != 'positions'}, 5)
+        relative_policy = NeuralPolicy(config, 5)
+        row = rows_for(relative_policy, observation, terrain)[1]
+        # Same seed, same shapes apart from map_project: the scores differ because the inputs do.
+        self.assertNotAlmostEqual(numpy_logp(absolute, row)[0], numpy_logp(relative_policy, row)[0], places=6)
+
+
+class AbsoluteDeepNetworkTests(DeepNetworkTests):
+    """The fixtures default to relative positions (default_config): every deep-network test (learn, checkpoint,
+    play through torch) again with absolute positions, the A/B control and every checkpoint before 20 Dec."""
+    extra = {'effects': 'map', 'positions': 'absolute'}
+
+    def test_positions_are_model_only(self):
+        from event_store import feature_identity
+        from test_network_alphastar import variant_config
+        relative_policy = NeuralPolicy(variant_config('deep', effects='map')[0], parameters=False)
+        self.assertEqual(relative_policy.config['positions'], 'relative')
+        self.assertEqual(feature_identity(self.policy), feature_identity(relative_policy))
+
+
+if __name__ == '__main__':
+    unittest.main()

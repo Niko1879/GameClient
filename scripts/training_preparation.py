@@ -135,12 +135,18 @@ def encode_values(spec, encoded):
     commands = np.zeros((batch, count, command_slots), dtype=np.int64)
     command_states = np.zeros((batch, count, command_slots, 2), dtype=spec.float_dtype)
     valid, real, own, visible = [np.zeros((batch, count), dtype=bool) for _ in range(4)]
+    # Relative positions (relative_positions, model-only): the replaced inputs, per row; the rows keep absolute
+    # positions for scattering and effect painting below.
+    from relative_positions import idle_builder_plane, relative, relative_static, relative_view
+    views = [relative_view(spec.config, row) for row in encoded] if relative(spec.config) else None
     for index, row in enumerate(encoded):
         length = len(row['numeric'])
         width = row['numeric'].shape[1]
-        numeric[index, :length, :width] = row['numeric']
-        numeric[index, :length, width:numeric_size] = row['extra_numeric']
-        numeric[index, :length, numeric_size:derived_end] = derived_inputs(row['numeric'])
+        view = row if views is None else views[index]
+        numeric[index, :length, :width] = view['numeric']
+        numeric[index, :length, width:numeric_size] = view['extra_numeric']
+        numeric[index, :length, numeric_size:derived_end] = derived_inputs(
+            row['numeric'], None if views is None else view['position'])
         types[index, :length] = row['types']
         queue_units[index, :length], queue_upgrades[index, :length] = row['queue_units'], row['queue_upgrades']
         upgrades[index, :length] = row['entity_upgrades']
@@ -150,7 +156,7 @@ def encode_values(spec, encoded):
         entities = row['entity_count'] if 'entity_count' in row else len(row['entities'])
         real[index, :entities] = True
         channels[index, :entities] = count_channels(row['numeric'], entities)
-        terrain = row['map_static']
+        terrain = row['map_static'] if views is None else relative_static(row)
         if id(terrain) not in static_ids:
             static_ids[id(terrain)] = len(statics)
             statics.append(pooled_terrain(terrain, side))
@@ -193,13 +199,15 @@ def encode_values(spec, encoded):
     effect_pixels, effect_placed = np.zeros((batch, effects), dtype=np.int64), np.zeros((batch, effects), dtype=spec.float_dtype)
     for index, row in enumerate(encoded):
         length = len(row['effect_numeric'])
-        effect_numeric[index, :length] = row['effect_numeric']
+        effect_numeric[index, :length] = row['effect_numeric'] if views is None else views[index]['effect_numeric']
         effect_types[index, :length], effect_powers[index, :length] = row['effect_types'], row['effect_powers']
         effect_valid[index, :length] = True
         if length:
             grid = np.clip((np.asarray(row['effect_numeric'])[:, :2]*side).astype(np.int64), 0, side-1)
             effect_pixels[index, :length] = coarse_pixels(grid[:, 1]*side+grid[:, 0], side)
             effect_placed[index, :length] = np.asarray(row['effect_numeric'])[:, 3] > 0
+    if views is not None:
+        values['map_extra'] = (np.stack([idle_builder_plane(row, side//MAP_POOL) for row in encoded])[:, None], 'float')
     values.update(effect_numeric=(effect_numeric, 'float'), effect_types=(effect_types, 'int64'),
                   effect_powers=(effect_powers, 'int64'), effect_valid=(effect_valid, 'bool'),
                   effect_pixels=(effect_pixels, 'int64'), effect_placed=(effect_placed, 'float'))
@@ -214,7 +222,8 @@ def encode_values(spec, encoded):
         for index, (row, rows) in enumerate(zip(encoded, owned))]), 'int64'
     for name, dtype in (('task_numeric', 'float'), ('task_relation_valid', 'bool'),
                         ('task_relation_features', 'float')):
-        values[name] = np.concatenate([np.asarray(row[name])[rows] for row, rows in zip(encoded, owned)]), dtype
+        source = encoded if name != 'task_numeric' or views is None else views
+        values[name] = np.concatenate([np.asarray(row[name])[rows] for row, rows in zip(source, owned)]), dtype
     # Unit groups (generals_policy.unit_groups) as gather indices into each row's tokens: its
     # entities (padded to `count`), then its effect tokens. Padding is never a group member.
     groups = unit_groups(own, owners, real)
