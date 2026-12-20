@@ -106,6 +106,11 @@ def pooled_terrain(terrain, side):
     return hit[1]
 
 
+def torch_uint8():
+    import torch
+    return torch.uint8
+
+
 def encode_values(spec, encoded):
     """Pad only this chunk's entity dimension; padding never enters attention/pooling."""
     batch, count = len(encoded), max(len(row['numeric']) for row in encoded)
@@ -208,6 +213,11 @@ def encode_values(spec, encoded):
             effect_placed[index, :length] = np.asarray(row['effect_numeric'])[:, 3] > 0
     if views is not None:
         values['map_extra'] = (np.stack([idle_builder_plane(row, side//MAP_POOL) for row in encoded])[:, None], 'float')
+        # Unit-pair distance buckets for the attention bias (relative_positions.pair_buckets), uint8 to the device.
+        from relative_positions import pair_buckets
+        buckets = [pair_buckets(row, count) for row in encoded]
+        values['ground_buckets'] = np.stack([g for g, _ in buckets]), torch_uint8()
+        values['line_buckets'] = np.stack([l for _, l in buckets]), torch_uint8()
     values.update(effect_numeric=(effect_numeric, 'float'), effect_types=(effect_types, 'int64'),
                   effect_powers=(effect_powers, 'int64'), effect_valid=(effect_valid, 'bool'),
                   effect_pixels=(effect_pixels, 'int64'), effect_placed=(effect_placed, 'float'))

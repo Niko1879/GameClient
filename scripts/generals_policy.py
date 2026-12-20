@@ -787,6 +787,9 @@ class Encoder:
         # entity columns: the references for relative positions (relative_positions; model-only, read time).
         from relative_positions import enemy_start, references
         encoded['references'] = references(home_position, enemy_start(terrain, home_position), low, span, rotated)
+        # The map's ground-distance table (ground_distance.py; zeros without one).
+        from ground_distance import key_array
+        encoded['ground_key'] = key_array(terrain)
         from unit_tasks import encode
         # Unit-task coordinates remain native world coordinates in the
         # transport snapshot; this helper rotates them exactly once.
@@ -898,6 +901,12 @@ class NeuralPolicy:
                 norm(f'ffn{layer}_{group}_ln', d)
                 w(f'ffn{layer}_{group}_in_w', (d, W['ffn']), math.sqrt(2)); b(f'ffn{layer}_{group}_in_b', W['ffn'])
                 w(f'ffn{layer}_{group}_out_w', (W['ffn'], d), .5); b(f'ffn{layer}_{group}_out_b', d)
+            # Relative positions: a per-head bias on unit-pair attention from their ground and straight-line distance
+            # buckets (relative_positions.pair_buckets); zero at first, so attention starts as without it.
+            from relative_positions import GROUND_BUCKETS, LINE_BUCKETS, relative
+            if relative(config):
+                b(f'attn{layer}_ground_bias', (GROUND_BUCKETS, W['heads']))
+                b(f'attn{layer}_line_bias', (LINE_BUCKETS, W['heads']))
         # Group outputs (plan Â§1c): final norm, attention pooling, attention keys and the unit maps.
         for g, group in enumerate(GROUPS):
             # Every group is pooled; effects painted on the map (token_groups) skip the transformer and its norm,
@@ -911,7 +920,18 @@ class NeuralPolicy:
                 w(f'scatter_{group}_w', (d, W['scatter']), .5); b(f'scatter_{group}_b', W['scatter'])
         # Spatial (plan Â§1d): map planes and unit maps, our ResNet, a 1x1 conv, flatten and FC.
         scatter = W['scatter']
-        c('map_project', scatter, map_channels(config)+scatter, 1)
+        c('map_project', scatter, MAP_CHANNELS+scatter, 1)
+        from relative_positions import RELATIVE_MAP_CHANNELS, RELATIVE_STATIC_CHANNELS, relative
+        if relative(config):
+            # Relative positions' extra planes (map_planes: after the static map, and the idle-builder plane after
+            # the dynamic ones), drawn from their own generator so every other weight starts as without them.
+            weight = self.parameters['map_project'].data
+            extra = np.random.default_rng([seed, 20261220]).normal(
+                0, math.sqrt(2)/math.sqrt(MAP_CHANNELS+scatter), (scatter, RELATIVE_MAP_CHANNELS, 1, 1))
+            self.parameters['map_project'] = Tensor(np.concatenate(
+                [weight[:, :STATIC_MAP_CHANNELS], extra[:, :RELATIVE_STATIC_CHANNELS],
+                 weight[:, STATIC_MAP_CHANNELS:MAP_CHANNELS], extra[:, RELATIVE_STATIC_CHANNELS:],
+                 weight[:, MAP_CHANNELS:]], axis=1), requires_grad=True)
         c('map_down0', max(1, m//2), scatter, 4)
         c('map_down1', m, max(1, m//2), 4)
         for block in range(MAP_RESIDUAL_BLOCKS):
@@ -1430,13 +1450,19 @@ class NeuralPolicy:
     def _conv(self, values, name, stride=1, padding=0):
         return conv2d(values, self.parameters[name], stride, padding)+self.parameters[name+'_b']
 
-    def _attend(self, q, k, v):
-        """Multi-head attention of query rows over source rows, heads concatenated."""
+    def _attend(self, q, k, v, bias=None):
+        """Multi-head attention of query rows over source rows, heads concatenated. bias: (layer, ground buckets,
+        line buckets) of each (query, source) pair, for relative positions' per-head distance bias."""
         W = widths(self.config)
         width, parts = W['head_width'], []
         for head in range(W['heads']):
             sl = slice(head*width, (head+1)*width)
-            weights = (q[:, sl] @ k[:, sl].transpose()/math.sqrt(width)).softmax(axis=1)
+            logits = q[:, sl] @ k[:, sl].transpose()/math.sqrt(width)
+            if bias is not None:
+                layer, ground, line = bias
+                p = self.parameters
+                logits = logits+p[f'attn{layer}_ground_bias'][(ground, head)]+p[f'attn{layer}_line_bias'][(line, head)]
+            weights = logits.softmax(axis=1)
             parts.append(weights @ v[:, sl])
         return concatenate(parts, axis=1)
 
@@ -1479,8 +1505,9 @@ class NeuralPolicy:
                        + p['power_embedding'][encoded['effect_powers']] @ p['effect_power_w'] + p['effect_b']).tanh()
         return units, effects
 
-    def _group_transformer(self, rows):
-        """Per-group features (Tensor (n_g, d), or None for an empty group) after the plan Â§1b layers."""
+    def _group_transformer(self, rows, pairs=None):
+        """Per-group features (Tensor (n_g, d), or None for an empty group) after the plan Â§1b layers.
+        pairs: (ground buckets, line buckets, members) for relative positions' unit-pair attention bias."""
         p, W = self.parameters, widths(self.config)
         inner = W['heads']*W['head_width']
         x = list(rows)
@@ -1499,7 +1526,13 @@ class NeuralPolicy:
                         parts.append(Tensor(np.zeros((len(value.data), inner))))
                         continue
                     pair = f'{name}_{GROUPS[s]}'
-                    parts.append(self._attend(normed[g] @ p[pair+'_q'], normed[s] @ p[pair+'_k'], normed[s] @ p[pair+'_v']))
+                    bias = None
+                    if pairs is not None and g < UNIT_GROUPS and s < UNIT_GROUPS:
+                        ground, line, members = pairs
+                        cross = np.ix_(members[g], members[s])
+                        bias = (layer, ground[cross].astype(np.int64), line[cross].astype(np.int64))
+                    parts.append(self._attend(normed[g] @ p[pair+'_q'], normed[s] @ p[pair+'_k'], normed[s] @ p[pair+'_v'],
+                                              bias))
                 value = value+concatenate(parts, axis=1) @ p[name+'_out_w']+p[name+'_out_b']
                 hidden = (self._layer_norm(value, ffn+'_ln') @ p[ffn+'_in_w']+p[ffn+'_in_b']).relu()
                 updated.append(value+hidden @ p[ffn+'_out_w']+p[ffn+'_out_b'])
@@ -1597,7 +1630,9 @@ class NeuralPolicy:
         owners = [e['owner'] for e in encoded['entities']]+[-1]*(count-real)
         groups = unit_groups(encoded['own'], owners, np.arange(count) < real)
         members = [np.flatnonzero(groups == g) for g in range(UNIT_GROUPS)]
-        final = self._group_transformer([units[rows] if len(rows) else None for rows in members]+[effects])
+        from relative_positions import pair_buckets, relative
+        pairs = (*pair_buckets(encoded, count), members) if relative(self.config) else None
+        final = self._group_transformer([units[rows] if len(rows) else None for rows in members]+[effects], pairs)
         units = final[:UNIT_GROUPS]
         def project(name, width, activation=False):
             values = [None if value is None else value @ p[f'{name}_{GROUPS[g]}_w']+p[f'{name}_{GROUPS[g]}_b']

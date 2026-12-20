@@ -1,5 +1,9 @@
 """Small vanilla China fixtures shared by the policy, learner and pipeline tests."""
+import atexit
 import copy
+import os
+import shutil
+import tempfile
 
 import numpy as np
 
@@ -65,9 +69,29 @@ def entity(identifier, name, own, position, visible=True, **changes):
     return row
 
 
+# Ground-distance tables (ground_distance.py) for the fixture maps, in a temporary cache the tests read.
+GROUND_CACHE = tempfile.mkdtemp(prefix='ground-distance-test-')
+atexit.register(shutil.rmtree, GROUND_CACHE, True)
+os.environ['GENERALS_GROUND_CACHE'] = GROUND_CACHE
+
+
+def ground_table(key='00000000000000f1', extent=1000., side=16, walled=False):
+    """An open map's table (straight-line steps of 2 world units between the coarse cells' centres); walled: the
+    last column of cells unreachable. Returns the map record's 'ground_distance' entry."""
+    from ground_distance import UNREACHABLE, write_table
+    centres = (np.stack(np.meshgrid(np.arange(side), np.arange(side)), axis=-1).reshape(-1, 2)+.5)*extent/side
+    steps = np.round(np.sqrt(((centres[:, None]-centres[None])**2).sum(axis=-1))/2)
+    if walled:
+        wall = np.arange(side*side) % side == side-1
+        steps[np.ix_(wall, ~wall)] = steps[np.ix_(~wall, wall)] = UNREACHABLE
+    if not os.path.exists(os.path.join(GROUND_CACHE, key+'.gd')):  # Written once: a mapped table can't be replaced.
+        write_table(GROUND_CACHE, key, steps)
+    return {'key': key, 'side': side, 'step_units': 2}
+
+
 def observation_fixture():
     terrain = {'grid_size': 32, 'extent_low': [0, 0, 0], 'extent_high': [1000, 1000, 100],
-               'height': [0] * 1024, 'cliff': [0] * 1024}
+               'height': [0] * 1024, 'cliff': [0] * 1024, 'ground_distance': ground_table()}
     observation = {'player': {'index': 2, 'faction': 'FactionChina', 'cash': 10000,
                               'power_production': 0, 'power_consumption': 0, 'radar': False,
                               'rank': 1, 'skill_points': 0, 'rank_progress': .25, 'science_points': 1, 'dead': False,

@@ -55,8 +55,10 @@ class GeneralsEnv:
         self.request_lock = threading.Lock()
         self.responses = queue.Queue()
         self.log = Path(log_path).open('w', encoding='utf-8') if log_path else None
+        # Each map's ground-distance table, computed once and cached (ground_distance.py; older engines skip the flag).
+        from ground_distance import engine_arguments
         self.process = subprocess.Popen(
-            [str(self.executable), '-win' if headed else '-headless', '-selfPlay', '-noshellmap'],
+            [str(self.executable), '-win' if headed else '-headless', '-selfPlay', '-noshellmap', *engine_arguments()],
             cwd=self.executable.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,  # bytes: a binary state's observations follow its line raw
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)

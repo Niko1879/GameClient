@@ -38,7 +38,7 @@ class TensorStager:
             self.reap()
         groups = defaultdict(list)
         dtypes = {torch.float32: np.float32, torch.float64: np.float64,
-                  torch.int64: np.int64, torch.bool: np.bool_}
+                  torch.int64: np.int64, torch.bool: np.bool_, torch.uint8: np.uint8}
         # Preparation tags arrays; 'float' follows the learner's precision.
         tags = {'float': self.model.dtype, 'int64': torch.int64, 'bool': torch.bool}
         for name, (value, dtype) in values.items():

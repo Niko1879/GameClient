@@ -138,18 +138,22 @@ class TorchPolicyV3(nn.Module):
                             + F.embedding(inputs['effect_powers'], p['power_embedding']) @ p['effect_power_w'] + p['effect_b'])
         return entity, tokens.to(entity.dtype)
 
-    def attend(self, q, k, v, some, mask):
+    def attend(self, q, k, v, some, mask, bias=None):
         """Masked multi-head attention of (batch, heads, queries, width) over (batch, heads, sources, width).
 
         mask: (batch, 1, 1, sources), with every entry set for a row whose source group is empty;
-        some: (batch, 1, 1) whether it has any, so such a row gets zeros, as the reference."""
+        some: (batch, 1, 1) whether it has any, so such a row gets zeros, as the reference.
+        bias: (batch, heads, queries, sources) added to the scores (relative positions' distance bias)."""
+        if bias is not None:
+            mask = torch.where(mask, bias.to(q.dtype), torch.tensor(float('-inf'), dtype=q.dtype, device=q.device))
         return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)*some[..., None].to(q.dtype)
 
-    def group_transformer(self, groups, valid):
+    def group_transformer(self, groups, valid, pairs=None):
         """Per-group features after the plan's layers; groups[g] is (batch, n_g, d), valid[g] (batch, n_g).
 
         One projection per group carries its queries to every source and its keys and values for every
-        query group; each (query group, source group) pair is one fused attention."""
+        query group; each (query group, source group) pair is one fused attention. pairs[(g, s)]: (ground, line)
+        bucket indices (batch, n_g, n_s) of unit-group pairs, for relative positions' per-head distance bias."""
         p, x, names = self.weights, list(groups), self.groups
         heads, width = self.widths['heads'], self.widths['head_width']
         G = range(len(names))
@@ -167,7 +171,13 @@ class TorchPolicyV3(nn.Module):
             updated = []
             for g, value in enumerate(x):
                 name, ffn = f'attn{layer}_{names[g]}', f'ffn{layer}_{names[g]}'
-                parts = [self.attend(projected[g][s], projected[s][len(names)+g], projected[s][2*len(names)+g], some[s], masks[s])
+                def bias(s):
+                    if not pairs or (g, s) not in pairs:
+                        return None
+                    ground, line = pairs[(g, s)]
+                    return (p[f'attn{layer}_ground_bias'][ground]+p[f'attn{layer}_line_bias'][line]).permute(0, 3, 1, 2)
+                parts = [self.attend(projected[g][s], projected[s][len(names)+g], projected[s][2*len(names)+g], some[s], masks[s],
+                                     bias(s))
                          for s in group_sources(g, len(names))]
                 parts = torch.cat(parts, dim=1).transpose(1, 2).flatten(2)  # (batch, n, blocks*heads*width)
                 value = value+parts @ p[name+'_out_w']+p[name+'_out_b']
@@ -277,7 +287,14 @@ class TorchPolicyV3(nn.Module):
         index = [inputs[f'group{g}_index'] for g in range(len(names))]
         valid = [inputs[f'group{g}_valid'] for g in range(len(names))]
         groups = [flat.gather(1, rows[:, :, None].expand(-1, -1, flat.shape[-1])) for rows in index]
-        final = self.group_transformer(groups, valid)
+        pairs = None
+        if 'ground_buckets' in inputs:  # Relative positions: each unit-group pair's distance buckets, gathered once.
+            rows = torch.arange(entity.shape[0], device=entity.device)[:, None, None]
+            ground, line = inputs['ground_buckets'].long(), inputs['line_buckets'].long()
+            pairs = {(g, s): (ground[rows, index[g][:, :, None], index[s][:, None, :]],
+                              line[rows, index[g][:, :, None], index[s][:, None, :]])
+                     for g in range(UNIT_GROUPS) for s in range(UNIT_GROUPS)}
+        final = self.group_transformer(groups, valid, pairs)
         units = final[:UNIT_GROUPS]
         features = self.entity_order(units, index[:UNIT_GROUPS], valid[:UNIT_GROUPS], count)
         keys = self.entity_order([value @ p[f'key_{names[g]}_w']+p[f'key_{names[g]}_b'] for g, value in enumerate(units)],

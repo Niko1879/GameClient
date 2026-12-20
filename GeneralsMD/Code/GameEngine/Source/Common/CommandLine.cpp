@@ -495,6 +495,14 @@ Int parseTrainingBaseFaction(char *args[], int num)
     return 2;
 }
 
+Int parseTrainingGroundCache(char *args[], int num)
+{
+    if (num < 2 || !TrainingExporterSetGroundCache(args[1])) {
+        printf("-trainingGroundCache requires a directory\n"); exit(1);
+    }
+    return 2;
+}
+
 Int parseSelfPlay(char *args[], int num)
 {
     SelfPlayConfigure();
@@ -1270,6 +1278,7 @@ static CommandLineParam paramsForStartup[] =
     { "-trainingQuietCapture", parseTrainingQuietCapture },
     { "-trainingAllPlayers", parseTrainingAllPlayers },
     { "-trainingBaseFaction", parseTrainingBaseFaction },
+    { "-trainingGroundCache", parseTrainingGroundCache },
     { "-trainingInterval", parseTrainingInterval },
     { "-selfPlay", parseSelfPlay },
 

@@ -409,6 +409,9 @@ def export(args):
             'Incomplete export already exists; choose a new output directory')
     replay_arg = os.path.relpath(replay, user_data / "Replays")
     options = ["-trainingInterval", str(args.interval_ms), '-trainingPlacement', getattr(args, 'placement_mode', 'fast')]
+    # Each map's ground-distance table, computed once and cached (ground_distance.py; older engines skip the flag).
+    from ground_distance import engine_arguments
+    options.extend(engine_arguments())
     if binary:
         options.extend(['-trainingFormat', args.storage])
     # all_players: every playable side's own observations, not only China's (the critic export, critic_export.py).

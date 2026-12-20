@@ -8,8 +8,9 @@ import numpy as np
 import torch
 
 from generals_policy import MAP_CHANNELS, MAP_POOL, STATIC_MAP_CHANNELS, NeuralPolicy, map_planes
-from relative_positions import (RELATIVE_MAP_CHANNELS, RELATIVE_SCALE, enemy_start, idle_builder_plane, references,
-                                relative_static, relative_view)
+from relative_positions import (DISTANCE_EDGES, GROUND_BUCKETS, GROUND_FAR, RELATIVE_MAP_CHANNELS, RELATIVE_SCALE,
+                                RELATIVE_STATIC_CHANNELS, _Ground, enemy_start, idle_builder_plane, pair_buckets,
+                                references, relative_static, relative_view)
 from test_alphagenerals import numpy_logp, observations, rows_for
 from test_network_alphastar import DeepNetworkTests
 from torch_policy_v3 import TorchPolicyV3
@@ -65,9 +66,13 @@ class ViewTests(unittest.TestCase):
         np.testing.assert_array_equal(e['numeric'][:count, :2], xy)  # the row is unchanged
         position = view['position'][:count]
         np.testing.assert_allclose(position[:, :2], (refs[:2]-xy)*span/RELATIVE_SCALE)
-        np.testing.assert_allclose(position[:, 2], np.hypot(*position[:, :2].T))
         np.testing.assert_allclose(position[:, 3:5], (refs[2:4]-xy)*span/RELATIVE_SCALE)
         self.assertTrue((position[:, 6] == 1).all())
+        # Ground distance on the open fixture map: between the coarse cells' centres (16 x 16 over 1000 units).
+        def centre(points):
+            return (np.floor(np.asarray(points)*16).clip(0, 15)+.5)/16
+        expected = np.round(np.hypot(*((centre(xy)-centre(refs[None, :2]))*span).T)/2)*2/RELATIVE_SCALE
+        np.testing.assert_allclose(position[:, 2], expected)
 
     def test_moving_the_whole_scene_leaves_entity_offsets_alone(self):
         shifted = dict(self.encoded, numeric=self.encoded['numeric'].copy(), references=self.encoded['references'].copy())
@@ -93,13 +98,17 @@ class ViewTests(unittest.TestCase):
 
     def test_the_static_map_holds_offsets_and_the_enemy_start(self):
         static = relative_static(self.encoded)
-        self.assertEqual(static.shape[1], STATIC_MAP_CHANNELS+3)
+        self.assertEqual(static.shape[1], STATIC_MAP_CHANNELS+RELATIVE_STATIC_CHANNELS)
         side = int(round(len(static)**.5))
         refs, span = self.encoded['references'], self.encoded['span']
         corner = np.asarray([.5, .5])/side
         np.testing.assert_allclose(static[0, 3:5], (corner-refs[:2])*span/RELATIVE_SCALE)
-        np.testing.assert_allclose(static[0, -3:-1], (corner-refs[2:4])*span/RELATIVE_SCALE)
-        self.assertTrue((static[:, -1] == 1).all())
+        np.testing.assert_allclose(static[0, -5:-3], (corner-refs[2:4])*span/RELATIVE_SCALE)
+        self.assertTrue((static[:, -3] == 1).all())
+        ground = _Ground(self.encoded)
+        home = int(ground.cells(refs[None, :2])[0])
+        self.assertEqual(static[:, -2].min(), 0)  # zero at the own start's cell
+        self.assertAlmostEqual(static[0, -2], ground.between([0], [home])[0])
         np.testing.assert_array_equal(static[:, [0, 1, 2, 5, 6]], self.encoded['map_static'][:, [0, 1, 2, 5, 6]])
         planes = map_planes(self.encoded, MAP_POOL, self.policy.config)
         self.assertEqual(planes.shape[0], MAP_CHANNELS+RELATIVE_MAP_CHANNELS)
@@ -110,13 +119,52 @@ class ViewTests(unittest.TestCase):
                  production_ready=self.encoded['production_ready'].copy())
         count = len(e['entities'])
         e['task_numeric'][:count, TASKS.index('idle')] = 0
-        np.testing.assert_array_equal(idle_builder_plane(e, 16), 1)
+        np.testing.assert_array_equal(idle_builder_plane(e, 16), GROUND_FAR)
         e['production_ready'][0, 0] = True
         e['task_numeric'][0, TASKS.index('idle')] = 1
         plane = idle_builder_plane(e, 16)
         x, y = np.clip((e['numeric'][0, :2]*16).astype(int), 0, 15)
-        self.assertLess(plane[y*16+x], 1/16*max(e['span'])/RELATIVE_SCALE)
+        self.assertEqual(plane[y*16+x], 0)
         self.assertLess(plane.min(), plane.max())
+
+    def test_pair_buckets_follow_ground_and_line_distance(self):
+        ground, line = pair_buckets(self.encoded)
+        count = len(self.encoded['entities'])
+        self.assertTrue((np.diag(ground)[:count] == 0).all())
+        np.testing.assert_array_equal(ground[:count, :count], ground[:count, :count].T)
+        xy = self.encoded['numeric'][:count, :2]*self.encoded['span']
+        far = int(np.argmax(np.hypot(*(xy-xy[0]).T)))
+        expected = np.searchsorted(DISTANCE_EDGES, np.hypot(*(xy[far]-xy[0])), side='right')
+        self.assertEqual(line[0, far], expected)
+        self.assertGreater(ground[0, far], 0)
+        self.assertFalse(ground[count:].any() or line[:, count:].any())
+
+    def test_a_wall_makes_ground_far_and_its_own_bucket(self):
+        from test_fixtures import ground_table
+        e = dict(self.encoded, ground_key=np.frombuffer(bytes.fromhex(ground_table('00000000000000f2', walled=True)['key']),
+                                                        dtype=np.uint8).copy())
+        ground = _Ground(e)
+        self.assertEqual(ground.between([0], [15])[0], GROUND_FAR)  # the last column is cut off
+        self.assertLess(ground.between([0], [14])[0], GROUND_FAR)
+        e['numeric'] = e['numeric'].copy()
+        e['cells'] = np.asarray(e['cells']).copy()
+        e['cells'][1] = 31  # stored 32-grid cell (31, 0): coarse (15, 0), behind the wall
+        buckets, _ = pair_buckets(e)
+        self.assertEqual(buckets[0, 1], GROUND_BUCKETS-1)
+
+    def test_rotated_rows_read_the_table_in_native_order(self):
+        from ground_distance import write_table
+        from test_fixtures import GROUND_CACHE
+        steps = np.tile(np.arange(256), (256, 1))  # distance = the target's native cell
+        key = '00000000000000f3'
+        import os
+        if not os.path.exists(os.path.join(GROUND_CACHE, key+'.gd')):
+            write_table(GROUND_CACHE, key, steps)
+        e = dict(self.encoded, ground_key=np.frombuffer(bytes.fromhex(key), dtype=np.uint8).copy(), rotated=True)
+        ground = _Ground(e)
+        plane = ground.plane(0)
+        # Canonical cell c is native 255-c when rotated.
+        np.testing.assert_allclose(plane*RELATIVE_SCALE/2, 255-np.arange(256))
 
     def test_rows_without_references_are_refused(self):
         plain = {k: v for k, v in self.encoded.items() if k != 'references'}
@@ -135,6 +183,11 @@ class RelativeHeadAgreementTests(unittest.TestCase):
         for starts in (True, False):
             config, observation, terrain = relative_fixture(starts)
             policy = NeuralPolicy(config, 5)
+            # Non-zero distance biases, so their wiring counts (they start at zero).
+            rng = np.random.default_rng(3)
+            for name, parameter in policy.parameters.items():
+                if name.endswith(('_ground_bias', '_line_bias')):
+                    parameter.data[:] = rng.normal(0, 1, parameter.data.shape)
             self.assertEqual(policy.parameters['map_project'].data.shape[1],
                              MAP_CHANNELS+RELATIVE_MAP_CHANNELS+policy.parameters['map_project'].data.shape[0])
             rows = rows_for(policy, observation, terrain)

@@ -15,6 +15,9 @@ void TrainingExporterSetScheduledQuietCapture(Bool scheduled);
 void TrainingExporterSetAllPlayers(Bool all);
 // -trainingBaseFaction China|USA|GLA: whose players are exported (default China). FALSE for an unknown name.
 Bool TrainingExporterSetBaseFaction(const char *base);
+// -trainingGroundCache DIR: where each map's ground-distance table is cached (computed once per map; the map record
+// names it). FALSE for an empty directory.
+Bool TrainingExporterSetGroundCache(const char *directory);
 void TrainingExporterBuildResult(const GameMessage *message, const Object *building);
 Bool TrainingExporterIsEnabled();
 Bool TrainingExporterBegin(const AsciiString &replay);

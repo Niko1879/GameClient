@@ -191,6 +191,17 @@ def main():
     # event_policy.SCIENCE_ORDERS resolves next to code/: the scripted science buyer every EventActor loads.
     (output/'replay-runtime').mkdir()
     shutil.copy2(ROOT/'replay-runtime/science-orders.json', output/'replay-runtime/science-orders.json')
+    # Relative positions read each map's ground-distance table (ground_distance.py): ship every cached table (~32 MB a
+    # map; the manifests do not list the maps, and a missing table fails the read loudly).
+    from relative_positions import relative
+    if relative(doc['config']):
+        import ground_distance
+        tables = sorted(ground_distance.cache_directory().glob('*.gd'))
+        if not tables:
+            raise ValueError('Relative positions need the ground-distance tables (export with the current engine)')
+        (output/'replay-runtime/ground-distance').mkdir()
+        for table in tables:
+            shutil.copy2(table, output/'replay-runtime/ground-distance'/table.name)
     for name, text in (('setup.sh', SETUP), ('train.sh', TRAIN.replace('TRAIN_SEED', str(args.train_seed)))):
         (output/name).write_text(text, encoding='utf-8', newline='\n')
     summary = {'schema': 1, 'kind': 'generals_cloud_training_bundle', 'created': time.time(),

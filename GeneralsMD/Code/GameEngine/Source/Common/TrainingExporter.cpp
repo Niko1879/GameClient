@@ -57,8 +57,14 @@
 #include "GameClient/MapUtil.h"
 #include "Common/TrainingBinary.h"
 #include "gitinfo.h"
+#include "GameLogic/AIPathfind.h"
+#include "Common/CriticalSection.h"
 #include <filesystem>
 #include <fstream>
+#include <thread>
+#include <chrono>
+#include <atomic>
+#include <vector>
 #include <iostream>
 #include <memory>
 #include <array>
@@ -1348,6 +1354,191 @@ Coord3D gridPoint(const Region3D &region, int x, int y)
     return p;
 }
 
+// Ground distances between the cells of the model's 64 x 64 map grid (scripts/ground_distance.py, user 20 Dec 2026),
+// static per map: shortest paths on the pathfinding grid (PATHFIND_CELL_SIZE world units a cell) over clear ground
+// and bridges, ignoring structures, water and cliffs block. Computed once per map and cached in the
+// -trainingGroundCache directory as <key>.gd, the key hashing the passability grid; the map record names the key.
+// File: "GDIST001", int32 side, int32 world units per step, then uint16 [source cell][target cell], row-major cells
+// (y*side+x, native orientation), in steps (GROUND_UNREACHABLE: no ground path or no passable point in a cell).
+static std::string groundCacheDirectory;
+static const int GROUND_SIDE = 64;  // map_side*SCATTER_SCALE/MAP_POOL in scripts/generals_policy.py
+static const int GROUND_STEP_UNITS = 2;  // world units per distance step: straight 5 steps (10), diagonal 7 (~14.1)
+static const unsigned short GROUND_UNREACHABLE = 0xFFFF;
+
+namespace {
+struct PassabilityGrid {
+    int x0 = 0, y0 = 0, width = 0, height = 0;
+    std::vector<unsigned char> passable;
+    bool at(int x, int y) const { return x >= 0 && y >= 0 && x < width && y < height && passable[y*width+x]; }
+};
+
+PassabilityGrid passabilityGrid(const Region3D &region)
+{
+    PassabilityGrid grid;
+    grid.x0 = static_cast<int>(floorf(region.lo.x/PATHFIND_CELL_SIZE_F));
+    grid.y0 = static_cast<int>(floorf(region.lo.y/PATHFIND_CELL_SIZE_F));
+    grid.width = static_cast<int>(floorf(region.hi.x/PATHFIND_CELL_SIZE_F))-grid.x0;
+    grid.height = static_cast<int>(floorf(region.hi.y/PATHFIND_CELL_SIZE_F))-grid.y0;
+    grid.passable.assign(static_cast<size_t>(std::max(grid.width, 0))*std::max(grid.height, 0), 0);
+    Pathfinder *pathfinder = TheAI ? TheAI->pathfinder() : nullptr;
+    if (!pathfinder) throw std::runtime_error("No pathfinder for ground distances");
+    for (int y = 0; y < grid.height; ++y) for (int x = 0; x < grid.width; ++x) {
+        const PathfindCell *cell = pathfinder->getCell(LAYER_GROUND, grid.x0+x, grid.y0+y);
+        if (!cell) continue;
+        const PathfindCell::CellType type = cell->getType();
+        // Structures (the start's buildings, civilian buildings) are not terrain: their ground counts as open.
+        grid.passable[y*grid.width+x] = type == PathfindCell::CELL_CLEAR || type == PathfindCell::CELL_OBSTACLE
+                                        || type == PathfindCell::CELL_RUBBLE;
+    }
+    // Bridges cross water and chasms: their decks are open ground.
+    for (Bridge *bridge = TheTerrainLogic->getFirstBridge(); bridge; bridge = bridge->getNext()) {
+        BridgeInfo info;
+        bridge->getBridgeInfo(&info);
+        const Coord3D corners[4] = {info.fromLeft, info.fromRight, info.toRight, info.toLeft};
+        float lo[2] = {corners[0].x, corners[0].y}, hi[2] = {corners[0].x, corners[0].y};
+        for (const Coord3D &c : corners) { lo[0] = std::min(lo[0], c.x); lo[1] = std::min(lo[1], c.y);
+                                           hi[0] = std::max(hi[0], c.x); hi[1] = std::max(hi[1], c.y); }
+        for (int y = static_cast<int>(lo[1]/PATHFIND_CELL_SIZE_F); y <= static_cast<int>(hi[1]/PATHFIND_CELL_SIZE_F); ++y)
+            for (int x = static_cast<int>(lo[0]/PATHFIND_CELL_SIZE_F); x <= static_cast<int>(hi[0]/PATHFIND_CELL_SIZE_F); ++x) {
+                const float px = (x+.5f)*PATHFIND_CELL_SIZE_F, py = (y+.5f)*PATHFIND_CELL_SIZE_F;
+                // Inside the deck's quadrilateral (convex; corners in order): every edge sees the point on one side.
+                int sign = 0; bool inside = true;
+                for (int i = 0; i < 4 && inside; ++i) {
+                    const Coord3D &a = corners[i], &b = corners[(i+1) % 4];
+                    const float cross = (b.x-a.x)*(py-a.y)-(b.y-a.y)*(px-a.x);
+                    const int s = cross > 0 ? 1 : cross < 0 ? -1 : 0;
+                    if (s && sign && s != sign) inside = false;
+                    if (s) sign = s;
+                }
+                const int gx = x-grid.x0, gy = y-grid.y0;
+                if (inside && gx >= 0 && gy >= 0 && gx < grid.width && gy < grid.height) grid.passable[gy*grid.width+gx] = 1;
+            }
+    }
+    return grid;
+}
+
+std::string groundKey(const PassabilityGrid &grid)
+{
+    uint64_t hash = 1469598103934665603ull;  // FNV-1a
+    auto mix = [&hash](const void *data, size_t size) {
+        for (size_t i = 0; i < size; ++i) { hash ^= static_cast<const unsigned char *>(data)[i]; hash *= 1099511628211ull; }
+    };
+    const int header[6] = {GROUND_SIDE, GROUND_STEP_UNITS, grid.x0, grid.y0, grid.width, grid.height};
+    mix(header, sizeof header);
+    mix(grid.passable.data(), grid.passable.size());
+    char text[17];
+    snprintf(text, sizeof text, "%016llx", static_cast<unsigned long long>(hash));
+    return text;
+}
+
+// One fine cell per coarse cell: the passable cell nearest its centre, inside it; -1 when it has none.
+std::vector<int> groundAnchors(const PassabilityGrid &grid, const Region3D &region)
+{
+    std::vector<int> anchors(GROUND_SIDE*GROUND_SIDE, -1);
+    const float cw = (region.hi.x-region.lo.x)/GROUND_SIDE, ch = (region.hi.y-region.lo.y)/GROUND_SIDE;
+    for (int cy = 0; cy < GROUND_SIDE; ++cy) for (int cx = 0; cx < GROUND_SIDE; ++cx) {
+        const float wx = region.lo.x+(cx+.5f)*cw, wy = region.lo.y+(cy+.5f)*ch;
+        const int fx0 = static_cast<int>(floorf((region.lo.x+cx*cw)/PATHFIND_CELL_SIZE_F))-grid.x0;
+        const int fx1 = static_cast<int>(floorf((region.lo.x+(cx+1)*cw-.001f)/PATHFIND_CELL_SIZE_F))-grid.x0;
+        const int fy0 = static_cast<int>(floorf((region.lo.y+cy*ch)/PATHFIND_CELL_SIZE_F))-grid.y0;
+        const int fy1 = static_cast<int>(floorf((region.lo.y+(cy+1)*ch-.001f)/PATHFIND_CELL_SIZE_F))-grid.y0;
+        float best = 1e30f;
+        for (int fy = fy0; fy <= fy1; ++fy) for (int fx = fx0; fx <= fx1; ++fx) {
+            if (!grid.at(fx, fy)) continue;
+            const float dx = (grid.x0+fx+.5f)*PATHFIND_CELL_SIZE_F-wx, dy = (grid.y0+fy+.5f)*PATHFIND_CELL_SIZE_F-wy;
+            if (dx*dx+dy*dy < best) { best = dx*dx+dy*dy; anchors[cy*GROUND_SIDE+cx] = fy*grid.width+fx; }
+        }
+    }
+    return anchors;
+}
+
+// Dial's algorithm (integer steps 5 and 7; no corner cutting) from every anchor: the table's rows.
+std::vector<unsigned short> groundTable(const PassabilityGrid &grid, const std::vector<int> &anchors)
+{
+    const int cells = GROUND_SIDE*GROUND_SIDE, size = grid.width*grid.height;
+    std::vector<unsigned short> table(static_cast<size_t>(cells)*cells, GROUND_UNREACHABLE);
+    std::vector<std::vector<int>> targets(size);
+    for (int c = 0; c < cells; ++c) if (anchors[c] >= 0) targets[anchors[c]].push_back(c);
+    std::atomic<int> next(0);
+    auto work = [&]() {
+        std::vector<uint32_t> distance(size);
+        std::vector<std::vector<int>> buckets(8);
+        for (int source; (source = next++) < cells;) {
+            if (anchors[source] < 0) continue;
+            std::fill(distance.begin(), distance.end(), UINT32_MAX);
+            unsigned short *row = &table[static_cast<size_t>(source)*cells];
+            distance[anchors[source]] = 0;
+            buckets[0].push_back(anchors[source]);
+            size_t pending = 1;
+            for (uint32_t d = 0; pending; ++d) {
+                std::vector<int> &bucket = buckets[d % 8];
+                while (!bucket.empty()) {
+                    const int i = bucket.back(); bucket.pop_back(); --pending;
+                    if (distance[i] != d) continue;
+                    for (int c : targets[i]) row[c] = static_cast<unsigned short>(std::min<uint32_t>(d, GROUND_UNREACHABLE-1));
+                    const int x = i % grid.width, y = i / grid.width;
+                    for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+                        if (!dx && !dy) continue;
+                        if (!grid.at(x+dx, y+dy)) continue;
+                        if (dx && dy && (!grid.at(x+dx, y) || !grid.at(x, y+dy))) continue;
+                        const uint32_t nd = d+(dx && dy ? 7 : 5);
+                        const int j = (y+dy)*grid.width+x+dx;
+                        if (nd < distance[j]) { distance[j] = nd; buckets[nd % 8].push_back(j); ++pending; }
+                    }
+                }
+            }
+        }
+    };
+    // A headless engine runs its allocator without locks (WinMain: one thread). The workers allocate, so lock it while
+    // they run; the main thread only waits for them.
+    struct AllocatorLocks {
+        CriticalSection dma, pool;
+        CriticalSection *savedDma, *savedPool;
+        AllocatorLocks() : savedDma(TheDmaCriticalSection), savedPool(TheMemoryPoolCriticalSection) {
+            if (!savedDma) TheDmaCriticalSection = &dma;
+            if (!savedPool) TheMemoryPoolCriticalSection = &pool;
+        }
+        ~AllocatorLocks() { TheDmaCriticalSection = savedDma; TheMemoryPoolCriticalSection = savedPool; }
+    } locks;
+    const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> pool;
+    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
+    work();
+    for (std::thread &t : pool) t.join();
+    return table;
+}
+
+// The map's ground-distance key, computing and caching its table first if the cache lacks it. Empty without a cache.
+std::string groundDistanceKey(const Region3D &region)
+{
+    if (groundCacheDirectory.empty()) return std::string();
+    const PassabilityGrid grid = passabilityGrid(region);
+    const std::string key = groundKey(grid);
+    const std::filesystem::path directory(groundCacheDirectory), path = directory/(key+".gd");
+    if (std::filesystem::exists(path)) return key;
+    const std::vector<unsigned short> table = groundTable(grid, groundAnchors(grid, region));
+    std::filesystem::create_directories(directory);
+    // Several exporters may compute the same map at once: each writes its own file and renames it into place.
+    const std::filesystem::path temporary = directory/(key+".gd."+std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()))
+        +"."+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".tmp");
+    {
+        std::ofstream out(temporary, std::ios::binary);
+        const int32_t header[2] = {GROUND_SIDE, GROUND_STEP_UNITS};
+        out.write("GDIST001", 8);
+        out.write(reinterpret_cast<const char *>(header), sizeof header);
+        out.write(reinterpret_cast<const char *>(table.data()), static_cast<std::streamsize>(table.size()*sizeof(unsigned short)));
+        if (!out) throw std::runtime_error("Cannot write the ground-distance table");
+    }
+    std::error_code error;
+    std::filesystem::rename(temporary, path, error);
+    if (error) {
+        std::filesystem::remove(temporary, error);
+        if (!std::filesystem::exists(path)) throw std::runtime_error("Cannot store the ground-distance table");
+    }
+    return key;
+}
+}  // namespace
+
 Json mapFeatures()
 {
     const Region3D region = extent();
@@ -1382,9 +1573,13 @@ Json mapFeatures()
         name.format("Player_%d_Start", i);
         if (const Waypoint *w = TheTerrainLogic->getWaypointByName(name)) starts.push_back(position(w->getLocation()));
     }
-    Json result = reservedObject(9);
+    Json result = reservedObject(10);
     result["record"] = "map";
     result["start_positions"] = std::move(starts);
+    // Ground distances: the cached table's key (absent without -trainingGroundCache).
+    const std::string groundKeyText = groundDistanceKey(region);
+    if (!groundKeyText.empty()) result["ground_distance"] = {{"key", groundKeyText}, {"side", GROUND_SIDE},
+                                                            {"step_units", GROUND_STEP_UNITS}};
     result["grid_size"] = gridSize;
     result["supply_sources"] = std::move(sources);
     result["tech_buildings"] = std::move(tech);
@@ -2097,6 +2292,12 @@ void TrainingExporterSetPlacementMode(Bool fullMask) { fullPlacementMask = fullM
 void TrainingExporterSetBinaryFormat(Bool binary) { binaryFormat = binary; }
 void TrainingExporterSetScheduledQuietCapture(Bool scheduled) { scheduledQuietCapture = scheduled; }
 void TrainingExporterSetAllPlayers(Bool all) { allPlayersExport = all; }
+Bool TrainingExporterSetGroundCache(const char *directory)
+{
+    groundCacheDirectory = directory ? directory : "";
+    return !groundCacheDirectory.empty();
+}
+
 Bool TrainingExporterSetBaseFaction(const char *base)
 {
     static const char *const BASES[] = {"China", "USA", "GLA"};
