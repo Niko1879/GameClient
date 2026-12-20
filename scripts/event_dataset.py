@@ -115,10 +115,16 @@ def apm_blanked(match_key, player):
     return int.from_bytes(digest[:8], 'little') < APM_BLANK*2**64
 
 
-def delay_targets(rows):
+def delay_targets(rows, end_frame=None):
     """Set row['delay'] = (canonical ticks to the player's next order, observed) on each order row; gaps over
-    DELAY_CAP are (DELAY_CAP, False): at least the cap. The chunk's last order has no next one in the chunk:
-    defaulted to (DELAY_CAP, False) (user, 26 Nov: one order per chunk, not worth more)."""
+    DELAY_CAP are (DELAY_CAP, False): at least the cap. A player's last order in the chunk has no next one here: it is
+    censored at the chunk's end, (min(end_frame - frame, DELAY_CAP), False), since no order of theirs follows inside
+    the chunk. end_frame is the chunk's last stored row (no-op rows included, before thinning).
+
+    Fixed 20 Dec 2026: that order was (DELAY_CAP, False), "at least 6 s", where its true delay is mostly well under a
+    second (chunks hold ~10 orders after no-op thinning): 9.5% of human order rows (true median 1.05 s) and 7% of RL
+    rows, which fitted the constant order rate 31% (human) / 35% (RL) too slow; part of why play needed pace bias 0.85.
+    Without end_frame (old callers) the cap stands in for it."""
     by_player = {}
     for row in rows:
         if row['target']['kind'] != 'wait':
@@ -126,8 +132,12 @@ def delay_targets(rows):
     for group in by_player.values():
         group.sort(key=lambda row: row['frame'])
         for row, following in zip(group, group[1:]+[None]):
-            gap = None if following is None else following['frame']-row['frame']
-            row['delay'] = (gap, True) if gap is not None and gap <= DELAY_CAP else (DELAY_CAP, False)
+            if following is None:
+                left = DELAY_CAP if end_frame is None else end_frame-row['frame']
+                row['delay'] = (min(max(left, 0), DELAY_CAP), False)
+                continue
+            gap = following['frame']-row['frame']
+            row['delay'] = (gap, True) if gap <= DELAY_CAP else (DELAY_CAP, False)
 
 
 def thinned_rows(match_key, player, descriptor, share):
@@ -256,6 +266,7 @@ class EventDataset:
         if len(metadata) != descriptor['rows']:
             raise ValueError('Event column row count mismatch')
         rows = chunk_rows(columns, metadata, self.shared[identity], self.key)
+        end_frame = max((row['frame'] for row in rows), default=None)  # the chunk's span, before no-op thinning
         kept = self.kept_rows(reference)
         if kept is not None:
             rows = [row for row, keep in zip(rows, kept.tolist()) if keep]
@@ -267,7 +278,7 @@ class EventDataset:
                 raise ValueError('Order cleaning disagrees with the manifest annotation')
         # After thinning (it drops no-op rows only) and cleaning: the delay runs to the next kept order.
         if paced_network(self.config):
-            delay_targets(rows)
+            delay_targets(rows, end_frame)
         episode = next(item for item in entry['index']['episodes'] if item['shared'] == shared)
         # The acting player's own pace: the true value for reporting, the input unless blanked.
         pace = episode_apm(episode)

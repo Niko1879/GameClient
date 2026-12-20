@@ -154,6 +154,17 @@ class PacedNetworkTests(AlphaStarNetworkTests):
         self.assertEqual([row.get('delay') for row in rows],
                          [None, (150, True), None, (DELAY_CAP, False), (0, True), (100, True), (DELAY_CAP, False)])
 
+    def test_delay_targets_censor_the_last_order_at_the_chunk_end(self):
+        # 20 Dec 2026: the chunk's last order is "at least until the chunk ends", not "at least the cap".
+        from event_dataset import DELAY_CAP, delay_targets
+        kinds = [('move', 100), ('train', 160), ('wait', 400)]
+        rows = [{'player': 1, 'frame': frame, 'target': {'kind': kind}} for kind, frame in kinds]
+        delay_targets(rows, end_frame=400)
+        self.assertEqual([row.get('delay') for row in rows], [(60, True), (240, False), None])
+        far = [{'player': 1, 'frame': 0, 'target': {'kind': 'move'}}]
+        delay_targets(far, end_frame=5000)
+        self.assertEqual(far[0]['delay'], (DELAY_CAP, False))
+
     def test_pace_plan_and_exponential_likelihood(self):
         import torch_policy_v3
         from torch_training_inputs import pace_loglikelihood
