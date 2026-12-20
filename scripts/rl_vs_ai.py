@@ -275,7 +275,19 @@ EOF""").strip()
     log(run, event='setup_done')
 
 
+# config inference 'local' (19 Dec: a slow home uplink made the cloud servers line-bound, ~18 Mbit/s of looks, and the
+# rented GPU is only affordable per update): uJ's servers run on this PC's GPU (the ROCm venv) on their own ports
+# (LOCAL_PORT sets, clear of the tunnel's forwards); the rented GPU only trains. 'local_servers' per set.
+LOCAL_PORT = 7301
+
+
+def local_inference(config):
+    return config.get('inference') == 'local'
+
+
 def server_ports(config, j):
+    if local_inference(config):
+        return [LOCAL_PORT+10*(j % 2)+i for i in range(config.get('local_servers', 1))]
     if config['servers'] > MAX_SERVERS:
         raise SystemExit(f'servers: at most {MAX_SERVERS} (Tunnel forwards that many per set)')
     return [BASE_PORT+10*(j % 2)+i for i in range(config['servers'])]
@@ -285,13 +297,48 @@ def servers_up(run, config, j):
     """Whether every inference server of uJ's port set runs (a resumed loop or a full learner disk can leave none:
     13 Dec, every game failed for 2 h)."""
     ports = server_ports(config, j)
+    if local_inference(config):
+        return all(Tunnel.listening(p) for p in ports)
     out = ssh(run, '; '.join(f"pgrep -f -- '--port {p} ' >/dev/null && echo up || echo down" for p in ports), check=False)
     return out.split().count('up') == len(ports)
+
+
+def start_local_servers(run, config, state, j):
+    """uJ's servers on this PC (local_inference): the set's earlier servers (pids in servers-local.json) stopped first."""
+    from engine_runtime import disable_power_throttling
+    ports = server_ports(config, j)
+    folder = run/'servers'
+    folder.mkdir(exist_ok=True)
+    pids = load(run/'servers-local.json', {})
+    for p in ports:
+        if pids.get(str(p)) and alive(pids[str(p)]):
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(pids[str(p)])], capture_output=True)
+        (folder/f'ready-{p}.json').unlink(missing_ok=True)
+    env = dict(os.environ, GENERALS_INFERENCE_KEY=state['key'], OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
+               MKL_NUM_THREADS='1')
+    for p in ports:
+        with open(folder/f'server-{p}.log', 'a') as out:
+            process = subprocess.Popen([PY, '-B', str(ROOT/'scripts/inference_server.py'), '--device', 'cuda',
+                                        '--checkpoint', str(run/f'ckpt/u{j}/weights.npz'), '--port', str(p),
+                                        '--ready', str(folder/f'ready-{p}.json')], cwd=ROOT/'scripts', env=env,
+                                       stdout=out, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
+        disable_power_throttling(int(process._handle))
+        pids[str(p)] = process.pid
+    save(run/'servers-local.json', pids)
+    for _ in range(150):
+        if all((folder/f'ready-{p}.json').exists() for p in ports):
+            break
+        time.sleep(2)
+    else:
+        raise SystemExit(f'local inference servers for u{j} not ready: {folder}')
+    log(run, event='servers', checkpoint=f'u{j}', ports=ports, where='local')
 
 
 def start_servers(run, config, state, j):
     """Inference servers for uJ on port set J % 2 (one CPU thread each: OMP/BLAS threads 1, as play_head_to_head);
     server i on GPU i % config 'gpus'."""
+    if local_inference(config):
+        return start_local_servers(run, config, state, j)
     ports = server_ports(config, j)
     starts = '\n'.join(
         f'CUDA_VISIBLE_DEVICES={i % config.get("gpus", 1)} '
