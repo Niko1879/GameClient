@@ -164,6 +164,9 @@ cd ~/rl; rc() {{ {REMOTE_RC} "$@"; }}
 mkdir -p critic/games stage stage-tars updates/u{j-1}
 rc copy {STATE}/critic critic --transfers 32 --checkers 32
 {' '.join(f'rc copy {STATE}/ckpt/{c} ckpt/{c};' for c in ckpts)}
+# The critic's init/spec checkpoints (critic/uN.json 'init', 'retrain'): u74 stayed the critic init after the anchor
+# moved to u82 (20 Dec), and the retrain failed without it.
+for c in $(grep -ho 'ckpt/u[0-9]*' critic/u*.json | sort -u | cut -d/ -f2); do [ -d ckpt/$c ] || rc copy {STATE}/ckpt/$c ckpt/$c; done
 rc copyto {STATE}/updates-meta/u{j-1}.tar /tmp/meta.tar && tar -xf /tmp/meta.tar -C updates/u{j-1} && rm /tmp/meta.tar
 rc copy {STATE}/stage stage-tars {tars} --transfers 16
 for t in stage-tars/*.tar; do [ "$(basename $t)" = u{j}-final.tar ] || tar -xf $t -C stage; done
