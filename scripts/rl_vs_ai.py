@@ -776,8 +776,11 @@ STAGE_BATCH = 500*2**20  # bytes per staging transfer: the build waits for at mo
 
 def update_file_names(collection, folder, post):
     """(local path, name inside the update folder) of a game's shard zip and critic snapshots."""
-    manifest = collection/'shards'/Path(post['manifest']).name
-    shard = manifest.parent/load(manifest)['entries'][0]['path']
+    manifest = collection/'shards'/Path(post.get('manifest', '')).name
+    entries = (load(manifest) or {}).get('entries') if post.get('manifest') else None
+    if not entries:  # a failed post (disk guard, 20 Dec) leaves no manifest: the game has no files to send
+        return []
+    shard = manifest.parent/entries[0]['path']
     files = [(shard, 'shards/'+shard.name)]
     if 'critic_snapshots' in post:
         files.append((collection/'critic'/post['critic_snapshots'], f'critic/{collection.name}~{folder.name}.jsonl.gz'))
@@ -998,19 +1001,32 @@ def loop(run):
             if state['phase'] == 'train':
                 started = time.time()
                 config = load(run/'config.json')
+                # Resumable: a crash after the fetch must not train the update again (20 Dec: a cleanup crash
+                # retrained u83 four times on fresh rentals). fetch leaves result.json and the verified weights.
+                update = run/'updates'/f'u{j+1}'
+                fetched = (update/'result.json').exists() and (run/'ckpt'/f'u{j+1}'/'weights.npz').exists()
                 if rent_learner(config):  # 20 Dec: a GPU only for the training (rl_rent)
                     import rl_rent
-                    rl_rent.rent(run, config, log)
-                    if ssh(run, f'[ -f ~/rl/.pulled-u{j+1} ] && echo yes || echo no', check=False).strip() != 'yes':
-                        setup(run)
-                        rl_rent.pull_state(run, config, j+1, load(run/'updates'/f'u{j+1}'/'stage-tars.json', []), log)
-                        ssh(run, f'touch ~/rl/.pulled-u{j+1}')
-                train(run, j+1)
-                result = fetch(run, j+1)
+                if not fetched:
+                    if rent_learner(config):
+                        rl_rent.rent(run, config, log)
+                        if ssh(run, f'[ -f ~/rl/.pulled-u{j+1} ] && echo yes || echo no', check=False).strip() != 'yes':
+                            setup(run)
+                            rl_rent.pull_state(run, config, j+1, load(update/'stage-tars.json', []), log)
+                            ssh(run, f'touch ~/rl/.pulled-u{j+1}')
+                    train(run, j+1)
+                    fetch(run, j+1)
+                result = load(update/'result.json')
                 if rent_learner(config):
-                    rl_rent.push_state(run, j+1, log)
+                    if not (update/'pushed').exists():
+                        rl_rent.rent(run, config, log)  # the instance that trained it, if the crash came before this
+                        rl_rent.push_state(run, j+1, log)
+                        (update/'pushed').touch()
                     rl_rent.release(run, log)
-                    clean_idrive_stage(run, j+1)
+                    try:  # housekeeping: never worth a retrain
+                        clean_idrive_stage(run, j+1)
+                    except Exception as error:
+                        log(run, event='clean_failed', update=f'u{j+1}', error=repr(error)[-300:])
                 else:
                     # The previous update's intermediates (~6 GB: shards, data links, epoch checkpoints) on the
                     # learner; its ckpt/, logs and result stay. The 150 GB learner disk filled at u22 (12 Dec).

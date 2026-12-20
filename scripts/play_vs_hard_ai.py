@@ -173,6 +173,9 @@ def post(folder, critic_path):
     finally:
         shutil.rmtree(profile, ignore_errors=True)
     (folder/'post.json').write_text(json.dumps(result))
+    if result.get('manifest'):  # exported: the raw dumps (~25 MB/game) are spent; 122 GB of them filled C: (20 Dec)
+        for spent in folder.glob('episode.rep.*.bin'):
+            spent.unlink(missing_ok=True)
     print(json.dumps({k: v for k, v in result.items() if k != 'series'}), flush=True)
 
 
