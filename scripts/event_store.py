@@ -34,7 +34,10 @@ FEATURE_CODE = (generals_policy.entity_key, generals_policy.initial_home, genera
                 NeuralPolicy.enter_matrix, NeuralPolicy.pair_matrix, NeuralPolicy.slot_mask, NeuralPolicy.force_targets,
                 NeuralPolicy._commands, NeuralPolicy.command_mask,
                 NeuralPolicy.science_mask, NeuralPolicy.command_targets,
-                NeuralPolicy.target_mask, NeuralPolicy.selection_mask, NeuralPolicy.verb_mask, NeuralPolicy.target)
+                NeuralPolicy.target_mask, NeuralPolicy.selection_mask, NeuralPolicy.verb_mask, NeuralPolicy.target,
+                # The frozen live decision mask and actor narrowing (training_legality, TODO #5).
+                NeuralPolicy.object_masks, NeuralPolicy.action_mask, NeuralPolicy.object_actors,
+                NeuralPolicy.exact_action_mask, NeuralPolicy.live_mask, NeuralPolicy._production_menu)
 FEATURE_CONSTANTS = ('OBSERVATION_VERSION', 'KINDS', 'TARGET_KINDS', 'BUILDER_KINDS', 'GROUP_KINDS', 'SPATIAL_KINDS',
                      'COMMAND_KINDS', 'GUARD_KINDS', 'QUEUE_SLOTS', 'PAIR_FIELDS', 'ENTITY_FEATURES', 'EXTRA_ENTITY_FEATURES', 'ENTITY_UPGRADE_SLOTS',
                      'ENTITY_COMMAND_SLOTS', 'SUPPLY_BOX_SCALE', 'CLIP_SCALE',

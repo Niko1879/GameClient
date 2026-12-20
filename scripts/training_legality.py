@@ -13,11 +13,17 @@ def build_legality(policy, encoded, teacher, key):
     result = {'key': key, 'teacher': teacher,
               'owners': np.asarray([e['owner'] for e in encoded['entities']] or [-1], dtype=np.int64),
               'visible': np.asarray([e['visible'] for e in encoded['entities']] or [False], dtype=bool),
-              'verb': policy.verb_mask(encoded)}
+              'verb': policy.verb_mask(encoded),
+              # The live decision mask (TODO #5, 20 Dec 2026): only objects some unit can use now. The stored arrays
+              # hold no per-unit prerequisites, so action_mask alone is a superset (u82 put 9% of its order mass on
+              # such objects); preparation still has the full observation, so the exact mask is frozen here.
+              'action': policy.live_mask(encoded)}
     kind = teacher['kind']
     if kind == 'wait':
         return result
-    actors = policy.actor_mask(encoded, kind)
+    obj = int(policy.actions[policy.action_choice(teacher)][1])
+    # As in live play: the units that can perform this kind with this object now.
+    actors = policy.actor_mask(encoded, kind) & (policy.object_actors(encoded, kind, obj) if obj >= 0 else True)
     limit = selection_limit(config, kind)
     selected, unit_masks, choices = [], [], []
     for ordinal in range(limit):

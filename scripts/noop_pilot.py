@@ -59,7 +59,7 @@ def score(dataset, reference, device, rows_at_once=128):
         for number, (_, count) in enumerate(dataset.episodes('validation')):
             rows = dataset.episode_rows('validation', number, 0, count)
             encoded = [row['encoded'] for row in rows]
-            masks = torch.as_tensor(np.stack([reference.action_mask(e, e['_training_legality']['verb']) for e in encoded]),
+            masks = torch.as_tensor(np.stack([e['_training_legality']['action'] for e in encoded]),
                                     device=model.device)
             inputs = core_inputs(encoded)
             result['memory'].append(probabilities(inputs, masks, False))

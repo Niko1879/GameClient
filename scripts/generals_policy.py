@@ -1812,10 +1812,8 @@ class NeuralPolicy:
             logp, entropy = logp+lp, entropy+ent
             trace[name] = choice
             return choice
-        if teacher is None:
-            mask = self.live_mask(encoded) if live_mask is None else live_mask
-        else:
-            mask = self.action_mask(encoded)
+        # Teacher or not, the live mask: training freezes the same one (training_legality, TODO #5).
+        mask = self.live_mask(encoded) if live_mask is None else live_mask
         noop, acting = self.action_index[(0, -1)], None
         if teacher is not None:
             action = draw('decision', self._action_logits(trunk), mask, self.action_choice(teacher))
@@ -1849,7 +1847,7 @@ class NeuralPolicy:
         if kind == 'wait':
             return [], {'kind': 'wait', 'act_probability': acting, **({'top': trace['top']} if 'top' in trace else {})}, trunk['state'], trunk['value'], logp, entropy
         actors = self.actor_mask(encoded, kind)
-        if teacher is None and obj >= 0:
+        if obj >= 0:
             actors &= self.object_actors(encoded, kind, obj)
         selected, limit = [], selection_limit(config, kind)
         selection = teacher['selection'] if teacher else None

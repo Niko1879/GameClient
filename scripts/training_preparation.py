@@ -274,7 +274,7 @@ def teacher_plan(spec, encoded, teachers, entity_count):
             categories[name] = global_rows
 
     actions = [reference.action_choice(t) for t in teachers]
-    categorical('decision', [reference.action_mask(row, mask['verb']) for row, mask in zip(encoded, masks)], actions)
+    categorical('decision', [mask['action'] for mask in masks], actions)
     add('actions', actions)
     command_rows = np.asarray([i for i, target in enumerate(teachers) if target['kind'] != 'wait'], dtype=np.int64)
     add('command_rows', command_rows)
