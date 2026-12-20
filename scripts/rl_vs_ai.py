@@ -338,6 +338,22 @@ def start_local_servers(run, config, state, j):
     log(run, event='servers', checkpoint=f'u{j}', ports=ports, where='local')
 
 
+def stop_drained_servers(run, config, j):
+    """Local inference: the previous checkpoint's servers (the other port set) once c(J-1) has drained. Left running,
+    a stale u82 server held GPU memory and stalled every game on the GPU (20 Dec)."""
+    if not local_inference(config) or not (run/f'c{j-1}'/'DONE').exists():
+        return
+    pids = load(run/'servers-local.json', {})
+    current = {str(p) for p in server_ports(config, j)}
+    stale = {p: pid for p, pid in pids.items() if p not in current}
+    for p, pid in stale.items():
+        if alive(pid):
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)], capture_output=True)
+            log(run, event='server_stopped', port=int(p), reason=f'c{j-1} drained')
+    if stale:
+        save(run/'servers-local.json', {p: pid for p, pid in pids.items() if p in current})
+
+
 def start_servers(run, config, state, j):
     """Inference servers for uJ on port set J % 2 (one CPU thread each: OMP/BLAS threads 1, as play_head_to_head);
     server i on GPU i % config 'gpus'."""
@@ -978,6 +994,8 @@ def loop(run):
                     if checks % 10 == 0 and not servers_up(run, config, j):
                         log(run, event='servers_down', checkpoint=f'u{j}')
                         start_servers(run, config, state, j)
+                    if checks % 10 == 0:
+                        stop_drained_servers(run, config, j)
                     checks += 1
                     ready = len(exported_games(run, set(load(run/'used.json', []))))
                     if time.time()-state['started'] >= config['collect_minutes']*60 and ready >= config['min_games']:
