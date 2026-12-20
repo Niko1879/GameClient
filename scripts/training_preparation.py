@@ -10,8 +10,9 @@ import os
 
 import numpy as np
 
-from generals_policy import (DERIVED_ENTITY_FEATURES, EFFECT_FEATURES, GROUPS, MAP_POOL, SCATTER_SCALE, UNIT_GROUPS,
-                             UNKNOWN_APM, UNRATED, NeuralPolicy, coarse_pixels, command_target, count_channels, derived_inputs,
+from generals_policy import (EFFECT_FEATURES, GROUPS, MAP_POOL, SCATTER_SCALE, UNIT_GROUPS,
+                             UNKNOWN_APM, UNRATED, NeuralPolicy, coarse_pixels, command_target, count_channels,
+                             derived_features, derived_inputs,
                              paced_network, pool_grid, unit_groups)
 from training_legality import cached_legality
 
@@ -116,7 +117,7 @@ def encode_values(spec, encoded):
     batch, count = len(encoded), max(len(row['numeric']) for row in encoded)
     side = spec.config['map_side']*SCATTER_SCALE  # Stored grids; the network reads them pooled (MAP_POOL).
     numeric_size = encoded[0]['numeric'].shape[1] + encoded[0]['extra_numeric'].shape[1]
-    derived_end = numeric_size+DERIVED_ENTITY_FEATURES
+    derived_end = numeric_size+derived_features(spec.config)
     # Model-only switch, default off (user decision, 12 Nov 2026): without it every row is
     # unrated, so ratings_w adds nothing. Reports still band rows by row['rating'].
     # GENERALS_RATING_INPUT=1 turns it on without a config key, for checkpoints trained before rating_input became

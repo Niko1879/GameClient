@@ -119,7 +119,12 @@ POSITION_BITS = 16
 COOLDOWN_BINS = 32
 COOLDOWN_BIN_SECONDS = .045
 MAX_COOLDOWN_SECONDS = 10
-DERIVED_ENTITY_FEATURES = POSITION_BITS+COOLDOWN_BINS
+
+
+def derived_features(config):
+    """Derived entity columns: the position bits, or relative_positions.POSITION_FEATURES, then the cooldown one-hot."""
+    from relative_positions import POSITION_FEATURES, relative
+    return (POSITION_FEATURES if relative(config) else POSITION_BITS)+COOLDOWN_BINS
 # A unit counts as under attack on the alert map for this long after taking damage.
 UNDER_ATTACK_TICKS = 120
 ATTENTION_LAYERS = 3
@@ -869,7 +874,7 @@ class NeuralPolicy:
         self.parameters['base_faction_embedding'].data[0] = 0
         b('general_embedding', (len(vocab['generals']), e))
         b('variant_embedding', (len(vocab['objects']), e))
-        w('entity_w', (ENTITY_FEATURES+EXTRA_ENTITY_FEATURES+DERIVED_ENTITY_FEATURES+5*e, d)); b('entity_b', d)
+        w('entity_w', (ENTITY_FEATURES+EXTRA_ENTITY_FEATURES+derived_features(config)+5*e, d)); b('entity_b', d)
         # Row 0 is the empty upgrade slot; it is masked out of every sum.
         w('upgrade_embedding', (len(config['upgrades'])+1, e), .5)
         # v11 effect and sound-cue tokens (Encoder._effects); power 0 is none or unknown.

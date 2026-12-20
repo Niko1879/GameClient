@@ -68,6 +68,10 @@ class ViewTests(unittest.TestCase):
         np.testing.assert_allclose(position[:, :2], (refs[:2]-xy)*span/RELATIVE_SCALE)
         np.testing.assert_allclose(position[:, 3:5], (refs[2:4]-xy)*span/RELATIVE_SCALE)
         self.assertTrue((position[:, 6] == 1).all())
+        from relative_positions import POSITION_FEATURES
+        self.assertEqual(view['position'].shape[1], POSITION_FEATURES)  # no landmark columns (attention relates them)
+        edge = (np.minimum(xy, 1-xy)*span).min(axis=1)/RELATIVE_SCALE
+        np.testing.assert_allclose(position[:, 7], edge)
         # Ground distance on the open fixture map: between the coarse cells' centres (16 x 16 over 1000 units).
         def centre(points):
             return (np.floor(np.asarray(points)*16).clip(0, 15)+.5)/16

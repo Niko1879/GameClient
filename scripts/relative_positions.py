@@ -8,9 +8,10 @@ bounds like the entity columns) and `ground_key` (the map's ground-distance tabl
 
 What changes for the model, as relative_view replaces them:
 - entity x, y (numeric columns 0-1): the offset from the own start.
-- the 16 position bits (derived inputs): offset and ground distance to the own start, the enemy start (with a known
-  flag), the nearest supply cluster and the nearest oil derrick (each with an exists flag), and the distance to the
-  map edge.
+- the 16 position bits (derived inputs) become POSITION_FEATURES columns: offset and ground distance to the own start
+  and to the enemy start (with a known flag), and the distance to the map edge. Landmarks (supply, tech buildings)
+  are not columns: units relate to every one they have seen through attention with the distance bias (user, 20 Dec:
+  per-landmark columns excessive, "nearest" arbitrary), and the static map shows them all.
 - rally points (extra columns 3-4): the offset from the entity that holds the rally.
 - task destinations (task_numeric point x, y): the offset from the own start (the per-unit deltas were relative
   already).
@@ -39,10 +40,10 @@ RELATIVE_MAP_CHANNELS = RELATIVE_STATIC_CHANNELS+1
 DISTANCE_EDGES = np.asarray([25, 50, 100, 150, 200, 300, 400, 550, 750, 1000, 1300, 1700, 2200, 2900, 3800], dtype=float)
 LINE_BUCKETS = len(DISTANCE_EDGES)+1
 GROUND_BUCKETS = LINE_BUCKETS+1
-# Supply objects within this many world units form one source (generals_policy.SUPPLY_SOURCE_RADIUS).
-SUPPLY_RADIUS = 200.
-# Static map columns (generals_policy.Encoder._static_map): supply 2, x 3, y 4, oil derricks 5.
-_SUPPLY, _X, _DERRICK = 2, 3, 5
+# Entity columns in place of the position bits: own start dx, dy, ground; enemy start dx, dy, ground; known; edge.
+POSITION_FEATURES = 8
+# Static map column x (generals_policy.Encoder._static_map: x 3, y 4).
+_X = 3
 # extra_numeric: container, occupancy, has rally, rally x, rally y, ...
 _HAS_RALLY = 2
 
@@ -116,71 +117,19 @@ def _entity_cells(encoded, count, side):
     return coarse_pixels(np.asarray(encoded['cells'])[:count], side*MAP_POOL)
 
 
-_LANDMARKS = {}
-
-
-def _landmarks(static, span):
-    """(supply cluster centres, oil derricks) as normalised points, from a static map's channels; cached per array."""
-    key = id(static)
-    hit = _LANDMARKS.get(key)
-    if hit is not None and hit[0] is static:
-        return hit[1]
-    if len(_LANDMARKS) >= 64:
-        _LANDMARKS.clear()
-    static = np.asarray(static)
-    side = int(round(len(static)**.5))
-    def cells(column):
-        index = np.flatnonzero(static[:, column] > 0)
-        return np.stack([index % side, index//side], axis=1).astype(float)/side+.5/side, index
-    points, index = cells(_SUPPLY)
-    centres = np.zeros((0, 2))
-    if len(points):
-        weights = np.expm1(static[index, _SUPPLY]*4)
-        world = points*span
-        labels = np.arange(len(points))
-        def root(i):
-            while labels[i] != i:
-                labels[i] = labels[labels[i]]
-                i = labels[i]
-            return i
-        for i in range(len(points)):
-            near = np.flatnonzero(((world[i+1:]-world[i])**2).sum(axis=1) <= SUPPLY_RADIUS**2)+i+1
-            for j in near:
-                labels[root(j)] = root(i)
-        roots = np.asarray([root(i) for i in range(len(points))])
-        centres = np.asarray([(points[roots == r]*weights[roots == r, None]).sum(axis=0)/weights[roots == r].sum()
-                              for r in np.unique(roots)])
-    result = (centres, cells(_DERRICK)[0])
-    _LANDMARKS[key] = (static, result)
-    return result
-
-
 def _offset(xy, point, span):
     return (np.asarray(point)[None]-xy)*span/RELATIVE_SCALE
 
 
-def _nearest(xy, cells, points, span, ground):
-    """(n, 4): offset and ground distance to the straight-line nearest point, then 1 (exists); zeros without one."""
-    if not len(points):
-        return np.zeros((len(xy), 4))
-    pick = (((points[None]-xy[:, None])*span)**2).sum(axis=-1).argmin(axis=1)
-    chosen = points[pick]
-    return np.concatenate([(chosen-xy)*span/RELATIVE_SCALE,
-                           ground.between(cells, ground.cells(chosen))[:, None],
-                           np.ones((len(xy), 1))], axis=1)
-
-
-def position_features(xy, cells, refs, span, static, ground):
-    """(n, 16): the relative block that replaces the position bits."""
+def position_features(xy, cells, refs, span, ground):
+    """(n, POSITION_FEATURES): the relative block that replaces the position bits."""
     xy = np.asarray(xy, dtype=np.float64)
     known = refs[4]
     own_cell, enemy_cell = ground.cells(refs[None, :2]), ground.cells(refs[None, 2:4])
     own = np.concatenate([_offset(xy, refs[:2], span), ground.between(cells, own_cell)[:, None]], axis=1)
     enemy = np.concatenate([_offset(xy, refs[2:4], span), ground.between(cells, enemy_cell)[:, None]], axis=1)*known
-    supply, derricks = _landmarks(static, span)
     edge = (np.minimum(xy, 1-xy).clip(0)*span).min(axis=1, keepdims=True)/RELATIVE_SCALE
-    return np.concatenate([own, enemy, np.full((len(xy), 1), known), _nearest(xy, cells, supply, span, ground),
-                           _nearest(xy, cells, derricks, span, ground), edge], axis=1)
+    return np.concatenate([own, enemy, np.full((len(xy), 1), known), edge], axis=1)
 
 
 def _count(encoded):
@@ -189,18 +138,17 @@ def _count(encoded):
 
 def relative_view(config, encoded):
     """The model inputs that relative positions replace, as new arrays (the row itself is unchanged):
-    numeric, extra_numeric, task_numeric, effect_numeric and position (the 16 derived position columns)."""
+    numeric, extra_numeric, task_numeric, effect_numeric and position (the derived position columns)."""
     from unit_tasks import TASKS
     refs, span = _row_references(encoded), np.asarray(encoded['span'], dtype=np.float64)
     ground = _Ground(encoded)
     count = _count(encoded)
     numeric = np.array(encoded['numeric'], dtype=np.float64)
     xy = numeric[:count, :2].copy()
-    position = np.zeros((len(numeric), 16))
+    position = np.zeros((len(numeric), POSITION_FEATURES))
     if count:
         numeric[:count, :2] = (xy-refs[:2])*span/RELATIVE_SCALE
-        position[:count] = position_features(xy, _entity_cells(encoded, count, ground.side), refs, span,
-                                             encoded['map_static'], ground)
+        position[:count] = position_features(xy, _entity_cells(encoded, count, ground.side), refs, span, ground)
     extra = np.array(encoded['extra_numeric'], dtype=np.float64)
     if count:
         rally = extra[:count, _HAS_RALLY] > .5
