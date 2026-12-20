@@ -45,8 +45,11 @@ PY = str(ROOT/'.venv-torch-rocm/Scripts/python.exe')
 KEY = str(Path('~/.ssh/vast_ai').expanduser())
 RCLONE = ROOT/'rclone-v1.76.0-windows-amd64/rclone.exe'
 V16 = ROOT/'.cache/cloud-runs/v16-1500/run/best.npz'
-V16_REMOTE = 'r2:training-data/runs/v16-1500/run/best.npz'
-HUMAN_PARTS = ('shards-000.tar.zst', 'shards-001.tar.zst')  # every shard human.json names (2,201 + 2,248)
+# The learner's fixed inputs on IDrive (20 Dec: kept with the rented learner's state, rl_rent.STATE; the old v16-1500
+# bundle and runs/ were deleted): u0 and the human shards human.json names (2,201 + 2,248).
+V16_REMOTE = 'r2:training-data/rl-ai7/learner/ckpt/u0/weights.npz'
+HUMAN_REMOTE = 'r2:training-data/rl-ai7/learner/human'
+CRITIC_START_REMOTE = 'r2:training-data/rl-ai7/learner/critic/start.npz'
 BASE_PORT = 7201
 GAMES_PER_COLLECTION = 100_000  # training game index range per collection (play_vs_hard_ai.training_games)
 CONFIG = dict(
@@ -241,8 +244,7 @@ nproc; free -g | head -2; df -h ~ | tail -1
     if result.returncode:
         raise SystemExit('rclone install failed')
     rc = '"$HOME/.rclone/rclone" --config "$HOME/.rclone/rclone.conf"'
-    fetch = ' && '.join(f'{rc} cat r2:training-data/v16-1500/{part} | zstd -dc | tar --no-same-owner -xf - -C ~/rl/human'
-                        for part in HUMAN_PARTS)
+    fetch = f'{rc} copy {HUMAN_REMOTE} ~/rl/human --transfers 32 --checkers 32'
     try:
         print(ssh(run, f"""set -euo pipefail
 mkdir -p ~/rl/human ~/rl/ckpt/u0
@@ -250,6 +252,7 @@ mkdir -p ~/rl/human ~/rl/ckpt/u0
 ls ~/rl/human | wc -l
 [ -f ~/rl/ckpt/u0/weights.npz ] || {rc} copyto {V16_REMOTE} ~/rl/ckpt/u0/weights.npz
 touch ~/rl/ckpt/u0/RATING_INPUT
+mkdir -p ~/rl/critic/games; [ -f ~/rl/critic/start.npz ] || {rc} copyto {CRITIC_START_REMOTE} ~/rl/critic/start.npz || true
 sha256sum ~/rl/ckpt/u0/weights.npz
 """))
     finally:
@@ -263,7 +266,8 @@ sha256sum ~/rl/ckpt/u0/weights.npz
     config = load(run/'config.json')
     if config.get('critic') == 'learned':  # the learned critic's start (its architecture is u0's)
         ssh(run, 'mkdir -p ~/rl/critic/games')
-        scp(run, ROOT/config['critic_start'], 'REMOTE:/root/rl/critic/start.npz')
+        if ssh(run, 'sha256sum ~/rl/critic/start.npz 2>/dev/null', check=False).split()[:1] != [digest(ROOT/config['critic_start'])]:
+            scp(run, ROOT/config['critic_start'], 'REMOTE:/root/rl/critic/start.npz')  # not on IDrive (or another)
         if ssh(run, 'sha256sum ~/rl/critic/start.npz').split()[0] != digest(ROOT/config['critic_start']):
             raise SystemExit('the critic start on the GPU differs from the local one')
     missing = ssh(run, """cd ~/rl && .venv/bin/python - <<'EOF'
@@ -378,6 +382,8 @@ class Tunnel:
 
     def ensure(self):
         self.processes = [p for p in self.processes if p.poll() is None]
+        if local_inference(load(self.run/'config.json')):  # no cloud servers (a forward left from before stays up)
+            return
         missing = [p for p in self.ports if not self.listening(p)]
         if not missing:
             return
@@ -778,8 +784,13 @@ def update_file_names(collection, folder, post):
     return files
 
 
+def rent_learner(config):
+    return config.get('learner') == 'rent'
+
+
 def stage_once(run):
-    """Send one batch of unstaged files of unused games to ~/rl/stage/. False when there was nothing to send."""
+    """Send one batch of unstaged files of unused games to ~/rl/stage/ (rented learner: a tar on IDrive's stage/,
+    listed in stage-tars.json). False when there was nothing to send."""
     staged = set(load(run/'staged.json', []))
     pending = []
     for collection, folder, post in exported_games(run, set(load(run/'used.json', []))):
@@ -797,8 +808,17 @@ def stage_once(run):
     with tarfile.open(archive, 'w') as tar:
         for path, name in batch:
             tar.add(path, name)
-    scp(run, archive, 'REMOTE:/root/rl/stage-up.tar')
-    ssh(run, 'set -e; mkdir -p ~/rl/stage; tar -xf ~/rl/stage-up.tar -C ~/rl/stage; rm ~/rl/stage-up.tar')
+    config = load(run/'config.json')
+    if rent_learner(config):
+        import rl_rent
+        name = f'batch-{int(time.time()*1000)}.tar'
+        rl_rent.upload(run, archive, f'{rl_rent.STATE}/stage/{name}', int(config.get('upload_kbit', 0) or 0))
+        tars = load(run/'stage-tars.json', {})
+        tars[name] = [n for _, n in batch]
+        save(run/'stage-tars.json', tars)
+    else:
+        scp(run, archive, 'REMOTE:/root/rl/stage-up.tar')
+        ssh(run, 'set -e; mkdir -p ~/rl/stage; tar -xf ~/rl/stage-up.tar -C ~/rl/stage; rm ~/rl/stage-up.tar')
     archive.unlink()
     save(run/'staged.json', sorted(staged | {name for _, name in batch}))
     return True
@@ -824,9 +844,16 @@ def upload_update(run, j):
             if (u/'critic-files.txt').exists() else []
         files = [(path, 'critic/'+name) for path, name in files]
         files += [(line, 'shards/'+Path(line).name) for line in (u/'shards.txt').read_text().splitlines()]
-        listing = ssh(run, 'cd ~/rl/stage 2>/dev/null && find . -type f -printf "%P\t%s\n"', check=False)
-        remote = dict(line.split('\t') for line in listing.splitlines() if '\t' in line)
-        linked = [name for path, name in files if remote.get(name) == str(Path(path).stat().st_size)]
+        rent = rent_learner(load(run/'config.json'))
+        if rent:  # staged = in a stage tar on IDrive (whole tars only: a failed batch upload is never listed)
+            tars = load(run/'stage-tars.json', {})
+            where = {n: t for t, names in tars.items() for n in names}
+            linked = [name for path, name in files if name in where]
+            save(u/'stage-tars.json', sorted({where[n] for n in linked}))
+        else:
+            listing = ssh(run, 'cd ~/rl/stage 2>/dev/null && find . -type f -printf "%P\t%s\n"', check=False)
+            remote = dict(line.split('\t') for line in listing.splitlines() if '\t' in line)
+            linked = [name for path, name in files if remote.get(name) == str(Path(path).stat().st_size)]
         with tarfile.open(archive, 'w') as tar:
             for name in ('rl.json', 'advantages.json', 'settings.json', 'critic.json'):
                 if (u/name).exists():
@@ -837,13 +864,34 @@ def upload_update(run, j):
                     tar.add(path, name)
             (u/'staged.txt').write_bytes(('\n'.join(linked)+'\n').encode())  # LF: read on the learner
             tar.add(u/'staged.txt', 'staged.txt')
-        scp(run, archive, f'REMOTE:/root/rl/up-u{j}.tar')
-        ssh(run, f'set -e; rm -rf ~/rl/updates/u{j}; mkdir -p ~/rl/updates/u{j}/critic ~/rl/updates/u{j}/shards; '
-                 f'tar -xf ~/rl/up-u{j}.tar -C ~/rl/updates/u{j}; rm ~/rl/up-u{j}.tar; cd ~/rl/updates/u{j}; '
-                 f'while read -r n; do [ -n "$n" ] && ln -f ~/rl/stage/"$n" "$n"; done < staged.txt')
+        if rent:  # the rented learner pulls it with the stage tars (rl_rent.pull_state)
+            import rl_rent
+            config = load(run/'config.json')
+            rl_rent.upload(run, archive, f'{rl_rent.STATE}/stage/u{j}-final.tar', int(config.get('upload_kbit', 0) or 0))
+        else:
+            scp(run, archive, f'REMOTE:/root/rl/up-u{j}.tar')
+            ssh(run, f'set -e; rm -rf ~/rl/updates/u{j}; mkdir -p ~/rl/updates/u{j}/critic ~/rl/updates/u{j}/shards; '
+                     f'tar -xf ~/rl/up-u{j}.tar -C ~/rl/updates/u{j}; rm ~/rl/up-u{j}.tar; cd ~/rl/updates/u{j}; '
+                     f'while read -r n; do [ -n "$n" ] && ln -f ~/rl/stage/"$n" "$n"; done < staged.txt')
         archive.unlink()
     if linked:
         log(run, event='upload', update=f'u{j}', staged=len(linked), sent=len(files)-len(linked))
+
+
+def clean_idrive_stage(run, j):
+    """Rented learner, after uJ trained: stage tars on IDrive whose games every update has used, and uJ's final tar."""
+    import rl_rent
+    used = set(load(run/'used.json', []))
+    keys = {}
+    for collection, folder, post in [(c, f, load(f/'post.json')) for c in collections(run) if (c/'games').exists()
+                                     for f in (c/'games').glob('*')]:
+        if post and 'match_key' in post:
+            for _, name in update_file_names(collection, folder, post) if post['match_key'] in used else ():
+                keys[name] = True
+    tars = load(run/'stage-tars.json', {})
+    done = [t for t, names in tars.items() if all(keys.get(n) for n in names)]
+    rl_rent.delete([f'{rl_rent.STATE}/stage/{t}' for t in done+[f'u{j}-final.tar']])
+    save(run/'stage-tars.json', {t: names for t, names in tars.items() if t not in done})
 
 
 def clean_stage(run, j):
@@ -949,12 +997,25 @@ def loop(run):
                 save(run/'state.json', state)
             if state['phase'] == 'train':
                 started = time.time()
+                config = load(run/'config.json')
+                if rent_learner(config):  # 20 Dec: a GPU only for the training (rl_rent)
+                    import rl_rent
+                    rl_rent.rent(run, config, log)
+                    if ssh(run, f'[ -f ~/rl/.pulled-u{j+1} ] && echo yes || echo no', check=False).strip() != 'yes':
+                        setup(run)
+                        rl_rent.pull_state(run, config, j+1, load(run/'updates'/f'u{j+1}'/'stage-tars.json', []), log)
+                        ssh(run, f'touch ~/rl/.pulled-u{j+1}')
                 train(run, j+1)
                 result = fetch(run, j+1)
-                # The previous update's intermediates (~6 GB: shards, data links, epoch checkpoints) on the learner;
-                # its ckpt/, logs and result stay. The 150 GB learner disk filled at u22 (12 Dec).
-                ssh(run, f'cd ~/rl/updates && rm -rf u{j}/run u{j}/shards u{j}/data u{j}/weights.json', check=False)
-                clean_stage(run, j+1)
+                if rent_learner(config):
+                    rl_rent.push_state(run, j+1, log)
+                    rl_rent.release(run, log)
+                    clean_idrive_stage(run, j+1)
+                else:
+                    # The previous update's intermediates (~6 GB: shards, data links, epoch checkpoints) on the
+                    # learner; its ckpt/, logs and result stay. The 150 GB learner disk filled at u22 (12 Dec).
+                    ssh(run, f'cd ~/rl/updates && rm -rf u{j}/run u{j}/shards u{j}/data u{j}/weights.json', check=False)
+                    clean_stage(run, j+1)
                 log(run, event='updated', seconds=round(time.time()-started), **result)
                 critic_summary = load(run/'updates'/f'u{j+1}'/'critic-summary.json')
                 if critic_summary:
