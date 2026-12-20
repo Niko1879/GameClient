@@ -885,16 +885,25 @@ def clean_idrive_stage(run, j):
     """Rented learner, after uJ trained: stage tars on IDrive whose games every update has used, and uJ's final tar."""
     import rl_rent
     used = set(load(run/'used.json', []))
-    keys = {}
+    keys, spent = {}, []
     for collection, folder, post in [(c, f, load(f/'post.json')) for c in collections(run) if (c/'games').exists()
                                      for f in (c/'games').glob('*')]:
         if post and 'match_key' in post:
-            for _, name in update_file_names(collection, folder, post) if post['match_key'] in used else ():
+            for path, name in update_file_names(collection, folder, post) if post['match_key'] in used else ():
                 keys[name] = True
+                spent.append(path)
     tars = load(run/'stage-tars.json', {})
     done = [t for t, names in tars.items() if all(keys.get(n) for n in names)]
     rl_rent.delete([f'{rl_rent.STATE}/stage/{t}' for t in done+[f'u{j}-final.tar']])
     save(run/'stage-tars.json', {t: names for t, names in tars.items() if t not in done})
+    # Local copies of used games' shards and critic snapshots (~14 MB/game): the learner keeps its critic window on
+    # IDrive (push_state ran before this) and shards are regenerable (user, 20 Dec). Replays and post.json stay.
+    freed = 0
+    for path in spent:
+        if path.exists():
+            freed += path.stat().st_size
+            path.unlink()
+    log(run, event='local_pruned', update=f'u{j}', files=len(spent), gib=round(freed/2**30, 1))
 
 
 def clean_stage(run, j):
