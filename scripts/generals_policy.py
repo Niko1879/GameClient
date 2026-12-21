@@ -253,17 +253,38 @@ def scalar_input_size(config):
 MAX_PLACEMENT_CANDIDATES = 512
 
 
+def _location_values(logits):
+    """The location head's (cell, offset) logits as float64 numpy: torch in live play (TorchLivePolicy), else nn_numpy."""
+    torch_tensor = type(logits).__module__.startswith('torch')
+    values = logits.detach().float().cpu().numpy() if torch_tensor else np.asarray(getattr(logits, 'data', logits))
+    return values.astype(np.float64)
+
+
+def site_nucleus(logits, top_p, temperature=SAMPLING_TEMPERATURE):
+    """(cell, offset) bool: the smallest set of grid squares holding top_p of the site distribution as live play
+    samples it (at temperature). Live sampling only (TODO #6, 21 Dec): fast-mode site heads train without a legality
+    mask, so their tail is smeared over unbuildable ground; sampling from the nucleus drops those picks. RL is
+    unaffected: it learns from the converted replay (the site actually built) scored under the full head."""
+    values = _location_values(logits)
+    scaled = values.reshape(-1)/temperature
+    p = np.exp(scaled-scaled.max())
+    p /= p.sum()
+    order = np.argsort(-p, kind='stable')
+    keep = np.zeros(p.size, dtype=bool)
+    keep[order[:int(np.searchsorted(np.cumsum(p[order]), top_p))+1]] = True
+    return keep.reshape(values.shape)
+
+
 def placement_candidates(config, encoded, logits, x, y):
     """Fast placement's ranked search (TODO #6, user 20 Dec 2026: reuse the model's "where to build" probabilities
     rather than snapping its first choice to the nearest legal point).
 
-    The sampled site (x, y on the position grid) first, then the model's build_search_sites most likely sites anywhere
-    and the snap lattice around the sample (build_snap_radius, build_snap_step), all ranked by the location head's
-    log-probability of the grid square they fall in (nearer the sample first on ties). World points; the engine tries
-    them in order and builds at the first legal one."""
-    torch_tensor = type(logits).__module__.startswith('torch')  # live play (TorchLivePolicy); else the numpy reference
-    values = logits.detach().float().cpu().numpy() if torch_tensor else np.asarray(getattr(logits, 'data', logits))
-    values = values.astype(np.float64).reshape(-1)  # (cell, offset), row-major as the draw
+    The sampled site (x, y on the position grid) first, then every grid square within build_search_radius of it and
+    the snap lattice around it (build_snap_radius, build_snap_step), all ranked by the location head's log-probability
+    of the grid square they fall in (nearer the sample first on ties). Local only: ranked over the whole map, the
+    first A/B moved a quarter of builds by a mean 812 units (21 Dec). World points; the engine tries them in order and
+    builds at the first legal one."""
+    values = _location_values(logits).reshape(-1)  # (cell, offset), row-major as the draw
     logp = values-(values.max()+np.log(np.exp(values-values.max()).sum()))
     bins, n = config['position_bins'], config['map_side']
     fine = bins//n
@@ -280,9 +301,10 @@ def placement_candidates(config, encoded, logits, x, y):
         return ((gy//fine)*n+gx//fine)*(fine*fine)+(gy % fine)*fine+gx % fine
 
     sample = world(np.asarray(x), np.asarray(y))
-    top = np.argsort(-logp, kind='stable')[:int(config.get('build_search_sites', 64))]
-    cell, offset = top//(fine*fine), top % (fine*fine)
-    sites = world((cell % n)*fine+offset % fine, (cell//n)*fine+offset//fine)
+    gy, gx = np.mgrid[0:bins, 0:bins]
+    squares = world(gx.reshape(-1), gy.reshape(-1))
+    search = float(config['build_search_radius'])
+    sites = squares[((squares-sample)**2).sum(axis=1) <= search*search]
     radius, step = float(config['build_snap_radius']), float(config['build_snap_step'])
     extent = int(radius//step)
     grid = np.asarray([(i, j) for j in range(-extent, extent+1) for i in range(-extent, extent+1)
@@ -1960,10 +1982,16 @@ class NeuralPolicy:
                 build_features = coarse_features(build_mask, n)
                 cell_mask, _ = categorical_masks(build_mask, n)
             logits = yield '_location', (trunk, action, summary, build_features)
+            nucleus = None
+            if kind == 'build' and teacher is None and not deterministic and config.get('site_top_p'):
+                nucleus = site_nucleus(logits, config['site_top_p'])
+                cell_mask = cell_mask & nucleus.any(axis=1)
             # One 256x256 distribution, drawn as its map cell and then the offset within it.
             cell = draw('cell', logits.logsumexp(1), cell_mask, teacher.get('cell') if teacher else None)
             if build_mask is not None:
                 _, offset_mask = categorical_masks(build_mask, n, cell)
+            if nucleus is not None:
+                offset_mask = offset_mask & nucleus[cell]
             offset = draw('offset', logits[cell], offset_mask, teacher.get('offset') if teacher else None)
             x, y = (cell%n)*fine+offset%fine, (cell//n)*fine+offset//fine
             trace['x'], trace['y'] = x, y

@@ -92,11 +92,14 @@ def placement_config(config, mode):
     if mode not in PLACEMENT_MODES:
         raise ValueError('Placement mode must be fast or full_mask')
     # placement_search 'model' (TODO #6): an illegal fast site falls back to the model's next most likely sites
-    # (generals_policy.placement_candidates); absent, as in checkpoints from before 20 Dec, the nearest legal point.
+    # within build_search_radius (generals_policy.placement_candidates), and live play samples the site from its
+    # site_top_p nucleus (generals_policy.site_nucleus). Absent, as in checkpoints from before 20 Dec: the nearest
+    # legal point and the full distribution.
     fast = mode == 'fast'
-    config = {k: v for k, v in config.items() if k not in ('placement_search', 'build_search_sites')}
+    search = ('placement_search', 'build_search_sites', 'build_search_radius', 'site_top_p')
+    config = {k: v for k, v in config.items() if k not in search}
     return dict(config, placement_mode=mode, build_snap_radius=32.0 if fast else 0.0, build_snap_step=4.0,
-                **({'placement_search': 'model', 'build_search_sites': 64} if fast else {}))
+                **({'placement_search': 'model', 'build_search_radius': 160.0, 'site_top_p': .9} if fast else {}))
 
 
 SCIENCE_ORDERS = Path(__file__).resolve().parents[1]/'replay-runtime/science-orders.json'

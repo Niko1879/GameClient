@@ -4,7 +4,8 @@ import unittest
 import numpy as np
 
 from event_policy import default_config, placement_config
-from generals_policy import MAX_PLACEMENT_CANDIDATES, NeuralPolicy, placement_candidates
+from generals_policy import MAX_PLACEMENT_CANDIDATES, NeuralPolicy, placement_candidates, site_nucleus
+from nn_numpy import Tensor
 from test_fixtures import SMALL, fixture, observation_fixture
 
 
@@ -30,7 +31,7 @@ class PlacementCandidateTests(unittest.TestCase):
         return e['low']+e['span']*(1-normalized if e['rotated'] else normalized)
 
     def test_the_sample_first_then_the_models_next_choices(self):
-        candidates = placement_candidates(self.config, self.encoded, self.logits({(3, 3): 5., (12, 9): 4., (1, 14): 3.}), 3, 3)
+        candidates = placement_candidates(dict(self.config, build_search_radius=1e9), self.encoded, self.logits({(3, 3): 5., (12, 9): 4., (1, 14): 3.}), 3, 3)
         np.testing.assert_allclose(candidates[0], self.world(3, 3), atol=1e-3)
         self.assertEqual(sum(np.allclose(c, self.world(3, 3)) for c in candidates), 1)  # the sample once
         # Lattice points in the sample's own (likeliest) square, then the model's next sites, then the rest.
@@ -48,7 +49,7 @@ class PlacementCandidateTests(unittest.TestCase):
         step = self.config['build_snap_step']
         span = self.encoded['span']/self.config['position_bins']
         right = (3+int(np.ceil(2*step/span[0])), 3)
-        candidates = placement_candidates(dict(self.config, build_search_sites=0), self.encoded,
+        candidates = placement_candidates(dict(self.config, build_search_radius=0.), self.encoded,
                                           self.logits({right: 2.}), 3, 3)
         first = np.asarray(candidates[1])
         normalized = (first-self.encoded['low'])/self.encoded['span']
@@ -57,13 +58,58 @@ class PlacementCandidateTests(unittest.TestCase):
 
     def test_rotated_rows_map_squares_to_the_same_world_points_as_the_draw(self):
         encoded = dict(self.encoded, rotated=True)
-        candidates = placement_candidates(self.config, encoded, self.logits({(10, 2): 5.}), 4, 4)
+        candidates = placement_candidates(dict(self.config, build_search_radius=1e9), encoded,
+                                          self.logits({(10, 2): 5.}), 4, 4)
         np.testing.assert_allclose(candidates[0], self.world(4, 4, encoded), atol=1e-3)
         np.testing.assert_allclose(candidates[1], self.world(10, 2, encoded), atol=1e-3)
 
+    def test_the_search_stays_within_its_radius(self):
+        # The model's favourite square far away is not a fallback; one near the sample is (21 Dec A/B: mean move 812).
+        square = self.encoded['span']/self.config['position_bins']
+        radius = 3*float(square.max())
+        config = dict(self.config, build_search_radius=radius)
+        candidates = placement_candidates(config, self.encoded, self.logits({(14, 14): 9., (4, 3): 5.}), 3, 3)
+        sample = np.asarray(candidates[0])
+        self.assertTrue(all(np.hypot(*(np.asarray(c)-sample)) <= radius+1e-6 for c in candidates))
+        self.assertFalse(any(np.allclose(c, self.world(14, 14), atol=1e-3) for c in candidates))
+        normalized = (np.asarray(candidates[1])-self.encoded['low'])/self.encoded['span']
+        grid = np.floor((1-normalized if self.encoded['rotated'] else normalized)*self.config['position_bins'])
+        self.assertEqual(tuple(grid.astype(int)), (4, 3))  # the likeliest nearby square comes next
+
+    def test_the_nucleus_is_the_smallest_set_holding_top_p(self):
+        values = self.logits({(3, 3): 5., (12, 9): 4., (1, 14): 3.})
+        keep = site_nucleus(values, .5, temperature=1.)
+        self.assertEqual(keep.sum(), 1)
+        p = np.exp(values-values.max()); p /= p.sum()
+        for top_p in (.6, .9, .99):
+            keep = site_nucleus(values, top_p, temperature=1.)
+            self.assertGreaterEqual(p[keep].sum(), top_p)
+            self.assertLess(p[keep].sum()-p[keep].min(), top_p)  # dropping its least likely square falls short
+        self.assertTrue(site_nucleus(values, 1.).all())
+
+    def test_live_builds_sample_inside_the_nucleus(self):
+        peaks = {(3, 3): 5., (12, 9): 4.5}
+        fixed = Tensor(self.logits(peaks))
+        self.policy._location = lambda *args: fixed
+        policy_config = self.policy.config
+        rng, seen = np.random.default_rng(1), set()
+        for top_p in (.3, 1.):
+            policy_config['site_top_p'] = top_p
+            for _ in range(200):
+                actions, trace = self.policy.decide(self.encoded, None, rng=rng)[:2]
+                if any(a['kind'] == 'build' for a in actions):
+                    seen.add((top_p, (trace['x'], trace['y'])))
+        inside = {site for top_p, site in seen if top_p == .3}
+        if not inside:
+            self.skipTest('no build sampled')
+        self.assertEqual(inside, {(3, 3)})  # the nucleus at 0.3 is the single likeliest square
+        self.assertGreater(len({site for top_p, site in seen if top_p == 1.}), 1)  # the full distribution varies
+
     def test_only_fast_new_configs_search_and_live_builds_carry_the_list(self):
         self.assertEqual(self.config.get('placement_search'), 'model')
-        self.assertNotIn('placement_search', placement_config(self.config, 'full_mask'))
+        self.assertEqual(self.config.get('site_top_p'), .9)
+        for key in ('placement_search', 'build_search_radius', 'site_top_p'):
+            self.assertNotIn(key, placement_config(self.config, 'full_mask'))
         rng = np.random.default_rng(0)
         for _ in range(40):
             actions, trace = self.policy.decide(self.encoded, None, rng=rng)[:2]
