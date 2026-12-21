@@ -352,8 +352,24 @@ def teacher_plan(spec, encoded, teachers, entity_count):
     return plan
 
 
+# The unit (selection) head's weight per token, the same for every row (user, 21 Dec 2026). Averaging over each row's
+# own tokens favoured short selections: after the first unit, a 1-unit demonstration's END outweighed a 9-unit one's
+# "another" 5:1, so two equally common demonstrations put the learned stop chance at ~83%, not 50%. Any constant
+# removes that; 1 / the mean tokens per selection row (2.87: 106,804 rows of human data, 21 Dec) keeps the head's
+# total share of the loss where the averaging had it. Deliberate weighting against other heads is a separate choice.
+UNIT_TOKEN_WEIGHT = 1/2.87
+
+
+def head_factor(name, weights, counts):
+    """An argument head's per-row loss factor: a constant per token for the unit head, else the row's token average
+    (one token a row for every other head)."""
+    if name == 'unit':
+        return weights.get(name, 1)*UNIT_TOKEN_WEIGHT*np.ones_like(np.asarray(counts, dtype=float))
+    return weights.get(name, 1)/np.maximum(counts, 1)
+
+
 def head_counts(plan):
-    """Scored tokens per row and head: the loss averages each argument head over its tokens."""
+    """Scored tokens per row and head (loss factors: head_factor)."""
     batch = plan['batch']
     counts = {'decision': np.ones(batch, dtype=int)}
     for name, rows in plan['categories'].items():

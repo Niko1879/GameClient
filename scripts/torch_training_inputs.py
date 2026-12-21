@@ -409,7 +409,7 @@ def pace_loglikelihood(model, core, inputs, batch):
 
 
 def head_losses(model, rows, by_head, counts, factors=None):
-    """Per-row loss: the action, plus each argument head averaged over its tokens. A no-op has only the action.
+    """Per-row loss: the action, plus each argument head by head_factor (the unit head a constant per token). A no-op has only the action.
 
     factors: the staged per-row weights (loss_factors), when already on the device."""
     if factors is None:
@@ -423,9 +423,10 @@ def head_losses(model, rows, by_head, counts, factors=None):
 
 def loss_factors(config, rows, counts, names):
     """{head: (per-row weight, 'float')} for head_losses; one staged upload per microbatch."""
+    from training_preparation import head_factor
     weights = config.get('argument_loss_weights', {})
     factors = {}
     for name in names:
         if name != 'decision':
-            factors[name] = weights.get(name, 1)/np.maximum(counts[name], 1), 'float'
+            factors[name] = head_factor(name, weights, counts[name]), 'float'
     return factors

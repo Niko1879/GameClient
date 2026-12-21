@@ -26,7 +26,7 @@ from event_training_batches import PreparedReader, prepared as prepared_batches
 from generals_policy import ARCHITECTURE, NeuralPolicy
 from nn_numpy import Adam
 from prepared_io import _digest, _write_json
-from training_preparation import PreparationSpec, prepare_update
+from training_preparation import PreparationSpec, head_factor, prepare_update
 
 
 PRECISIONS = ('fp32', 'tf32', 'bf16', 'fp16')
@@ -347,19 +347,19 @@ def loss_terms(config, target, by_head, counts):
         if name == 'decision':
             factor = 1
         else:
-            factor = weights.get(name, 1)/max(int(counts[name]), 1)
+            factor = float(head_factor(name, weights, int(counts[name])))
         if factor and float(logp):
             terms[name] = -float(logp)*factor
     return terms
 
 
 def event_losses(model, rows, output):
-    """Equal decision examples; token averages keep large selections bounded."""
+    """Equal decision examples; argument heads by head_factor (the unit head a constant per token)."""
     weights = model.config.get('argument_loss_weights', {})
     factors = {}
     for name in output['by_head']:
         if name != 'decision':
-            factors[name] = weights.get(name, 1)/np.maximum(output['head_counts'][name], 1)
+            factors[name] = head_factor(name, weights, output['head_counts'][name])
     # One staged upload: a pageable copy per head waits for the GPU each time.
     staged = model.stager.stage({name: (value, 'float') for name, value in factors.items()}) if factors else {}
     loss = -output['by_head']['decision']
