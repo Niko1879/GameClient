@@ -43,14 +43,15 @@ def load_replays(paths, *, use_metadata_cache=True):
         for key, values in metadata['menus'].items():
             menus.setdefault(key, set()).update(values)
         rate = header['ticks_per_second']
-        from generals_identity import CHINA_PLAYER_FACTIONS
-        if rate not in (30, 60) or not set(header['controlled_faction'].split(',')) <= set(CHINA_PLAYER_FACTIONS):
-            raise ValueError('Expected a China (vanilla or general) 30 or 60 Hz export')
+        from replay_training import base_of
+        base = base_of(header['controlled_faction'].split(','))
+        if rate not in (30, 60) or base is None:
+            raise ValueError("Expected one base faction's (vanilla or general) 30 or 60 Hz export")
         types.update(header['template_catalog'].values())
         for player, length in dict(metadata['players']).items():
             games.append({'path': str(Path(path).resolve()), 'player': player, 'map': terrain,
                           'rows': ReplayRows(path, player, length, rate, validated=True),
-                          'source_ticks_per_second': rate,
+                          'source_ticks_per_second': rate, 'base_faction': base,
                           # The original recording's hash (provenance).
                           'replay_sha256': manifest['replay_sha256'] if manifest is not None else None})
         source = {'path': str(Path(path).resolve()), 'sha256': _digest(path), 'audit': summary,

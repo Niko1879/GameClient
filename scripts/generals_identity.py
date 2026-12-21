@@ -20,6 +20,8 @@ PREFIXES = {
     'Infa_': ('China', 'infantry'), 'Nuke_': ('China', 'nuke'),
     'Chem_': ('GLA', 'toxin'), 'Demo_': ('GLA', 'demolition'),
     'Slth_': ('GLA', 'stealth'),
+    # The Air Force General's own Chinook (AFG_AmericaVehicleChinook), beside its AirF_ templates (21 Dec 2026).
+    'AFG_': ('USA', 'air_force'),
 }
 PLAYER_FACTIONS = {
     'FactionAmerica': ('USA', 'vanilla'), 'FactionChina': ('China', 'vanilla'),
@@ -53,7 +55,8 @@ def template_identity(name):
             family, (base, general) = name[len(prefix):], lineage
             break
     else:
-        for prefix, faction in (('America', 'USA'), ('China', 'China'), ('GLA', 'GLA')):
+        # FakeGLA...: GLA's decoy buildings (vanilla; a general's are Demo_FakeGLA... etc. through PREFIXES).
+        for prefix, faction in (('America', 'USA'), ('China', 'China'), ('GLA', 'GLA'), ('FakeGLA', 'GLA')):
             if name.startswith(prefix):
                 base, general = faction, 'vanilla'
                 break

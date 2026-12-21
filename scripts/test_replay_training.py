@@ -380,12 +380,28 @@ class TrainingAuditTests(unittest.TestCase):
         rows = fixture()
         rows[2]["observation"]["player"]["faction"] = "FactionAmerica"
         self.write(rows)
-        with self.assertRaisesRegex(ValueError, "Non-China"):
+        with self.assertRaisesRegex(ValueError, "outside the base faction"):
             audit(self.path)
         rows = fixture()
         rows[2]["observation"]["visibility_grid"] = []
         self.write(rows)
         with self.assertRaisesRegex(ValueError, "visibility shape"):
+            audit(self.path)
+
+
+    def test_one_base_factions_export_passes_and_names_its_base(self):
+        # -trainingBaseFaction USA (user, 21 Dec 2026: every faction's generals): USA players only, one base.
+        rows = fixture()
+        for row in rows:
+            if row.get("record") == "header":
+                row["controlled_faction"] = "FactionAmerica,FactionAmericaLaserGeneral"
+            elif row.get("record") == "sample" and not row.get("light"):
+                row["observation"]["player"]["faction"] = "FactionAmericaLaserGeneral"
+        self.write(rows)
+        self.assertEqual(audit(self.path)["base_faction"], "USA")
+        rows[0]["controlled_faction"] = "FactionAmerica,FactionChina"  # two bases in one export
+        self.write(rows)
+        with self.assertRaisesRegex(ValueError, "Wrong training faction"):
             audit(self.path)
 
 
