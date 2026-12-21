@@ -75,7 +75,10 @@ def default_config(vocabulary, placement_mode='fast'):
               'variant_l2': 1e-4,
               # Positions relative to references, not map coordinates (relative_positions; user, 20 Dec 2026).
               # Model-only: checkpoints without the entry are 'absolute' and read the same shards.
-              'positions': 'relative'}
+              'positions': 'relative',
+              # The site first, then the angle from bearings at that site to the builder, both starts and the
+              # nearest supply (construction_bearings; user, 21 Dec 2026). Model-only; fast placement only.
+              'angle_bearings': True}
     return placement_config(vanilla_china_production(config), placement_mode)
 
 
@@ -97,7 +100,7 @@ def placement_config(config, mode):
     # legal point and the full distribution.
     fast = mode == 'fast'
     search = ('placement_search', 'build_search_sites', 'build_search_radius', 'site_top_p')
-    config = {k: v for k, v in config.items() if k not in search}
+    config = {k: v for k, v in config.items() if k not in search+(() if fast else ('angle_bearings',))}
     return dict(config, placement_mode=mode, build_snap_radius=32.0 if fast else 0.0, build_snap_step=4.0,
                 **({'placement_search': 'model', 'build_search_radius': 160.0, 'site_top_p': .9} if fast else {}))
 

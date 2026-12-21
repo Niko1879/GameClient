@@ -348,7 +348,7 @@ def teacher_heads(model, core, bundle, plan, *, loss_only=False, position_metric
         record('target', draw('target', model.target_logits(core[ix], acts[ix], summary[ix], keys[ix])))
     if len(plan['angle_rows']):
         ix = inputs['angle_rows']
-        record('angle', draw('angle', model.angle_logits(core[ix], acts[ix])))
+        record('angle', draw('angle', model.angle_logits(core[ix], acts[ix], inputs.get('angle_bearings'))))
     if len(plan['spatial_rows']):
         ix = inputs['spatial_rows']
         build = (inputs['build_spatial'], inputs['build_features']) if placement and inputs['build_spatial'].numel() else None

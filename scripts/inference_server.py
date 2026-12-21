@@ -195,8 +195,10 @@ class Batched:
         if name == '_target_logits':
             logits = model.target_logits(cores, actions(), summaries(), padded([t['keys'] for t in trunks])).cpu()
             return [logits[i, :n] for i, n in enumerate(counts)]
-        if name == '_angle_logits':
-            logits = model.angle_logits(cores, actions()).cpu()
+        if name == '_angle_logits':  # construction bearings (TODO #7) as the call's third argument, when the config has them
+            bearings = (model.array(np.stack([np.asarray(call[2], dtype=np.float32) for call in calls]))
+                        if live.config.get('angle_bearings') else None)
+            logits = model.angle_logits(cores, actions(), bearings).cpu()
             return [logits[i] for i in range(len(calls))]
         if name == '_location' and live.config.get('network') != 'movement':
             builds = [i for i, call in enumerate(calls) if call[3] is not None]

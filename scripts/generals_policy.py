@@ -316,6 +316,17 @@ def placement_candidates(config, encoded, logits, x, y):
     return [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in ranked]
 
 
+def angle_bearing_width(config):
+    """The angle head's extra inputs: construction_bearings (TODO #7) under config 'angle_bearings', fast placement
+    only (full_mask masks the site per angle, so the angle must come first)."""
+    if not config.get('angle_bearings'):
+        return 0
+    if config['placement_mode'] != 'fast':
+        raise ValueError("angle_bearings needs placement_mode 'fast'")
+    from construction_bearings import BEARING_FEATURES
+    return BEARING_FEATURES
+
+
 def selection_limit(config, kind):
     return 1 if kind not in GROUP_KINDS or kind in ('exit', 'cancel_construction') else config['max_group']
 
@@ -1057,7 +1068,8 @@ class NeuralPolicy:
         w('target_in_w', (head_in('target', core+a+summary), a)); b('target_in_b', a)
         w('target_score_k_w', (key, a))
         w('slot_w', (head_in('slot', core+a+summary), QUEUE_SLOTS), .1); b('slot_b', QUEUE_SLOTS)
-        w('angle_w', (head_in('angle', core+a), config['angle_bins']), .1); b('angle_b', config['angle_bins'])
+        w('angle_w', (head_in('angle', core+a+angle_bearing_width(config)), config['angle_bins']), .1)
+        b('angle_b', config['angle_bins'])
         # Target position: a query reshaped to 4 n x n planes beside the 1x1 map, FiLM blocks, upsampling.
         w('location_query_w', (head_in('position', core+a+summary), 4*n*n), .5); b('location_query_b', 4*n*n)
         w('location_film_w', (4*n*n, 2*LOCATION_BLOCKS*m), .1); b('location_film_b', 2*LOCATION_BLOCKS*m)
@@ -1789,9 +1801,11 @@ class NeuralPolicy:
         query = self._with_action(trunk, 'target', action, summary) @ p['target_in_w']+p['target_in_b']
         return (trunk['keys'] @ p['target_score_k_w']+query).tanh() @ p['target_action_embedding'][action]
 
-    def _angle_logits(self, trunk, action):
+    def _angle_logits(self, trunk, action, bearings=None):
+        """bearings: construction_bearings from the drawn site (config 'angle_bearings'), else None."""
         p = self.parameters
-        return self._with_action(trunk, 'angle', action) @ p['angle_w']+p['angle_b']
+        extra = None if bearings is None else Tensor(np.asarray(bearings, dtype=np.float64))
+        return self._with_action(trunk, 'angle', action, extra) @ p['angle_w']+p['angle_b']
 
     def _location(self, trunk, action, summary, build_features=None):
         """Logits (n*n, offsets) for one position argument: one 256x256 map, capped as a whole."""
@@ -1958,7 +1972,9 @@ class NeuralPolicy:
                          teacher.get('target') if teacher else None)
             result['target'] = encoded['entities'][index]['id']
         build_mask, placement_unavailable = None, False
-        if kind == 'build':
+        # angle_bearings (TODO #7): the site first, then the angle from bearings measured at that site.
+        site_first = kind == 'build' and bool(config.get('angle_bearings'))
+        if kind == 'build' and not site_first:
             logits = yield '_angle_logits', (trunk, action)
             angle = draw('angle', logits, np.ones(config['angle_bins'], bool), teacher.get('angle') if teacher else None)
             if config['placement_mode'] == 'full_mask':
@@ -2002,6 +2018,14 @@ class NeuralPolicy:
             result['position'] = [float(xy[0]), float(xy[1]), 0]
             if kind == 'build' and teacher is None and config.get('placement_search') == 'model':
                 result['candidates'] = placement_candidates(config, encoded, logits, x, y)
+        if site_first and not placement_unavailable:
+            from construction_bearings import bearings, site_point
+            logits = yield '_angle_logits', (trunk, action, bearings(encoded, site_point(config, x, y),
+                                                                     selected[0] if selected else None))
+            angle = draw('angle', logits, np.ones(config['angle_bins'], bool), teacher.get('angle') if teacher else None)
+            result['angle'] = math.tau*angle/config['angle_bins']
+            if encoded['rotated']:
+                result['angle'] = (result['angle']+math.pi)%math.tau
         return ([] if placement_unavailable else [result]), trace, trunk['state'], trunk['value'], logp, entropy
 
     def weight_hash(self):

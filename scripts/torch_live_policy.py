@@ -100,8 +100,9 @@ class TorchLivePolicy(NeuralPolicy):
     def _target_logits(self, trunk, action, summary):
         return self.model.target_logits(trunk['core'], self._action(action), summary, trunk['keys'])[0]
 
-    def _angle_logits(self, trunk, action):
-        return self.model.angle_logits(trunk['core'], self._action(action))[0]
+    def _angle_logits(self, trunk, action, bearings=None):
+        extra = None if bearings is None else self.model.array(np.asarray(bearings, dtype=np.float32)[None])
+        return self.model.angle_logits(trunk['core'], self._action(action), extra)[0]
 
     def _location(self, trunk, action, summary, build_features=None):
         build = None if build_features is None else (

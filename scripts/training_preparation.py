@@ -330,6 +330,11 @@ def teacher_plan(spec, encoded, teachers, entity_count):
     if len(indices):
         mask, choices = np.ones((len(indices), config['angle_bins']), dtype=bool), [targets[i]['angle'] for i in indices]
         categorical('angle', mask, choices, indices)
+        if config.get('angle_bearings'):  # TODO #7: bearings from the human site, for the human builder
+            from construction_bearings import bearings, grid_square, site_point
+            add('angle_bearings', np.stack([
+                bearings(rows[i], site_point(config, *grid_square(config, targets[i]['cell'], targets[i]['offset'])),
+                         selected[i][0] if len(selected[i]) else None) for i in indices]), 'float')
     indices = branch('spatial', lambda t: command_target(config, t) == 'position')
     if len(indices):
         add('spatial_range', np.arange(len(indices)))

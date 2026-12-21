@@ -390,8 +390,9 @@ class TorchPolicyV3(nn.Module):
     def slot_logits(self, core, actions, summary):
         return self.with_action(core, 'slot', actions, summary) @ self.weights['slot_w']+self.weights['slot_b']
 
-    def angle_logits(self, core, actions):
-        return self.with_action(core, 'angle', actions) @ self.weights['angle_w']+self.weights['angle_b']
+    def angle_logits(self, core, actions, bearings=None):
+        """bearings: (rows, construction_bearings.BEARING_FEATURES) under config 'angle_bearings', else None."""
+        return self.with_action(core, 'angle', actions, bearings) @ self.weights['angle_w']+self.weights['angle_b']
 
     def target_logits(self, core, actions, summary, keys):
         """(rows, count): conditioned concat-attention over every entity's key."""
