@@ -11,6 +11,8 @@ catalogue imports it like any crawled match (replay_conversion.ARCHIVES).
   python -B scripts/strata_fetch.py ... --check 20   # rebuild 20 held matches' rows and compare with the crawler's
 
 Sides: any China side, Infantry General included (the crawler took vanilla China, and Tank/Nuke in a second pass).
+--sides usa-gla (21 Dec 2026, the USA/GLA base models): USA/GLA-only 1v1s (USA vs GLA and mirrors), China games
+skipped, into replays/strata-usa-gla; listing .cache/strata-counts/missing-usa-gla-1500.json.
 """
 from __future__ import annotations
 
@@ -26,6 +28,9 @@ from harvest_china_replays import FACTIONS, Archive, ArchiveLock, Client
 
 ROOT = Path(__file__).resolve().parents[1]
 CHINA_SIDES = ('China', 'China Tank', 'China Infantry', 'China Nuke')
+USA_GLA_SIDES = ('USA', 'USA Super Weapon', 'USA Laser', 'USA Airforce', 'GLA', 'GLA Toxin', 'GLA Demo', 'GLA Stealth')
+# --sides: the listing factions that make a match a candidate, and those that rule it out.
+SIDE_SETS = {'china': (CHINA_SIDES, ()), 'usa-gla': (USA_GLA_SIDES, CHINA_SIDES)}
 # One player's block on a match page, after stripping tags: name, army (twice: icon and label), result, the
 # overall delta, then the ladder figures when rated.
 # An unrated match's table has no ELO column.
@@ -113,19 +118,26 @@ def check(args, client):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--listing', required=True, help='JSON object {match_id: replay_url} (the IDs to fetch)')
-    parser.add_argument('--output', type=Path, default=ROOT/'replays/strata-1500')
+    parser.add_argument('--output', type=Path, help='Default replays/strata-1500 (china), replays/strata-usa-gla')
+    parser.add_argument('--sides', choices=sorted(SIDE_SETS), default='china')
     parser.add_argument('--delay', type=float, default=2, help='Minimum seconds between requests (the crawler\'s)')
     parser.add_argument('--min-china-rating', type=int,
                         help='Download only when a China side\'s pre-match Overall rating reaches this (the API\'s '
                              'min_elo needs both players to reach it); others are recorded as excluded')
     parser.add_argument('--check', type=int, help='Only rebuild this many held matches\' rows and compare')
     args = parser.parse_args()
+    from engine_runtime import disable_power_throttling
+    disable_power_throttling()  # windowless background run: keep it off Windows EcoQoS
     client = PageCache(Client(args.delay))
     if args.check:
         return check(args, client)
+    if args.min_china_rating and args.sides != 'china':
+        parser.error('--min-china-rating is for --sides china')
+    args.output = args.output or ROOT/('replays/strata-1500' if args.sides == 'china' else 'replays/strata-usa-gla')
     listing = {int(k): v for k, v in json.loads(Path(args.listing).read_text()).items()}
     with ArchiveLock(args.output):
-        archive = Archive(args.output, sides=CHINA_SIDES)
+        sides, skip_sides = SIDE_SETS[args.sides]
+        archive = Archive(args.output, sides=sides, skip_sides=skip_sides)
         done = {m for (m,) in archive.db.execute("SELECT id FROM matches WHERE status IN ('downloaded','excluded','rejected')")}
         counts = {}
         for number, (match_id, api_url) in enumerate(sorted(listing.items(), reverse=True), 1):
@@ -138,7 +150,10 @@ def main():
                     raise ValueError('Match page does not read as a 1v1 with two players')
                 archive.discover(row)
                 best = china_rating(row) if args.min_china_rating else None
-                if args.min_china_rating and (best is None or best < args.min_china_rating):
+                if not archive.wanted(row['factions']):  # e.g. a China side in a USA/GLA run: final, not an error
+                    archive.finish(match_id, 'excluded', error=f"Sides {row['factions']} outside --sides {args.sides}")
+                    status = 'other sides'
+                elif args.min_china_rating and (best is None or best < args.min_china_rating):
                     # Recorded with its listing row (ratings kept for a lower floor later), never downloaded.
                     archive.finish(match_id, 'excluded', error=f'China rating {best} below {args.min_china_rating}')
                     status = 'below rating'

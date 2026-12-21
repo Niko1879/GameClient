@@ -26,6 +26,8 @@ from urllib.robotparser import RobotFileParser
 BASE = "https://strata.gamereplays.org"
 MATCHES = BASE + "/zh/matches"
 REPLAY_HOST = "matchdata.playgenerals.online"
+# Generals Online moved replay storage to an OVH bucket in December 2026 (13-digit match IDs); the API links there.
+REPLAY_HOSTS = (REPLAY_HOST, "genonline-matchdata-live.s3.de.io.cloud.ovh.net")
 FACTIONS = {"USA", "China", "GLA", "USA Super Weapon", "USA Laser",
             "USA Airforce", "China Tank", "China Infantry", "China Nuke",
             "GLA Toxin", "GLA Demo", "GLA Stealth", "Random"}
@@ -138,7 +140,7 @@ class PageParser(HTMLParser):
             row = self.row
             self.row = None
             urls = [u for u in row["links"] if re.fullmatch(BASE + r"/zh/match/\d+", u)]
-            replays = [u for u in row["links"] if urlparse(u).hostname == REPLAY_HOST
+            replays = [u for u in row["links"] if urlparse(u).hostname in REPLAY_HOSTS
                        and urlparse(u).path.endswith(".rep")]
             if urls:
                 row.update(match_id=int(urls[0].rsplit("/", 1)[1]), url=urls[0],
@@ -277,7 +279,7 @@ class Client:
 
     def request(self, url, payload=None, check_robots=True):
         parsed = urlparse(url)
-        if parsed.scheme != "https" or parsed.hostname not in (urlparse(BASE).hostname, REPLAY_HOST):
+        if parsed.scheme != "https" or parsed.hostname not in (urlparse(BASE).hostname, *REPLAY_HOSTS):
             raise ValueError(f"Unexpected download host: {url}")
         origin = f"https://{parsed.hostname}"
         if check_robots and origin not in self.robots:
@@ -286,7 +288,8 @@ class Client:
                 raw = self.request(origin + "/robots.txt", check_robots=False)
                 robot.parse(raw.decode("utf-8", errors="replace").splitlines())
             except HTTPError as error:
-                if error.code != 404:
+                # RFC 9309: an unavailable robots.txt (any 4xx; the OVH bucket answers 403) sets no rules.
+                if not 400 <= error.code < 500:
                     raise
                 robot.parse(["User-agent: *", "Disallow:"])
             self.robots[origin] = robot
@@ -377,7 +380,7 @@ def replay_links(markup):
     links = []
     for href in re.findall(r'href="([^"]+)"', markup):
         url = html.unescape(href)
-        if urlparse(url).hostname == REPLAY_HOST and urlparse(url).path.endswith(".rep") and url not in links:
+        if urlparse(url).hostname in REPLAY_HOSTS and urlparse(url).path.endswith(".rep") and url not in links:
             links.append(url)
     return links
 
