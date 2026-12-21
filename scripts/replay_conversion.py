@@ -19,8 +19,10 @@ ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT/'.cache/replay-converter'
 CATALOG = ROOT/'replays/catalog/replay-catalog.sqlite3'
 POLICY = ROOT/'replay-runtime/policy.json'
-ENGINE = ROOT/'replay-runtime/game/engine-2a01799282a560d0.exe'
-ENGINE_SHA = '2a01799282a560d083acc6ac524e40fe2c9c2658d3cf3dae517c2a3d0e0e9105'
+# 21 Dec 2026, GameClient ai 116310f54-era build (exporter at 664b737af): crates, salvage level, upgrade art, enemies
+# see GLA fakes as real, start positions, static ground distances, -trainingBaseFaction. Replaces 2a017992 (7 Dec).
+ENGINE = ROOT/'replay-runtime/game/engine-32cd199170cbddf8.exe'
+ENGINE_SHA = '32cd199170cbddf822879e3ec0d097d7a955118c3f5964e707d4f6668318224b'
 ENGINE_HAS_REPLAY_SERVER = True
 DATA = ROOT/'training-data'
 RAW = ROOT/'replays/vanilla-china'
