@@ -47,6 +47,8 @@
 #include "GameLogic/Module/SpecialPowerUpdateModule.h"
 #include "GameLogic/Module/HackInternetAIUpdate.h"
 #include "GameLogic/Module/SpecialAbilityUpdate.h"
+#include "GameLogic/Module/ActiveBody.h"
+#include "GameLogic/Module/CrateCollide.h"
 #include "Common/SpecialPower.h"
 #include "Common/SpecialPowerType.h"
 #include "Common/GameAudio.h"
@@ -559,6 +561,85 @@ bool retainedEntity(const Object *o)
         known.dock = -1;
     }
     return known.entity && ((owner && owner->isPlayableSide()) || known.neutral);
+}
+
+// Crates on the ground (salvage, money, level-up, ...) have no body (InactiveBody), so the engine counts them dead
+// from creation, yet they are drawn and collected (user, 21 Dec 2026: crates must be seen, salvage crates by GLA
+// above all). The crate's collide data; null for anything else. Pickup crate modules sit only on crate objects
+// (a hijacker's or saboteur's CrateCollide is on a living unit and is not one of these).
+const CrateCollideModuleData *pickupCrate(const ThingTemplate *type)
+{
+    static const char *const PICKUPS[] = {"SalvageCrateCollide", "MoneyCrateCollide", "VeterancyCrateCollide",
+        "UnitCrateCollide", "HealCrateCollide", "ShroudCrateCollide"};
+    const ModuleInfo &modules = type->getBehaviorModuleInfo();
+    for (size_t i = 0; i < static_cast<size_t>(modules.getCount()); ++i)
+        for (const char *name : PICKUPS)
+            if (modules.getNthName(i).compare(name) == 0)
+                return static_cast<const CrateCollideModuleData *>(modules.getNthData(i));
+    return nullptr;
+}
+
+// Alive for the observation: not dead, or a crate lying on the ground.
+bool observedAlive(const Object *o)
+{
+    return !o->isDestroyed() && (!o->isEffectivelyDead() || pickupCrate(o->getTemplate()));
+}
+
+// A crate is drawn only for players who could collect it: the salvage crate's W3DScienceModelDraw RequiredScience
+// is its PickupScience (SCIENCE_GLA), so China and USA never see one; money and level-up crates have none.
+bool crateDrawnFor(const Object *o, const Player *viewer)
+{
+    const CrateCollideModuleData *crate = pickupCrate(o->getTemplate());
+    return !crate || crate->m_pickupScience == SCIENCE_INVALID || viewer->hasScience(crate->m_pickupScience);
+}
+
+// A GLA fake structure looks like the real one to its enemies (user, 21 Dec 2026): the real template, named as the
+// fake without "Fake" (Demo_FakeGLABarracks -> Demo_GLABarracks). Its owner and allies know it is fake.
+const ThingTemplate *apparentTemplate(const Object *o, const Player *viewer)
+{
+    const ThingTemplate *type = o->getTemplate();
+    if (!type->isKindOf(KINDOF_FS_FAKE) || !viewer || viewer->getRelationship(o->getTeam()) != ENEMIES) return type;
+    const std::string name = type->getName().str();
+    const size_t at = name.find("Fake");
+    const ThingTemplate *real = at == std::string::npos ? nullptr
+        : TheThingFactory->findTemplate(AsciiString((name.substr(0, at)+name.substr(at+4)).c_str()));
+    return real ? real : type;
+}
+
+// A template's starting maximum health (its body module's MaxHealth; every body but InactiveBody is an ActiveBody).
+float templateMaxHealth(const ThingTemplate *type)
+{
+    const ModuleInfo &modules = type->getBehaviorModuleInfo();
+    for (size_t i = 0; i < static_cast<size_t>(modules.getCount()); ++i) {
+        const std::string name = modules.getNthName(i).str();
+        if (name.size() > 4 && name.compare(name.size()-4, 4, "Body") == 0 && name != "InactiveBody")
+            return static_cast<const ActiveBodyModuleData *>(modules.getNthData(i))->m_maxHealth;
+    }
+    return 0.0f;
+}
+
+// What an enemy sees of an apparent stand-in: the real template's name, and the fake's health-bar fraction of the
+// real template's maximum. Health and maximum in, health and maximum out.
+void apparentHealth(const ThingTemplate *shown, const Object *o, float &health, float &maximum)
+{
+    if (shown == o->getTemplate() || maximum <= 0) return;
+    const float real = templateMaxHealth(shown);
+    if (real <= 0) return;
+    health = health/maximum*real;
+    maximum = real;
+}
+
+// The unit's weapon-set art, which everyone who sees it sees (WeaponSet.h maps these flags to model conditions):
+// GLA salvage, one or two crates collected (user, 21 Dec 2026: graphically communicated, must be known), and a
+// player upgrade's visible weapon (a Humvee's TOW, ...).
+int salvageLevel(const Object *o)
+{
+    return o->testWeaponSetFlag(WEAPONSET_CRATEUPGRADE_TWO) ? 2 : o->testWeaponSetFlag(WEAPONSET_CRATEUPGRADE_ONE) ? 1 : 0;
+}
+
+bool upgradeArt(const Object *o)
+{
+    return o->testWeaponSetFlag(WEAPONSET_PLAYER_UPGRADE);
 }
 
 // An object's modules come from its template, so one object answers for all.
@@ -1157,6 +1238,8 @@ Json entity(Object *object, bool own, unsigned frame, ObservationLookups &lookup
     j["velocity_y"] = velocity.y;
     j["facing"] = object->getOrientation();
     j["veterancy"] = static_cast<int>(object->getVeterancyLevel());
+    j["salvage_level"] = salvageLevel(object);
+    j["upgrade_art"] = upgradeArt(object);
     j["supply_boxes"] = supplyBoxes(object);
     const EntityArms arms = entityArms(object, own);
     j["weapons"] = Json::array();
@@ -1695,7 +1778,7 @@ Json observation(Player *player, unsigned frame, Json result = Json())
     ExportTimer world(EXPORT_WORLD_SCAN);
     for (Object *o = TheGameLogic->getFirstObject(); o; o = o->getNextObject()) {
         if (!retainedEntity(o)) continue;
-        if (o->isEffectivelyDead() || o->isDestroyed()) continue;
+        if (!observedAlive(o)) continue;
         const bool isOwned = o->getControllingPlayer() == player;
         if (isOwned) {
             Json &slot = arraySlot(own, owned++);
@@ -1716,6 +1799,13 @@ Json observation(Player *player, unsigned frame, Json result = Json())
                 found->persistent = persistentSightingTemplate(found->type);
             }
             found->value = entity(o, false, frame, lookups, std::move(found->value));
+            const ThingTemplate *shown = apparentTemplate(o, player);
+            if (shown != o->getTemplate()) {
+                float health = found->value["health"].get<float>(), maximum = found->value["max_health"].get<float>();
+                apparentHealth(shown, o, health, maximum);
+                setString(found->value["type"], shown->getName().str());
+                found->value["health"] = health; found->value["max_health"] = maximum;
+            }
             found->value["capturable"] = capturableBy(o, player);
             setVisibleStatus(found->value, visibleStatus(o, player, frame));
         }
@@ -1898,8 +1988,9 @@ Bool TrainingObjectVisibleTo(const Object *object, Int playerIndex)
 {
     ExportTimer timer(EXPORT_VISIBILITY_CHECK);
     const Player *viewer = ThePlayerList->getNthPlayer(playerIndex);
-    if (!object || !viewer || object->isEffectivelyDead() || object->isDestroyed()) return FALSE;
+    if (!object || !viewer || !observedAlive(object)) return FALSE;
     if (object->getControllingPlayer() == viewer) return TRUE;
+    if (!crateDrawnFor(object, viewer)) return FALSE;
     // Contained objects have no partition data and report CLEAR as a fallback.
     // Visibility of the transport/building does not reveal its occupants.
     if (object->getContainedBy()) return FALSE;

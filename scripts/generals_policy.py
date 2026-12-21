@@ -122,9 +122,27 @@ MAX_COOLDOWN_SECONDS = 10
 
 
 def derived_features(config):
-    """Derived entity columns: the position bits, or relative_positions.POSITION_FEATURES, then the cooldown one-hot."""
+    """Derived entity columns: the position bits, or relative_positions.POSITION_FEATURES, then the cooldown one-hot,
+    then (config weapon_art) the weapon-set art."""
     from relative_positions import POSITION_FEATURES, relative
-    return (POSITION_FEATURES if relative(config) else POSITION_BITS)+COOLDOWN_BINS
+    return (POSITION_FEATURES if relative(config) else POSITION_BITS)+COOLDOWN_BINS+(WEAPON_ART_FEATURES if config.get('weapon_art') else 0)
+
+
+# Weapon-set art on every seen unit (user, 21 Dec 2026: salvage level is graphically communicated and must be known):
+# GLA salvage level / 2 (one or two crates collected) and a player upgrade's visible weapon (a Humvee's TOW). Stored
+# per row as `weapon_art` (n, 2); a model input only with config weapon_art (new models), so older checkpoints keep
+# their entity width.
+WEAPON_ART_FEATURES = 2
+
+
+def weapon_art(config, encoded):
+    """The row's weapon-set art block when the model reads it, else None."""
+    if not config.get('weapon_art'):
+        return None
+    art = encoded.get('weapon_art')
+    if art is None:
+        raise ValueError("weapon_art needs rows exported with salvage_level/upgrade_art (re-export)")
+    return art
 # A unit counts as under attack on the alert map for this long after taking damage.
 UNDER_ATTACK_TICKS = 120
 ATTENTION_LAYERS = 3
@@ -450,13 +468,13 @@ def position_bits(xy):
     return np.unpackbits(cells[..., None], axis=-1).reshape(*cells.shape[:-1], POSITION_BITS)
 
 
-def derived_inputs(numeric, position=None):
+def derived_inputs(numeric, position=None, art=None):
     """Model-only entity inputs from stored columns: position bits (or, for relative positions, the
-    relative_positions block in their place) and the cooldown one-hot."""
+    relative_positions block in their place), the cooldown one-hot, and the weapon-set art when given."""
     numeric = np.asarray(numeric, dtype=np.float64)
     bins = np.minimum((numeric[..., COOLDOWN_COLUMN]/COOLDOWN_BIN_SECONDS+1e-6).astype(np.int64), COOLDOWN_BINS-1)
     position = position_bits(numeric[..., :2]) if position is None else position
-    return np.concatenate([position, np.eye(COOLDOWN_BINS)[bins]], axis=-1)
+    return np.concatenate([position, np.eye(COOLDOWN_BINS)[bins], *([] if art is None else [art])], axis=-1)
 
 
 def map_channels(config):
@@ -918,6 +936,9 @@ class Encoder:
         # entity columns: the references for relative positions (relative_positions; model-only, read time).
         from relative_positions import enemy_start, references
         encoded['references'] = references(home_position, enemy_start(terrain, home_position), low, span, rotated)
+        # Weapon-set art (WEAPON_ART_FEATURES), in entity order: zero where the export has none (crates, structures).
+        encoded['weapon_art'] = (np.column_stack([column('salvage_level', 0)/2, column('upgrade_art', 0)])
+                                 if real_count else np.zeros((1, WEAPON_ART_FEATURES)))
         # The map's ground-distance table (ground_distance.py; zeros without one).
         from ground_distance import key_array
         encoded['ground_key'] = key_array(terrain)
@@ -1605,9 +1626,11 @@ class NeuralPolicy:
         view = relative_view(self.config, encoded) if relative(self.config) else None
         if view is not None:
             features = np.concatenate([view['numeric'], view['extra_numeric'],
-                                       derived_inputs(encoded['numeric'], view['position'])], axis=1)
+                                       derived_inputs(encoded['numeric'], view['position'],
+                                                      weapon_art(self.config, encoded))], axis=1)
         else:
-            features = np.concatenate([encoded['numeric'], encoded['extra_numeric'], derived_inputs(encoded['numeric'])], axis=1)
+            features = np.concatenate([encoded['numeric'], encoded['extra_numeric'],
+                                       derived_inputs(encoded['numeric'], art=weapon_art(self.config, encoded))], axis=1)
         task_numeric = encoded['task_numeric'] if view is None else view['task_numeric']
         effect_numeric = encoded['effect_numeric'] if view is None else view['effect_numeric']
         offset = features.shape[1]

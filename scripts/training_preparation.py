@@ -12,7 +12,7 @@ import numpy as np
 
 from generals_policy import (EFFECT_FEATURES, GROUPS, MAP_POOL, SCATTER_SCALE, UNIT_GROUPS,
                              UNRATED, NeuralPolicy, apm_input, coarse_pixels, command_target, count_channels,
-                             derived_features, derived_inputs,
+                             derived_features, derived_inputs, weapon_art,
                              paced_network, pool_grid, unit_groups)
 from training_legality import cached_legality
 
@@ -152,7 +152,7 @@ def encode_values(spec, encoded):
         numeric[index, :length, :width] = view['numeric']
         numeric[index, :length, width:numeric_size] = view['extra_numeric']
         numeric[index, :length, numeric_size:derived_end] = derived_inputs(
-            row['numeric'], None if views is None else view['position'])
+            row['numeric'], None if views is None else view['position'], weapon_art(spec.config, row))
         types[index, :length] = row['types']
         queue_units[index, :length], queue_upgrades[index, :length] = row['queue_units'], row['queue_upgrades']
         upgrades[index, :length] = row['entity_upgrades']
