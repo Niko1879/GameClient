@@ -321,6 +321,8 @@ class EventActor:
             if result.get('placement_adjusted'):
                 self.counters['placement_adjusted'] += 1
                 self.counters['placement_distance_total'] += result.get('placement_distance', 0)
+                if result.get('placement_distance', 0) > 100:  # a move the builder must walk (placement search, #6)
+                    self.counters['placement_moved_over_100'] += 1
             # Build orders and their failures, for placement search comparisons (TODO #6).
             if result.get('action', {}).get('kind') == 'build':
                 self.counters['build_orders'] += 1
