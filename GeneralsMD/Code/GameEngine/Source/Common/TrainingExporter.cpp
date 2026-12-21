@@ -48,6 +48,9 @@
 #include "GameLogic/Module/SpecialPowerUpdateModule.h"
 #include "GameLogic/Module/HackInternetAIUpdate.h"
 #include "GameLogic/Module/SpecialAbilityUpdate.h"
+#include "GameLogic/Module/ActiveBody.h"
+#include "GameLogic/Module/CrateCollide.h"
+#include "GameLogic/AIPathfind.h"
 #include "Common/SpecialPower.h"
 #include "Common/SpecialPowerType.h"
 #include "Common/GameAudio.h"
@@ -56,6 +59,7 @@
 #include "GameClient/InGameUI.h"
 #include "gitinfo.h"
 #include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -287,6 +291,84 @@ bool retainedEntity(const Object *o)
 		known.dock = -1;
 	}
 	return known.entity && ((owner && owner->isPlayableSide()) || known.neutral);
+}
+
+// Crates on the ground (salvage, money, level-up, ...) have no body (InactiveBody), so the engine counts them dead
+// from creation, yet they are drawn and collected (GameClient 21 Dec 2026: crates must be seen, salvage crates by GLA
+// above all). The crate's collide data; null for anything else. Pickup crate modules sit only on crate objects
+// (a hijacker's or saboteur's CrateCollide is on a living unit and is not one of these).
+const CrateCollideModuleData *pickupCrate(const ThingTemplate *type)
+{
+	static const char *const PICKUPS[] = {"SalvageCrateCollide", "MoneyCrateCollide", "VeterancyCrateCollide",
+		"UnitCrateCollide", "HealCrateCollide", "ShroudCrateCollide"};
+	const ModuleInfo &modules = type->getBehaviorModuleInfo();
+	for (size_t i = 0; i < static_cast<size_t>(modules.getCount()); ++i)
+		for (size_t n = 0; n < sizeof(PICKUPS)/sizeof(PICKUPS[0]); ++n)
+			if (modules.getNthName(i).compare(PICKUPS[n]) == 0)
+				return static_cast<const CrateCollideModuleData *>(modules.getNthData(i));
+	return nullptr;
+}
+
+// Alive for the observation: not dead, or a crate lying on the ground.
+bool observedAlive(const Object *o)
+{
+	return !o->isDestroyed() && (!o->isEffectivelyDead() || pickupCrate(o->getTemplate()) != nullptr);
+}
+
+// A crate is drawn only for players who could collect it: the salvage crate's W3DScienceModelDraw RequiredScience
+// is its PickupScience (SCIENCE_GLA), so China and USA never see one; money and level-up crates have none.
+bool crateDrawnFor(const Object *o, const Player *viewer)
+{
+	const CrateCollideModuleData *crate = pickupCrate(o->getTemplate());
+	return !crate || crate->m_pickupScience == SCIENCE_INVALID || viewer->hasScience(crate->m_pickupScience);
+}
+
+// A GLA fake structure looks like the real one to its enemies (GameClient 21 Dec 2026): the real template, named as
+// the fake without "Fake" (Demo_FakeGLABarracks -> Demo_GLABarracks). Its owner and allies know it is fake.
+const ThingTemplate *apparentTemplate(const Object *o, const Player *viewer)
+{
+	const ThingTemplate *type = o->getTemplate();
+	if (!type->isKindOf(KINDOF_FS_FAKE) || !viewer || viewer->getRelationship(o->getTeam()) != ENEMIES) return type;
+	const std::string name = type->getName().str();
+	const size_t at = name.find("Fake");
+	const ThingTemplate *real = at == std::string::npos ? nullptr
+		: TheThingFactory->findTemplate(AsciiString((name.substr(0, at) + name.substr(at + 4)).c_str()));
+	return real ? real : type;
+}
+
+// A template's starting maximum health (its body module's MaxHealth; every body but InactiveBody is an ActiveBody).
+float templateMaxHealth(const ThingTemplate *type)
+{
+	const ModuleInfo &modules = type->getBehaviorModuleInfo();
+	for (size_t i = 0; i < static_cast<size_t>(modules.getCount()); ++i) {
+		const std::string name = modules.getNthName(i).str();
+		if (name.size() > 4 && name.compare(name.size() - 4, 4, "Body") == 0 && name != "InactiveBody")
+			return static_cast<const ActiveBodyModuleData *>(modules.getNthData(i))->m_maxHealth;
+	}
+	return 0.0f;
+}
+
+// What an enemy sees of an apparent stand-in: the real template's name, and the fake's health-bar fraction of the
+// real template's maximum. Health and maximum in, health and maximum out.
+void apparentHealth(const ThingTemplate *shown, const Object *o, float &health, float &maximum)
+{
+	if (shown == o->getTemplate() || maximum <= 0) return;
+	const float real = templateMaxHealth(shown);
+	if (real <= 0) return;
+	health = health / maximum * real;
+	maximum = real;
+}
+
+// The unit's weapon-set art, which everyone who sees it sees (WeaponSet.h maps these flags to model conditions):
+// GLA salvage, one or two crates collected, and a player upgrade's visible weapon (a Humvee's TOW, ...).
+int salvageLevel(const Object *o)
+{
+	return o->testWeaponSetFlag(WEAPONSET_CRATEUPGRADE_TWO) ? 2 : o->testWeaponSetFlag(WEAPONSET_CRATEUPGRADE_ONE) ? 1 : 0;
+}
+
+bool upgradeArt(const Object *o)
+{
+	return o->testWeaponSetFlag(WEAPONSET_PLAYER_UPGRADE) ? true : false;
 }
 
 // An object's modules come from its template, so one object answers for all.
@@ -783,6 +865,202 @@ Coord3D gridPoint(const Region3D &region, int x, int y)
 	return p;
 }
 
+// Ground distances between the cells of the model's 64 x 64 map grid (GameClient scripts/ground_distance.py, 20 Dec
+// 2026), static per map: shortest paths on the pathfinding grid (PATHFIND_CELL_SIZE world units a cell) over clear
+// ground and bridges, ignoring structures; water and cliffs block. Computed once per map and cached in the
+// -trainingGroundCache directory as <key>.gd, the key hashing the passability grid; the map record names the key.
+// The same file format, key and algorithm as GameClient's TrainingExporter, so both engines share one cache.
+// File: "GDIST001", int32 side, int32 world units per step, then uint16 [source cell][target cell], row-major cells
+// (y*side+x, native orientation), in steps (GROUND_UNREACHABLE: no ground path or no passable point in a cell).
+// Single-threaded here (VC6 has no std::thread; a map is computed once).
+static std::string groundCacheDirectory;
+static const int GROUND_SIDE = 64;  // map_side*SCATTER_SCALE/MAP_POOL in scripts/generals_policy.py
+static const int GROUND_STEP_UNITS = 2;  // world units per distance step: straight 5 steps (10), diagonal 7 (~14.1)
+static const unsigned short GROUND_UNREACHABLE = 0xFFFF;
+
+// value / PATHFIND_CELL_SIZE_F rounded to float as GameClient's SSE build does: VC6 would otherwise multiply by 0.1f
+// or keep x87 extended precision, moving a cell edge.
+static float perCell(float value)
+{
+	volatile float cell = PATHFIND_CELL_SIZE_F;
+	volatile float quotient = value / cell;
+	return quotient;
+}
+static int floorCell(float value) { return static_cast<int>(floor(static_cast<double>(perCell(value)))); }
+static int truncCell(float value) { return static_cast<int>(perCell(value)); }
+static float lesser(float a, float b) { return a < b ? a : b; }
+static float greater(float a, float b) { return a > b ? a : b; }
+
+struct PassabilityGrid {
+	int x0, y0, width, height;
+	std::vector<unsigned char> passable;
+	PassabilityGrid() : x0(0), y0(0), width(0), height(0) {}
+	bool at(int x, int y) const { return x >= 0 && y >= 0 && x < width && y < height && passable[y * width + x]; }
+};
+
+PassabilityGrid passabilityGrid(const Region3D &region)
+{
+	PassabilityGrid grid;
+	grid.x0 = floorCell(region.lo.x);
+	grid.y0 = floorCell(region.lo.y);
+	grid.width = floorCell(region.hi.x) - grid.x0;
+	grid.height = floorCell(region.hi.y) - grid.y0;
+	grid.passable.assign(static_cast<size_t>(grid.width > 0 ? grid.width : 0) * (grid.height > 0 ? grid.height : 0), 0);
+	Pathfinder *pathfinder = TheAI ? TheAI->pathfinder() : nullptr;
+	if (!pathfinder) throw std::runtime_error("No pathfinder for ground distances");
+	for (int y = 0; y < grid.height; ++y) for (int x = 0; x < grid.width; ++x) {
+		const PathfindCell *cell = pathfinder->getCell(LAYER_GROUND, grid.x0 + x, grid.y0 + y);
+		if (!cell) continue;
+		const PathfindCell::CellType type = cell->getType();
+		// Structures (the start's buildings, civilian buildings) are not terrain: their ground counts as open.
+		grid.passable[y * grid.width + x] = type == PathfindCell::CELL_CLEAR || type == PathfindCell::CELL_OBSTACLE
+			|| type == PathfindCell::CELL_RUBBLE;
+	}
+	// Bridges cross water and chasms: their decks are open ground.
+	for (Bridge *bridge = TheTerrainLogic->getFirstBridge(); bridge; bridge = bridge->getNext()) {
+		BridgeInfo info;
+		bridge->getBridgeInfo(&info);
+		Coord3D corners[4];  // VC6 cannot brace-initialise structs from structs
+		corners[0] = info.fromLeft; corners[1] = info.fromRight; corners[2] = info.toRight; corners[3] = info.toLeft;
+		float lo[2] = {corners[0].x, corners[0].y}, hi[2] = {corners[0].x, corners[0].y};
+		for (int k = 0; k < 4; ++k) {
+			lo[0] = lesser(lo[0], corners[k].x); lo[1] = lesser(lo[1], corners[k].y);
+			hi[0] = greater(hi[0], corners[k].x); hi[1] = greater(hi[1], corners[k].y);
+		}
+		for (int y = truncCell(lo[1]); y <= truncCell(hi[1]); ++y)
+			for (int x = truncCell(lo[0]); x <= truncCell(hi[0]); ++x) {
+				const float px = (x + .5f) * PATHFIND_CELL_SIZE_F, py = (y + .5f) * PATHFIND_CELL_SIZE_F;
+				// Inside the deck's quadrilateral (convex; corners in order): every edge sees the point on one side.
+				int sign = 0; bool inside = true;
+				for (int i = 0; i < 4 && inside; ++i) {
+					const Coord3D &a = corners[i], &b = corners[(i + 1) % 4];
+					const float cross = (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
+					const int side = cross > 0 ? 1 : cross < 0 ? -1 : 0;
+					if (side && sign && side != sign) inside = false;
+					if (side) sign = side;
+				}
+				const int gx = x - grid.x0, gy = y - grid.y0;
+				if (inside && gx >= 0 && gy >= 0 && gx < grid.width && gy < grid.height) grid.passable[gy * grid.width + gx] = 1;
+			}
+	}
+	return grid;
+}
+
+static void fnvMix(unsigned __int64 &hash, const void *data, size_t size)
+{
+	for (size_t i = 0; i < size; ++i) { hash ^= static_cast<const unsigned char *>(data)[i]; hash *= 1099511628211ui64; }
+}
+
+std::string groundKey(const PassabilityGrid &grid)
+{
+	unsigned __int64 hash = 1469598103934665603ui64;  // FNV-1a
+	const int header[6] = {GROUND_SIDE, GROUND_STEP_UNITS, grid.x0, grid.y0, grid.width, grid.height};
+	fnvMix(hash, header, sizeof header);
+	if (!grid.passable.empty()) fnvMix(hash, &grid.passable[0], grid.passable.size());
+	char text[17];
+	_snprintf(text, sizeof text, "%016I64x", hash);
+	text[16] = 0;
+	return text;
+}
+
+// One fine cell per coarse cell: the passable cell nearest its centre, inside it; -1 when it has none.
+std::vector<int> groundAnchors(const PassabilityGrid &grid, const Region3D &region)
+{
+	std::vector<int> anchors(GROUND_SIDE * GROUND_SIDE, -1);
+	const float cw = (region.hi.x - region.lo.x) / GROUND_SIDE, ch = (region.hi.y - region.lo.y) / GROUND_SIDE;
+	for (int cy = 0; cy < GROUND_SIDE; ++cy) for (int cx = 0; cx < GROUND_SIDE; ++cx) {
+		const float wx = region.lo.x + (cx + .5f) * cw, wy = region.lo.y + (cy + .5f) * ch;
+		const int fx0 = floorCell(region.lo.x + cx * cw) - grid.x0;
+		const int fx1 = floorCell(region.lo.x + (cx + 1) * cw - .001f) - grid.x0;
+		const int fy0 = floorCell(region.lo.y + cy * ch) - grid.y0;
+		const int fy1 = floorCell(region.lo.y + (cy + 1) * ch - .001f) - grid.y0;
+		float best = 1e30f;
+		for (int fy = fy0; fy <= fy1; ++fy) for (int fx = fx0; fx <= fx1; ++fx) {
+			if (!grid.at(fx, fy)) continue;
+			const float dx = (grid.x0 + fx + .5f) * PATHFIND_CELL_SIZE_F - wx, dy = (grid.y0 + fy + .5f) * PATHFIND_CELL_SIZE_F - wy;
+			if (dx * dx + dy * dy < best) { best = dx * dx + dy * dy; anchors[cy * GROUND_SIDE + cx] = fy * grid.width + fx; }
+		}
+	}
+	return anchors;
+}
+
+// Dial's algorithm (integer steps 5 and 7; no corner cutting) from every anchor: the table's rows.
+std::vector<unsigned short> groundTable(const PassabilityGrid &grid, const std::vector<int> &anchors)
+{
+	const int cells = GROUND_SIDE * GROUND_SIDE, size = grid.width * grid.height;
+	std::vector<unsigned short> table(static_cast<size_t>(cells) * cells, GROUND_UNREACHABLE);
+	std::vector<std::vector<int> > targets(size);
+	for (int c = 0; c < cells; ++c) if (anchors[c] >= 0) targets[anchors[c]].push_back(c);
+	std::vector<unsigned int> distance(size);
+	std::vector<std::vector<int> > buckets(8);
+	for (int source = 0; source < cells; ++source) {
+		if (anchors[source] < 0) continue;
+		std::fill(distance.begin(), distance.end(), 0xFFFFFFFFu);
+		unsigned short *row = &table[static_cast<size_t>(source) * cells];
+		distance[anchors[source]] = 0;
+		buckets[0].push_back(anchors[source]);
+		size_t pending = 1;
+		for (unsigned int d = 0; pending; ++d) {
+			std::vector<int> &bucket = buckets[d % 8];
+			while (!bucket.empty()) {
+				const int i = bucket.back(); bucket.pop_back(); --pending;
+				if (distance[i] != d) continue;
+				const std::vector<int> &here = targets[i];
+				for (size_t t = 0; t < here.size(); ++t)
+					row[here[t]] = static_cast<unsigned short>(d < static_cast<unsigned int>(GROUND_UNREACHABLE - 1) ? d : GROUND_UNREACHABLE - 1);
+				const int x = i % grid.width, y = i / grid.width;
+				for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+					if (!dx && !dy) continue;
+					if (!grid.at(x + dx, y + dy)) continue;
+					if (dx && dy && (!grid.at(x + dx, y) || !grid.at(x, y + dy))) continue;
+					const unsigned int nd = d + (dx && dy ? 7 : 5);
+					const int j = (y + dy) * grid.width + x + dx;
+					if (nd < distance[j]) { distance[j] = nd; buckets[nd % 8].push_back(j); ++pending; }
+				}
+			}
+		}
+	}
+	return table;
+}
+
+static bool fileExists(const std::string &path)
+{
+	const DWORD attributes = GetFileAttributesA(path.c_str());
+	return attributes != static_cast<DWORD>(-1) && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+void createDirectories(const std::string &path);
+
+// The map's ground-distance key, computing and caching its table first if the cache lacks it. Empty without a cache.
+std::string groundDistanceKey(const Region3D &region)
+{
+	if (groundCacheDirectory.empty()) return std::string();
+	const PassabilityGrid grid = passabilityGrid(region);
+	const std::string key = groundKey(grid);
+	const std::string path = groundCacheDirectory + "\\" + key + ".gd";
+	if (fileExists(path)) return key;
+	const std::vector<unsigned short> table = groundTable(grid, groundAnchors(grid, region));
+	createDirectories(groundCacheDirectory);
+	// Several exporters may compute the same map at once: each writes its own file and moves it into place.
+	char suffix[64];
+	_snprintf(suffix, sizeof suffix, ".%lu.%lu.tmp", static_cast<unsigned long>(GetCurrentProcessId()),
+		static_cast<unsigned long>(GetTickCount()));
+	suffix[63] = 0;
+	const std::string temporary = path + suffix;
+	FILE *out = fopen(temporary.c_str(), "wb");
+	if (!out) throw std::runtime_error("Cannot write the ground-distance table");
+	const int header[2] = {GROUND_SIDE, GROUND_STEP_UNITS};
+	bool written = fwrite("GDIST001", 1, 8, out) == 8 && fwrite(header, sizeof header, 1, out) == 1
+		&& fwrite(&table[0], sizeof(unsigned short), table.size(), out) == table.size();
+	written = fclose(out) == 0 && written;
+	if (!written) { DeleteFileA(temporary.c_str()); throw std::runtime_error("Cannot write the ground-distance table"); }
+	if (!MoveFileA(temporary.c_str(), path.c_str())) {
+		DeleteFileA(temporary.c_str());
+		if (!fileExists(path)) throw std::runtime_error("Cannot store the ground-distance table");
+	}
+	return key;
+}
+
 Json mapFeatures()
 {
 	const Region3D region = extent();
@@ -804,8 +1082,27 @@ Json mapFeatures()
 			source.set("position", position(o->getPosition()));
 			sources.push(source);
 		}
+	// The map's start positions (Player_N_Start waypoints): public, the lobby preview shows them. Relative positions
+	// read the enemy's start from them on two-start maps (GameClient scripts/relative_positions.py, 20 Dec 2026).
+	Json starts = Json::array();
+	for (int i = 1; i <= MAX_SLOTS; ++i) {
+		AsciiString name;
+		name.format("Player_%d_Start", i);
+		const Waypoint *w = TheTerrainLogic->getWaypointByName(name);
+		if (w) starts.push(position(w->getLocation()));
+	}
 	Json result = Json::object();
 	result.set("record", S("map"));
+	result.set("start_positions", starts);
+	// Ground distances: the cached table's key (absent without -trainingGroundCache).
+	const std::string groundKeyText = groundDistanceKey(region);
+	if (!groundKeyText.empty()) {
+		Json ground = Json::object();
+		ground.set("key", S(groundKeyText.c_str()));
+		ground.set("side", I(GROUND_SIDE));
+		ground.set("step_units", I(GROUND_STEP_UNITS));
+		result.set("ground_distance", ground);
+	}
 	result.set("grid_size", I(gridSize));
 	result.set("supply_sources", sources);
 	// Tech buildings: where they stand and whether they pay out (an oil derrick's AutoDepositUpdate). Static map
@@ -885,9 +1182,17 @@ Json templateCatalog()
 // The China factions whose players are exported (13 Nov 2026: vanilla, Tank and Nuke; 29 Nov: the Infantry
 // General too, user). Players of any other faction are only observed. Same list and order as the Generals
 // Online exporter; Infantry is last, so replays without one keep their faction string.
-static const char *const EXPORTED_FACTIONS[] = {"FactionChina", "FactionChinaTankGeneral", "FactionChinaNukeGeneral",
-	"FactionChinaInfantryGeneral"};
-static const int EXPORTED_FACTION_COUNT = sizeof(EXPORTED_FACTIONS)/sizeof(EXPORTED_FACTIONS[0]);
+// The factions whose players are exported: one base faction's vanilla side and its three generals, learned through
+// their vanilla twins. China is the default; -trainingBaseFaction USA|GLA picks another for the per-faction models
+// (GameClient 20 Dec 2026). Players of any other faction are only observed. China's Infantry is last, so replays
+// without one keep their faction string.
+static const char *const EXPORTED_FACTION_SETS[3][4] = {
+	{"FactionChina", "FactionChinaTankGeneral", "FactionChinaNukeGeneral", "FactionChinaInfantryGeneral"},
+	{"FactionAmerica", "FactionAmericaAirForceGeneral", "FactionAmericaLaserGeneral", "FactionAmericaSuperWeaponGeneral"},
+	{"FactionGLA", "FactionGLAToxinGeneral", "FactionGLADemolitionGeneral", "FactionGLAStealthGeneral"}};
+static int exportedBase = 0;  // index into EXPORTED_FACTION_SETS
+#define EXPORTED_FACTIONS (EXPORTED_FACTION_SETS[exportedBase])
+static const int EXPORTED_FACTION_COUNT = 4;
 
 static Bool exportedFaction(Player *p)
 {
@@ -1103,14 +1408,15 @@ struct DirectSighting {
 	Coord3D position;
 	float health, maximumHealth;
 	float velocityX, velocityY, facing;
-	int veterancy;
+	int veterancy, salvageLevel;
+	bool upgradeArt;
 	int supplyBoxes;
 	EntityArms arms;
 	bool firing, poisoned, burning, capturable;
 	VisibleStatus status;
 	const ThingTemplate *typeTemplate;
 	DirectSighting() : id(0), visible(false), persistent(true), lastSeen(0), owner(-1), health(0), maximumHealth(0),
-		velocityX(0), velocityY(0), facing(0), veterancy(0), supplyBoxes(0), firing(false), poisoned(false), burning(false),
+		velocityX(0), velocityY(0), facing(0), veterancy(0), salvageLevel(0), upgradeArt(false), supplyBoxes(0), firing(false), poisoned(false), burning(false),
 		capturable(false), typeTemplate(nullptr) {
 		position.x = position.y = position.z = 0;
 	}
@@ -1158,7 +1464,8 @@ void refreshDirectSighting(DirectSighting &result, Object *object, unsigned fram
 	result.lastSeen = frame;
 	Player *owner = object->getControllingPlayer();
 	result.owner = owner ? static_cast<int>(owner->getPlayerIndex()) : -1;
-	const char *name = object->getTemplate()->getName().str();
+	const ThingTemplate *shown = apparentTemplate(object, viewer);  // a fake structure, to its enemies
+	const char *name = shown->getName().str();
 	if (result.type != name) result.type = name;
 	if (result.typeTemplate != object->getTemplate()) {
 		result.typeTemplate = object->getTemplate();
@@ -1168,11 +1475,14 @@ void refreshDirectSighting(DirectSighting &result, Object *object, unsigned fram
 	BodyModuleInterface *body = object->getBodyModule();
 	result.health = body ? body->getHealth() : 0.0f;
 	result.maximumHealth = body ? body->getMaxHealth() : 0.0f;
+	apparentHealth(shown, object, result.health, result.maximumHealth);
 	const Coord3D velocity = objectVelocity(object);
 	result.velocityX = velocity.x;
 	result.velocityY = velocity.y;
 	result.facing = object->getOrientation();
 	result.veterancy = static_cast<int>(object->getVeterancyLevel());
+	result.salvageLevel = salvageLevel(object);
+	result.upgradeArt = upgradeArt(object);
 	result.supplyBoxes = supplyBoxes(object);
 	result.arms = entityArms(object, false);
 	result.firing = firingVisibly(object, frame, true);
@@ -1193,7 +1503,8 @@ void directVisibleStatus(DirectOutput &out, DirectCursor &fields, const VisibleS
 void writeDirectSighting(DirectOutput &out, DirectCursor &parent, const DirectSighting &entity)
 {
 	static const char *const sightingFields[] = {"id", "type", "owner", "position", "health", "max_health",
-		"last_seen_frame", "visible", "own", "velocity_x", "velocity_y", "facing", "veterancy", "supply_boxes",
+		"last_seen_frame", "visible", "own", "velocity_x", "velocity_y", "facing", "veterancy", "salvage_level",
+		"upgrade_art", "supply_boxes",
 		"weapons", "armor", "firing", "poisoned", "burning", "capturable", "disabled_icon", "selling",
 		"ability_targeted", "stealthed", "detected", "ability_target", "firing_at"};
 	DirectCursor fields = out.object(parent, FIELDS(sightingFields));
@@ -1202,6 +1513,7 @@ void writeDirectSighting(DirectOutput &out, DirectCursor &parent, const DirectSi
 	out.put(fields, entity.lastSeen); out.put(fields, entity.visible); out.put(fields, false);
 	out.put(fields, entity.velocityX); out.put(fields, entity.velocityY);
 	out.put(fields, entity.facing); out.put(fields, entity.veterancy);
+	out.put(fields, entity.salvageLevel); out.put(fields, entity.upgradeArt);
 	out.put(fields, entity.supplyBoxes);
 	DirectCursor weapons = out.array(fields, WEAPONSLOT_COUNT);
 	for (int s = 0; s < WEAPONSLOT_COUNT; ++s) out.put(weapons, entity.arms.weapons[s]);
@@ -1243,7 +1555,7 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 	const bool hasProducer = producer && producer->getControllingPlayer() == owner;
 	const bool hasBuilder = builder && builder->getControllingPlayer() == owner;
 	const char *names[] = {"id", "type", "owner", "position", "health", "max_health", "last_seen_frame", "visible", "own",
-		"velocity_x", "velocity_y", "facing", "veterancy", "supply_boxes", "weapons", "armor",
+		"velocity_x", "velocity_y", "facing", "veterancy", "salvage_level", "upgrade_art", "supply_boxes", "weapons", "armor",
 		"firing", "poisoned", "burning", "capturable", "disabled_icon", "selling", "ability_targeted", "stealthed",
 		"detected", "ability_target", "firing_at", "weapon_bonus",
 		"task", "radius", "has_weapon", "weapon_cooldown_ticks", "ammo", "clip_size", "ticks_since_damage",
@@ -1251,8 +1563,8 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 		"construction_percent", "ai_state", "production_queue", "buildable_templates", "trainable_templates",
 		"commands", "command_cooldowns", "command_targets", "enter_targets", "container_id", "occupants", "capacity",
 		"upgrades", "can_guard", "repair_targets", "repair_depots", "has_rally", "rally_point", "builder_id", "builder_id"};
-	names[58] = hasProducer ? "producer_id" : "builder_id";
-	const size_t count = 58 + (hasProducer ? 1 : 0) + (hasBuilder ? 1 : 0);
+	names[60] = hasProducer ? "producer_id" : "builder_id";
+	const size_t count = 60 + (hasProducer ? 1 : 0) + (hasBuilder ? 1 : 0);
 	DirectCursor fields = out.writer.object(out.buffer, parent.next(), names, count);
 	out.put(fields, static_cast<unsigned>(object->getID())); out.put(fields, object->getTemplate()->getName().str());
 	out.put(fields, owner ? static_cast<int>(owner->getPlayerIndex()) : -1);
@@ -1262,6 +1574,7 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 	const Coord3D velocity = objectVelocity(object);
 	out.put(fields, velocity.x); out.put(fields, velocity.y);
 	out.put(fields, object->getOrientation()); out.put(fields, static_cast<int>(object->getVeterancyLevel()));
+	out.put(fields, salvageLevel(object)); out.put(fields, upgradeArt(object));
 	out.put(fields, supplyBoxes(object));
 	const EntityArms arms = entityArms(object, true);
 	DirectCursor weaponList = out.array(fields, WEAPONSLOT_COUNT);
@@ -1404,7 +1717,7 @@ void observeObjects(Player *player, unsigned frame, DirectOutput *out, DirectCur
 	for (size_t m = 0; m < memory.size(); ++m) memory[m].visible = false;
 	refreshDrawnAbilityTargets();
 	for (Object *object = TheGameLogic->getFirstObject(); object; object = object->getNextObject()) {
-		if (!retainedEntity(object) || object->isEffectivelyDead() || object->isDestroyed()) continue;
+		if (!retainedEntity(object) || !observedAlive(object)) continue;
 		const unsigned id = static_cast<unsigned>(object->getID());
 		const size_t found = sightingIndex(memory, id);
 		if (object->getControllingPlayer() == player) {
@@ -1667,8 +1980,9 @@ void closeOutput()
 Bool TrainingObjectVisibleTo(const Object *object, Int playerIndex)
 {
 	const Player *viewer = ThePlayerList->getNthPlayer(playerIndex);
-	if (!object || !viewer || object->isEffectivelyDead() || object->isDestroyed()) return FALSE;
+	if (!object || !viewer || !observedAlive(object)) return FALSE;
 	if (object->getControllingPlayer() == viewer) return TRUE;
+	if (!crateDrawnFor(object, viewer)) return FALSE;
 	// Contained objects have no partition data and report CLEAR as a fallback.
 	// Visibility of the transport/building does not reveal its occupants.
 	if (object->getContainedBy()) return FALSE;
@@ -1856,6 +2170,18 @@ void TrainingObserveCommand(const GameMessage *message, const AIGroup *selection
 void TrainingExporterConfigure(const char *directory) { outputDirectory = directory; }
 void TrainingExporterSetInterval(Int milliseconds) { intervalMilliseconds = milliseconds; }
 void TrainingExporterSetScheduledQuietCapture(Bool scheduled) { scheduledQuietCapture = scheduled ? true : false; }
+Bool TrainingExporterSetBaseFaction(const char *base)
+{
+	static const char *const BASES[] = {"China", "USA", "GLA"};
+	for (int i = 0; i < 3; ++i)
+		if (base && !strcmp(base, BASES[i])) { exportedBase = i; return TRUE; }
+	return FALSE;
+}
+Bool TrainingExporterSetGroundCache(const char *directory)
+{
+	groundCacheDirectory = directory ? directory : "";
+	return !groundCacheDirectory.empty();
+}
 Bool TrainingExporterIsEnabled() { return !outputDirectory.empty(); }
 
 void TrainingExporterBuildResult(const GameMessage *message, const Object *building)
@@ -1909,7 +2235,7 @@ Bool TrainingExporterBegin(const AsciiString &replay)
 		pendingHeader.set("quiet_capture", S(scheduledQuietCapture ? "scheduled" : "all"));
 		pendingHeader.set("replay_logic", S("current"));
 		pendingHeader.set("engine_build", S("thesuperhackers-retail-vc6"));
-		pendingHeader.set("controlled_faction", S("FactionChina"));
+		pendingHeader.set("controlled_faction", S(EXPORTED_FACTIONS[0]));
 		pendingHeader.set("placement_mode", S("fast"));
 		pendingHeader.set("template_catalog", templateCatalog());
 		pendingHeader.set("observation_boundary", S("after recorder update, before this tick's command batch"));

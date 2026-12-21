@@ -15,6 +15,11 @@ void TrainingExporterSetInterval(Int milliseconds);
 // Scheduled: a capture controller on stdin/stdout names the quiet rows that need
 // an observation (GameClient scripts/scheduled_capture.py).
 void TrainingExporterSetScheduledQuietCapture(Bool scheduled);
+// -trainingBaseFaction China|USA|GLA: whose players are exported (default China). FALSE for an unknown name.
+Bool TrainingExporterSetBaseFaction(const char *base);
+// -trainingGroundCache DIR: where each map's ground-distance table is cached (computed once per map; the map record
+// names it). FALSE for an empty directory.
+Bool TrainingExporterSetGroundCache(const char *directory);
 Bool TrainingExporterIsEnabled();
 Bool TrainingExporterBegin(const AsciiString &replay);
 // Observation boundary: after the recorder update, before this tick's command batch.

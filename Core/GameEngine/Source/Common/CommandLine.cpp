@@ -485,6 +485,26 @@ Int parseTrainingQuietCapture(char *args[], int num)
 	TrainingExporterSetScheduledQuietCapture(strcmp(args[1], "scheduled") == 0);
 	return 2;
 }
+
+Int parseTrainingBaseFaction(char *args[], int num)
+{
+	if (num < 2 || !TrainingExporterSetBaseFaction(args[1]))
+	{
+		printf("-trainingBaseFaction requires China, USA or GLA\n");
+		exit(1);
+	}
+	return 2;
+}
+
+Int parseTrainingGroundCache(char *args[], int num)
+{
+	if (num < 2 || !TrainingExporterSetGroundCache(args[1]))
+	{
+		printf("-trainingGroundCache requires a directory\n");
+		exit(1);
+	}
+	return 2;
+}
 #endif
 
 Int parseReplay(char *args[], int num)
@@ -1245,6 +1265,8 @@ static CommandLineParam paramsForStartup[] =
 	{ "-trainingFormat", parseTrainingFormat },
 	{ "-trainingPlacement", parseTrainingPlacement },
 	{ "-trainingQuietCapture", parseTrainingQuietCapture },
+	{ "-trainingBaseFaction", parseTrainingBaseFaction },
+	{ "-trainingGroundCache", parseTrainingGroundCache },
 #endif
 
 	// TheSuperHackers @feature helmutbuhler 23/05/2025
