@@ -241,11 +241,14 @@ def action_object(target):
 def scalar_input_slices(config):
     """{input: rows of scalar_in_w}, in the scalar input's concatenation order (NeuralPolicy._scalars).
 
-    Unit counts per type (square-rooted, as AlphaStar's): own units, and enemy units visible now."""
+    Unit counts per type (square-rooted, as AlphaStar's): own units, enemy units visible now and, with config
+    'remembered_counts' (user, 21 Dec 2026), enemy buildings remembered in the fog, apart as they may be out of date."""
     e = config['embedding']
     widths = [('scalars', SCALAR_FEATURES+(PLAIN_SCALARS if config.get('plain_scalars') else 0)), ('player_identity', e), ('enemy_identity', e), ('ratings', RATING_FEATURES),
               ('apm', APM_FEATURES), ('player_flags', len(config['upgrades'])+2*len(config['sciences'])),
-              ('own_counts', len(config['types'])), ('enemy_counts', len(config['types'])), ('available_actions', len(KINDS))]
+              ('own_counts', len(config['types'])), ('enemy_counts', len(config['types'])),
+              *([('remembered_counts', len(config['types']))] if config.get('remembered_counts') else []),
+              ('available_actions', len(KINDS))]
     slices, start = {}, 0
     for name, width in widths:
         slices[name] = slice(start, start+width)
@@ -254,9 +257,10 @@ def scalar_input_slices(config):
 
 
 # Config 'plain_scalars' (user, 21 Dec 2026): cash and the clock on plain scales beside their stored logarithms, which
-# move by only .07 from $1,000 to $2,000. Cash / 1,000 and / 5,000, each capped at 5, and minutes / 10, capped at 10.
+# move by only .07 from $1,000 to $2,000. Cash / 1,000 and / 5,000, each capped at 5; minutes capped at 5 (the opening)
+# and minutes / 10 capped at 10.
 # Model-only, computed from the stored columns; checkpoints without the entry keep their width.
-PLAIN_SCALARS = 3
+PLAIN_SCALARS = 4
 CASH_SCALAR, CLOCK_SCALAR = 0, 6
 
 
@@ -266,17 +270,18 @@ def scalar_inputs(config, encoded):
     if not config.get('plain_scalars'):
         return scalars
     cash, seconds = np.expm1(scalars[[CASH_SCALAR, CLOCK_SCALAR]]*10)
-    return np.concatenate([scalars, [min(cash/1000, 5.), min(cash/5000, 5.), min(seconds/600, 10.)]])
+    return np.concatenate([scalars, [min(cash/1000, 5.), min(cash/5000, 5.),
+                                     min(seconds/60, 5.), min(seconds/600, 10.)]])
 
 
 def unit_counts(encoded):
-    """(own mask, visible enemy mask, types) of a row's real entities, for the per-type counts (scalar_input_slices),
-    from stored arrays only (as training_preparation's pool_own and pool_visible)."""
+    """(own mask, visible enemy mask, remembered enemy mask, types) of a row's real entities, for the per-type counts
+    (scalar_input_slices), from stored arrays only (as training_preparation's pool_own, pool_visible, pool_hidden)."""
     count = encoded['entity_count'] if 'entity_count' in encoded else len(encoded['entities'])
     numeric = np.asarray(encoded['numeric'])[:count]
     own = np.asarray(encoded['own'], dtype=bool)[:count]
-    enemy = ~own & (numeric[:, ENEMY_COLUMN] > .5) & (numeric[:, VISIBLE_COLUMN] > .5)
-    return own, enemy, np.asarray(encoded['types'])[:count]
+    enemy, visible = ~own & (numeric[:, ENEMY_COLUMN] > .5), numeric[:, VISIBLE_COLUMN] > .5
+    return own, enemy & visible, enemy & ~visible, np.asarray(encoded['types'])[:count]
 
 
 def scalar_input_size(config):
@@ -539,7 +544,7 @@ def map_planes(encoded, pool=1, config=None):
         extra = pool_grid(static[:, STATIC_MAP_CHANNELS:].T, full, full//side)
         return np.concatenate([planes[:STATIC_MAP_CHANNELS], extra.reshape(-1, side, side),
                                planes[STATIC_MAP_CHANNELS:],
-                               idle_builder_plane(encoded, side).reshape(1, side, side)])
+                               idle_builder_plane(config, encoded, side).reshape(1, side, side)])
     numeric, pixels = np.asarray(encoded['numeric']), np.asarray(encoded['cells'])
     count = len(encoded['entities']) if 'entities' in encoded else encoded['entity_count']
     visibility = np.asarray(encoded['map_visibility'])
@@ -1764,13 +1769,15 @@ class NeuralPolicy:
         # Known from the lobby in fair play. (0, 0) is the unknown row.
         faction, general = encoded.get('enemy_identity', (0, 0))
         enemy = p['base_faction_embedding'][faction]+p['general_embedding'][general]
-        own, seen, types = unit_counts(encoded)
+        own, seen, remembered, types = unit_counts(encoded)
         size = len(self.config['types'])
         parts = [Tensor(scalar_inputs(self.config, encoded)), identity, enemy,
                  # Set per game by the dataset or the live actor; absent means both unrated.
                  Tensor(np.asarray(encoded.get('ratings', UNRATED), dtype=float)),
                  Tensor(apm_input(self.config, encoded)), Tensor(encoded['player_flags']),
                  Tensor(np.sqrt(np.bincount(types[own], minlength=size))), Tensor(np.sqrt(np.bincount(types[seen], minlength=size))),
+                 *([Tensor(np.sqrt(np.bincount(types[remembered], minlength=size)))]
+                   if self.config.get('remembered_counts') else []),
                  Tensor(np.asarray(self.verb_mask(encoded), dtype=float))]
         x = (concatenate(parts) @ p['scalar_in_w']+p['scalar_in_b']).relu()
         return (x @ p['scalar_hidden_w']+p['scalar_hidden_b']).relu()

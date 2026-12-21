@@ -273,7 +273,9 @@ class TorchPolicyV3(nn.Module):
             return torch.zeros((batch, len(self.config['types'])), dtype=self.dtype, device=self.device).scatter_add(
                 1, inputs['types'], members.to(self.dtype)).sqrt()
         parts = [inputs['scalars'], identity, enemy, inputs['ratings'], inputs['apm'], inputs['player_flags'],
-                 counts(inputs['pool_own']), counts(inputs['pool_visible']), inputs['available_actions']]
+                 counts(inputs['pool_own']), counts(inputs['pool_visible']),
+                 *([counts(inputs['pool_hidden'])] if self.config.get('remembered_counts') else []),
+                 inputs['available_actions']]
         x = F.relu(torch.cat([part.to(identity.dtype) for part in parts], dim=1) @ p['scalar_in_w']+p['scalar_in_b'])
         return F.relu(x @ p['scalar_hidden_w']+p['scalar_hidden_b'])
 

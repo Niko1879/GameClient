@@ -213,7 +213,7 @@ def encode_values(spec, encoded):
             effect_pixels[index, :length] = coarse_pixels(grid[:, 1]*side+grid[:, 0], side)
             effect_placed[index, :length] = np.asarray(row['effect_numeric'])[:, 3] > 0
     if views is not None:
-        values['map_extra'] = (np.stack([idle_builder_plane(row, side//MAP_POOL) for row in encoded])[:, None], 'float')
+        values['map_extra'] = (np.stack([idle_builder_plane(spec.config, row, side//MAP_POOL) for row in encoded])[:, None], 'float')
         # Unit-pair distance buckets for the attention bias (relative_positions.pair_buckets), uint8 to the device.
         from relative_positions import pair_buckets
         buckets = [pair_buckets(row, count) for row in encoded]

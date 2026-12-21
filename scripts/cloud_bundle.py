@@ -173,12 +173,15 @@ def main():
     doc, key = experiment.selection(args)
     # Repeat-order cleaning is the default (user, 30 Nov: clean 22-12 over plain at 10k); '{"order_cleaning": false}' opts out.
     doc['config'] = {'order_cleaning': True, **doc['config'], **widths}
-    # replay-runtime/policy.json still carries the hand-set argument_loss_weights of 30 Oct, and the config comes from
-    # it: every head weighs 1 unless a run asks for weights in --widths (user, 1 Dec 2026; the v16 bundle of 5 Dec
-    # had silently kept the old weights).
-    if 'argument_loss_weights' not in widths:
-        doc['config'].pop('argument_loss_weights', None)
+    # Every model setting, before anything is hashed or uploaded (user: show the hidden ones); a missing one stops here.
+    from event_policy import check_settings
+    from event_store import feature_identity
     from generals_policy import NeuralPolicy
+    settings = check_settings(doc['config'])
+    print('Model settings:\n'+'\n'.join('  %s: %s' % (k, 'not set' if v is None else json.dumps(v))
+                                       for k, v in settings.items()), flush=True)
+    if feature_identity(NeuralPolicy(doc['config'], parameters=False)) != key:
+        raise ValueError('The training config changes the feature key of its own shards')
     parameters = sum(value.data.size for value in NeuralPolicy(doc['config'], args.seed).parameters.values())
     experiment.save(output/'data/dataset.json', doc)
     EventDataset(output/'data/dataset.json')  # The manifest's own checks.
@@ -209,7 +212,7 @@ def main():
                'training': sum(e['split'] == 'train' for e in doc['entries']),
                'validation': sum(e['split'] == 'validation' for e in doc['entries']),
                'enemy_unknown': sum(not e.get('faction_identities') for e in doc['entries']),
-               'shard_source': str(experiment.DATA), 'shard_bytes': shard_bytes, 'widths': widths,
+               'shard_source': str(experiment.DATA), 'shard_bytes': shard_bytes, 'widths': widths, 'settings': settings,
                'parameters': parameters, 'train_seed': args.train_seed, 'selection': doc.get('selection'),
                'python': PYTHON, 'torch': TORCH, 'numpy': NUMPY, 'seconds': time.time()-started}
     experiment.save(output/'bundle.json', summary)

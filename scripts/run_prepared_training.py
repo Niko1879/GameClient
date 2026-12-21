@@ -335,7 +335,8 @@ def document(db,selected,policy,model):
         entry['faction_identities']=[list(model.encoder.identity.player_identity(f)) for f in factions] if factions else None
         entry['ratings']=ratings.get(row['match_key'],{})
         entries.append(entry)
-    return dict(schema=1,kind='generals_event_dataset',complete=True,config=policy,deployment=deployment,
+    from event_policy import training_config
+    return dict(schema=1,kind='generals_event_dataset',complete=True,config=training_config(policy),deployment=deployment,
         capability_catalog_sha256=next(iter(profile_cache.values()))['capability_catalog_sha256'],entries=entries)
 
 

@@ -149,15 +149,20 @@ class ViewTests(unittest.TestCase):
 
     def test_idle_builder_plane_is_zero_at_an_idle_dozer_and_one_without(self):
         from unit_tasks import TASKS
+        config = self.policy.config
+        # Broke: nothing is affordable, and the plane still shows the dozer.
         e = dict(self.encoded, task_numeric=self.encoded['task_numeric'].copy(),
-                 production_ready=self.encoded['production_ready'].copy())
+                 production_ready=np.zeros_like(self.encoded['production_ready']))
+        dozer = next(i for i, entity in enumerate(e['entities']) if entity['own'] and entity['type'] == 'ChinaVehicleDozer')
+        other = next(i for i, entity in enumerate(e['entities']) if entity['own'] and entity['type'] != 'ChinaVehicleDozer')
         count = len(e['entities'])
         e['task_numeric'][:count, TASKS.index('idle')] = 0
-        np.testing.assert_array_equal(idle_builder_plane(e, 16), GROUND_FAR)
-        e['production_ready'][0, 0] = True
-        e['task_numeric'][0, TASKS.index('idle')] = 1
-        plane = idle_builder_plane(e, 16)
-        x, y = np.clip((e['numeric'][0, :2]*16).astype(int), 0, 15)
+        np.testing.assert_array_equal(idle_builder_plane(config, e, 16), GROUND_FAR)
+        e['task_numeric'][other, TASKS.index('idle')] = 1  # an idle own object that builds nothing
+        np.testing.assert_array_equal(idle_builder_plane(config, e, 16), GROUND_FAR)
+        e['task_numeric'][dozer, TASKS.index('idle')] = 1
+        plane = idle_builder_plane(config, e, 16)
+        x, y = np.clip((e['numeric'][dozer, :2]*16).astype(int), 0, 15)
         self.assertEqual(plane[y*16+x], 0)
         self.assertLess(plane.min(), plane.max())
 

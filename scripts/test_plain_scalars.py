@@ -26,7 +26,11 @@ class PlainScalarTests(unittest.TestCase):
             row['scalars'] = row['scalars'].astype(np.float32)  # as shards store it
             values = scalar_inputs(self.config, row)
             np.testing.assert_array_equal(values[:SCALAR_FEATURES], row['scalars'])
-            np.testing.assert_allclose(values[SCALAR_FEATURES:], [*expected, .5], atol=1e-4)
+            np.testing.assert_allclose(values[SCALAR_FEATURES:], [*expected, 5, .5], atol=1e-4)
+
+    def test_the_opening_minutes_are_sharp(self):
+        values = scalar_inputs(self.config, self.encode(0, frame=1800))
+        np.testing.assert_allclose(values[-2:], [.5, .05], atol=1e-6)
 
     def test_older_configs_keep_their_width_and_the_key_ignores_it(self):
         older = {k: v for k, v in self.config.items() if k != 'plain_scalars'}

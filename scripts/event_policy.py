@@ -83,10 +83,39 @@ def default_config(vocabulary, placement_mode='fast'):
               'weapon_art': True,
               # Cash and the clock on plain scales too (user, 21 Dec 2026; generals_policy.scalar_inputs). Model-only.
               'plain_scalars': True,
+              # Enemy buildings remembered in the fog, counted per type (user, 21 Dec 2026). Model-only.
+              'remembered_counts': True,
               # No APM input: the policy plays at the calibrated pace the pace head and the actor's APM set
               # (generals_policy.apm_input; user, 21 Dec 2026). Model-only.
               'apm_input': False}
     return placement_config(vanilla_china_production(config), placement_mode)
+
+
+def training_config(policy):
+    """A new model's config over existing shards: what shapes the stored rows (event_store.DATA_CONFIG) from the
+    converter's `policy` (replay-runtime/policy.json), every model setting from default_config. policy.json is as old as
+    the last format change, so a dataset that copied it whole silently missed each default added since (v16's bundle
+    kept old loss weights; relative positions, weapon_art and the rest would have been dropped; 21 Dec 2026)."""
+    from event_store import DATA_CONFIG
+    current = default_config(policy, policy['placement_mode'])
+    return {**{k: v for k, v in policy.items() if k in DATA_CONFIG},
+            **{k: v for k, v in current.items() if k not in DATA_CONFIG}}
+
+
+# Model settings default_config leaves out because absence means something; a listing must name them.
+OPTIONAL_SETTINGS = ('network', 'effects', 'core_width', 'head_hidden', 'argument_loss_weights', 'order_cleaning')
+
+
+def check_settings(config):
+    """{setting: value} of everything but the vocabularies, for printing before a run (None: not set). Raises when a
+    model setting of default_config is missing."""
+    from event_store import DATA_CONFIG
+    missing = sorted(k for k in default_config(config, config['placement_mode']) if k not in config)
+    if missing:
+        raise ValueError('The model config lacks current settings: '+', '.join(missing))
+    return {**{k: None for k in OPTIONAL_SETTINGS},
+            **{k: v for k, v in sorted(config.items())
+               if k not in DATA_CONFIG or not isinstance(v, (dict, list))}}
 
 
 def frozen_config(catalog, placement_mode='fast'):

@@ -225,17 +225,32 @@ def relative_static(encoded):
     return out
 
 
-def idle_builder_plane(encoded, side):
-    """(side*side,): ground distance from each cell of the coarse grid to the nearest idle own builder (a unit that
-    can place a building now and whose task is idle); GROUND_FAR everywhere without one."""
+_BUILDERS = {}
+
+
+def builder_types(config):
+    """Bool per config type: its command menu places buildings (dozers and workers)."""
+    menus = config['menus']
+    hit = _BUILDERS.get(id(menus))
+    if hit is None or hit[0] is not menus:
+        if len(_BUILDERS) >= 64:
+            _BUILDERS.clear()
+        hit = _BUILDERS[id(menus)] = (menus, np.asarray([bool(menus.get(name+'|build')) for name in config['types']]))
+    return hit[1]
+
+
+def idle_builder_plane(config, encoded, side):
+    """(side*side,): ground distance from each cell of the coarse grid to the nearest idle own builder, whether or not
+    it can afford a building now (user, 21 Dec 2026: the plane went blank while saving up); GROUND_FAR everywhere
+    without one."""
     from unit_tasks import TASKS
     count = _count(encoded)
     plane = np.full(side*side, GROUND_FAR)
     if not count:
         return plane
-    ready = np.asarray(encoded['production_ready'])[:count, 0]
+    builders = np.asarray(encoded['own'], dtype=bool)[:count] & builder_types(config)[np.asarray(encoded['types'])[:count]]
     task = np.asarray(encoded['task_numeric'])
-    idle = ready & (task[:count, TASKS.index('idle')] > .5)
+    idle = builders & (task[:count, TASKS.index('idle')] > .5)
     if not idle.any():
         return plane
     ground = _Ground(encoded)
