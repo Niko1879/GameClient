@@ -4,7 +4,10 @@ import unittest
 import numpy as np
 
 from event_policy import default_config, placement_config
-from generals_policy import MAX_PLACEMENT_CANDIDATES, NeuralPolicy, placement_candidates, site_nucleus
+import math
+
+from generals_policy import (MAX_PLACEMENT_CANDIDATES, NeuralPolicy, candidate_sites, canonical_points,
+                             placement_candidates, site_nucleus, world_angle)
 from nn_numpy import Tensor
 from test_fixtures import SMALL, fixture, observation_fixture
 
@@ -25,13 +28,21 @@ class PlacementCandidateTests(unittest.TestCase):
             values[(gy//fine)*n+gx//fine, (gy % fine)*fine+gx % fine] = v
         return values
 
+    def search(self, config, encoded, logits, x, y):
+        """The site order alone: a certain angle (bin 0) puts every same-angle pair first, ranked by site."""
+        points, logp = candidate_sites(config, encoded, logits, x, y)
+        angles = np.full((len(points), config['angle_bins']), -1e3)
+        angles[:, 0] = 0
+        ranked = placement_candidates(config, encoded, points, logp, angles, 0)
+        return [c[:2] for c in ranked if abs(c[2]-world_angle(config, encoded, 0)) < 1e-5]
+
     def world(self, gx, gy, encoded=None):
         e = self.encoded if encoded is None else encoded
         normalized = (np.asarray([gx, gy])+.5)/self.config['position_bins']
         return e['low']+e['span']*(1-normalized if e['rotated'] else normalized)
 
     def test_the_sample_first_then_the_models_next_choices(self):
-        candidates = placement_candidates(dict(self.config, build_search_radius=1e9), self.encoded, self.logits({(3, 3): 5., (12, 9): 4., (1, 14): 3.}), 3, 3)
+        candidates = self.search(dict(self.config, build_search_radius=1e9), self.encoded, self.logits({(3, 3): 5., (12, 9): 4., (1, 14): 3.}), 3, 3)
         np.testing.assert_allclose(candidates[0], self.world(3, 3), atol=1e-3)
         self.assertEqual(sum(np.allclose(c, self.world(3, 3)) for c in candidates), 1)  # the sample once
         # Lattice points in the sample's own (likeliest) square, then the model's next sites, then the rest.
@@ -49,7 +60,7 @@ class PlacementCandidateTests(unittest.TestCase):
         step = self.config['build_snap_step']
         span = self.encoded['span']/self.config['position_bins']
         right = (3+int(np.ceil(2*step/span[0])), 3)
-        candidates = placement_candidates(dict(self.config, build_search_radius=0.), self.encoded,
+        candidates = self.search(dict(self.config, build_search_radius=0.), self.encoded,
                                           self.logits({right: 2.}), 3, 3)
         first = np.asarray(candidates[1])
         normalized = (first-self.encoded['low'])/self.encoded['span']
@@ -58,7 +69,7 @@ class PlacementCandidateTests(unittest.TestCase):
 
     def test_rotated_rows_map_squares_to_the_same_world_points_as_the_draw(self):
         encoded = dict(self.encoded, rotated=True)
-        candidates = placement_candidates(dict(self.config, build_search_radius=1e9), encoded,
+        candidates = self.search(dict(self.config, build_search_radius=1e9), encoded,
                                           self.logits({(10, 2): 5.}), 4, 4)
         np.testing.assert_allclose(candidates[0], self.world(4, 4, encoded), atol=1e-3)
         np.testing.assert_allclose(candidates[1], self.world(10, 2, encoded), atol=1e-3)
@@ -68,13 +79,70 @@ class PlacementCandidateTests(unittest.TestCase):
         square = self.encoded['span']/self.config['position_bins']
         radius = 3*float(square.max())
         config = dict(self.config, build_search_radius=radius)
-        candidates = placement_candidates(config, self.encoded, self.logits({(14, 14): 9., (4, 3): 5.}), 3, 3)
+        candidates = self.search(config, self.encoded, self.logits({(14, 14): 9., (4, 3): 5.}), 3, 3)
         sample = np.asarray(candidates[0])
         self.assertTrue(all(np.hypot(*(np.asarray(c)-sample)) <= radius+1e-6 for c in candidates))
         self.assertFalse(any(np.allclose(c, self.world(14, 14), atol=1e-3) for c in candidates))
         normalized = (np.asarray(candidates[1])-self.encoded['low'])/self.encoded['span']
         grid = np.floor((1-normalized if self.encoded['rotated'] else normalized)*self.config['position_bins'])
         self.assertEqual(tuple(grid.astype(int)), (4, 3))  # the likeliest nearby square comes next
+
+    def test_turning_in_place_and_moving_are_traded_by_the_models_odds(self):
+        points = np.asarray([[100., 100.], [130., 100.]])
+        site_logp = np.log([.5, .2])
+        bins = self.config['angle_bins']
+        def ranked(drawn, other):
+            angles = np.full((2, bins), -50.)
+            angles[:, 0], angles[:, 4] = math.log(drawn), math.log(other)
+            pairs = placement_candidates(self.config, self.encoded, points, site_logp, angles, 0)
+            return [(c[:2] == [130., 100.], round(c[2]/math.tau*bins) % bins) for c in pairs[:3]]
+        unrotated = (0+(8 if self.encoded['rotated'] else 0)) % bins
+        turned = (4+(8 if self.encoded['rotated'] else 0)) % bins
+        # Unsure of the angle: turn in place (.5 x .45) before moving (.2 x .55).
+        self.assertEqual(ranked(.55, .45), [(False, unrotated), (False, turned), (True, unrotated)])
+        # Sure of it (a first Power Plant facing its dozer): move; the 1% turn is outside the angle nucleus, never tried.
+        self.assertEqual(ranked(.99, .01), [(False, unrotated), (True, unrotated)])
+        # Just inside the nucleus: move (.2 x .85) before turning (.5 x .15).
+        self.assertEqual(ranked(.85, .15), [(False, unrotated), (True, unrotated), (False, turned)])
+
+    def test_an_unlikely_drawn_angle_is_still_tried_at_every_site(self):
+        points = np.asarray([[100., 100.], [130., 100.], [160., 100.]])
+        angles = np.full((3, self.config['angle_bins']), -50.)
+        angles[:, 4] = 0.  # the head's favourite; the sample drew bin 0, outside its nucleus
+        pairs = placement_candidates(self.config, self.encoded, points, np.log([.5, .3, .2]), angles, 0)
+        drawn = world_angle(self.config, self.encoded, 0)
+        self.assertEqual(sum(abs(c[2]-drawn) < 1e-9 for c in pairs), 3)
+
+    def test_engine_angles_turn_with_rotated_rows(self):
+        for rotated in (False, True):
+            encoded = dict(self.encoded, rotated=rotated)
+            self.assertAlmostEqual(world_angle(self.config, encoded, 4), (math.pi/2+(math.pi if rotated else 0)) % math.tau)
+        np.testing.assert_allclose(canonical_points(dict(self.encoded, rotated=True), [self.world(3, 3, dict(self.encoded, rotated=True))]),
+                                   [[3.5/self.config['position_bins']]*2])
+
+    def test_site_first_models_score_the_angle_at_every_candidate_from_its_bearings(self):
+        from construction_bearings import bearings
+        policy, seen = self.policy, {}
+        policy.config['search_angles'] = True  # turning to fit is off by default (21 Dec A/B)
+        many = policy._angle_logits_many
+        policy._angle_logits_many = lambda trunk, action, b: (seen.setdefault('b', b), many(trunk, action, b))[1]
+        rng = np.random.default_rng(3)
+        for _ in range(60):
+            actions, trace = policy.decide(self.encoded, None, rng=rng)[:2]
+            build = next((a for a in actions if a['kind'] == 'build'), None)
+            if build:
+                break
+        else:
+            self.skipTest('no build sampled')
+        sites = {tuple(c[:2]) for c in build['candidates']}
+        b = seen['b']
+        self.assertGreaterEqual(len(b), len(sites))
+        # Each candidate's world point has its own bearings row: the site's own geometry, not the sample's.
+        points = np.asarray([c[:2] for c in build['candidates']])
+        builder = [i for i in range(len(self.encoded['numeric']))]
+        own = [bearings(self.encoded, p, None)[4:] for p in canonical_points(self.encoded, points[:5])]
+        rows = {tuple(np.round(r[4:], 4)) for r in b}
+        self.assertTrue(all(tuple(np.round(o, 4)) in rows for o in own))
 
     def test_the_nucleus_is_the_smallest_set_holding_top_p(self):
         values = self.logits({(3, 3): 5., (12, 9): 4., (1, 14): 3.})
@@ -115,7 +183,11 @@ class PlacementCandidateTests(unittest.TestCase):
             actions, trace = self.policy.decide(self.encoded, None, rng=rng)[:2]
             for action in actions:
                 if action['kind'] == 'build':
-                    self.assertEqual(action['candidates'][0], [round(v, 3) for v in action['position'][:2]])
+                    self.assertEqual(action['candidates'][0][:2], [round(v, 3) for v in action['position'][:2]])
+                    self.assertAlmostEqual(action['candidates'][0][2], action['angle'], places=5)
+                    self.assertTrue(all(len(c) == 3 for c in action['candidates']))
+                    # search_angles off (the default): every candidate keeps the drawn angle.
+                    self.assertTrue(all(abs(c[2]-action['angle']) < 1e-9 for c in action['candidates']))
                     return
         self.skipTest('no build sampled')
 

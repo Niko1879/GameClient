@@ -44,6 +44,14 @@ class BatchedInferenceTests(unittest.TestCase):
         self.assertGreater(len({len(e['ids']) for e in self.encoded}), 1)
 
     def test_a_batch_decides_each_look_as_it_would_alone(self):
+        self.batch_matches_alone()
+
+    def test_with_the_angle_search_too(self):
+        # search_angles: the batched angle head over every candidate site (_angle_logits_many).
+        self.policy.config['search_angles'] = True
+        self.batch_matches_alone()
+
+    def batch_matches_alone(self):
         live = live_policy(self.policy, device='cpu', dtype=torch.float64)
         batched = Batched(live)
         with torch.inference_mode():

@@ -250,7 +250,7 @@ def scalar_input_size(config):
 
 
 # The engine's cap on a ranked placement search (SelfPlay.cpp MAX_PLACEMENT_CANDIDATES).
-MAX_PLACEMENT_CANDIDATES = 512
+MAX_PLACEMENT_CANDIDATES = 2048  # (site, angle) pairs; SelfPlay.cpp's own limit
 
 
 def _location_values(logits):
@@ -275,15 +275,12 @@ def site_nucleus(logits, top_p, temperature=SAMPLING_TEMPERATURE):
     return keep.reshape(values.shape)
 
 
-def placement_candidates(config, encoded, logits, x, y):
-    """Fast placement's ranked search (TODO #6, user 20 Dec 2026: reuse the model's "where to build" probabilities
-    rather than snapping its first choice to the nearest legal point).
-
-    The sampled site (x, y on the position grid) first, then every grid square within build_search_radius of it and
-    the snap lattice around it (build_snap_radius, build_snap_step), all ranked by the location head's log-probability
-    of the grid square they fall in (nearer the sample first on ties). Local only: ranked over the whole map, the
-    first A/B moved a quarter of builds by a mean 812 units (21 Dec). World points; the engine tries them in order and
-    builds at the first legal one."""
+def candidate_sites(config, encoded, logits, x, y):
+    """Fast placement's search sites (TODO #6, user 20 Dec 2026: reuse the model's "where to build" probabilities
+    rather than snapping its first choice to the nearest legal point): (world points (K, 2), log-probability of the
+    grid square each falls in (K,)). The sampled site (x, y on the position grid) first, then every grid square within
+    build_search_radius of it and the snap lattice around it (build_snap_radius, build_snap_step). Local only: ranked
+    over the whole map, the first A/B moved a quarter of builds by a mean 812 units (21 Dec)."""
     values = _location_values(logits).reshape(-1)  # (cell, offset), row-major as the draw
     logp = values-(values.max()+np.log(np.exp(values-values.max()).sum()))
     bins, n = config['position_bins'], config['map_side']
@@ -311,9 +308,51 @@ def placement_candidates(config, encoded, logits, x, y):
                        if (i*i+j*j)*step*step <= radius*radius and (i or j)], dtype=float).reshape(-1, 2)
     points = np.concatenate([sites, sample+grid*step])
     points = points[np.all((points >= low) & (points <= low+span), axis=1) & np.any(points != sample, axis=1)]
-    order = np.lexsort((((points-sample)**2).sum(axis=1), -logp[index(points)]))
-    ranked = [sample, *points[order]][:MAX_PLACEMENT_CANDIDATES]
-    return [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in ranked]
+    points = np.concatenate([sample[None], points])
+    return points, logp[index(points)]
+
+
+def canonical_points(encoded, points):
+    """World points as the row's canonical normalised positions (rotated rows flipped)."""
+    normalized = (np.asarray(points, dtype=np.float64)-encoded['low'])/encoded['span']
+    return 1-normalized if encoded['rotated'] else normalized
+
+
+def world_angle(config, encoded, angle):
+    """An angle bin (canonical frame) as the engine's building angle."""
+    value = math.tau*angle/config['angle_bins']
+    return (value+math.pi) % math.tau if encoded['rotated'] else value
+
+
+def placement_candidates(config, encoded, points, site_logp, angle_logits, angle):
+    """The ranked search as (site, angle) pairs (user, 21 Dec 2026: players rotate a building to fit it where they
+    want it). angle_logits (K, angle_bins): the angle head at each site (with its own bearings under angle_bearings;
+    one row repeated without). The sampled site and angle first; then every other pair by its joint log-probability,
+    site + angle given site, so turning in place and moving a little are traded by the model's own odds (nearer the
+    sample, then nearer the drawn angle, on ties). [x, y, engine angle] lists; the engine builds at the first legal one."""
+    values = np.asarray(getattr(angle_logits, 'data', angle_logits), dtype=np.float64)
+    values = values-values.max(axis=1, keepdims=True)
+    angle_logp = values-np.log(np.exp(values).sum(axis=1, keepdims=True))
+    bins = config['angle_bins']
+    # Each site's likely angles only (its site_top_p angle nucleus), so turns do not crowd out sites; the drawn angle
+    # everywhere (a sampled angle can lie outside the nucleus, and must still be tried at the other sites).
+    keep = np.zeros_like(angle_logp, dtype=bool)
+    order = np.argsort(-angle_logp, axis=1, kind='stable')
+    mass = np.cumsum(np.take_along_axis(np.exp(angle_logp), order, axis=1), axis=1)
+    count = (mass < float(config.get('site_top_p', 1.))).sum(axis=1)+1
+    np.put_along_axis(keep, order, np.arange(bins)[None] < count[:, None], axis=1)
+    keep[:, int(angle)] = True
+    score = np.where(keep, np.asarray(site_logp, dtype=np.float64)[:, None]+angle_logp, -np.inf).reshape(-1)
+    site, turn = np.divmod(np.arange(score.size), bins)
+    distance = ((points[site]-points[0])**2).sum(axis=1)
+    rotation = np.minimum((turn-angle) % bins, (angle-turn) % bins)
+    order = np.lexsort((rotation, distance, -score))
+    order = order[np.isfinite(score[order])]
+    first = int(angle)  # site 0, the drawn angle
+    order = [first, *(k for k in order[:MAX_PLACEMENT_CANDIDATES] if k != first)][:MAX_PLACEMENT_CANDIDATES]
+    # The angle exactly as the order's own (world_angle), so the engine can tell a turn from the drawn angle.
+    return [[round(float(points[site[k], 0]), 3), round(float(points[site[k], 1]), 3),
+             world_angle(config, encoded, int(turn[k]))] for k in order]
 
 
 def angle_bearing_width(config):
@@ -1810,6 +1849,14 @@ class NeuralPolicy:
         query = self._with_action(trunk, 'target', action, summary) @ p['target_in_w']+p['target_in_b']
         return (trunk['keys'] @ p['target_score_k_w']+query).tanh() @ p['target_action_embedding'][action]
 
+    def _angle_logits_many(self, trunk, action, bearings):
+        """(K, angle_bins) angle logits at K sites: bearings (K, BEARING_FEATURES). Values only (placement search)."""
+        p, rows = self.parameters, len(bearings)
+        parts = [np.tile(trunk['core'].data, (rows, 1)), np.tile(p['angle_action_embedding'].data[action], (rows, 1)),
+                 np.asarray(bearings, dtype=np.float64)]
+        x = self._head_input(Tensor(np.concatenate(parts, axis=1)), 'angle')
+        return x @ p['angle_w']+p['angle_b']
+
     def _angle_logits(self, trunk, action, bearings=None):
         """bearings: construction_bearings from the drawn site (config 'angle_bearings'), else None."""
         p = self.parameters
@@ -1862,7 +1909,7 @@ class NeuralPolicy:
     # The network calls decide_steps yields, as (method name, arguments): one at a time here; an inference server
     # runs the same call for many looks at once (inference_server.Batched).
     HEAD_CALLS = ('_unit_begin', '_unit_scores', '_unit_add', '_selection_summary', '_slot_logits', '_target_logits',
-                  '_angle_logits', '_location')
+                  '_angle_logits', '_angle_logits_many', '_location')
 
     def decide(self, *args, **kwargs):
         """decide_steps, with each network call it yields made here, one look at a time."""
@@ -1985,6 +2032,7 @@ class NeuralPolicy:
         site_first = kind == 'build' and bool(config.get('angle_bearings'))
         if kind == 'build' and not site_first:
             logits = yield '_angle_logits', (trunk, action)
+            angle_logits = logits
             angle = draw('angle', logits, np.ones(config['angle_bins'], bool), teacher.get('angle') if teacher else None)
             if config['placement_mode'] == 'full_mask':
                 from build_placement import mask_for
@@ -2025,16 +2073,29 @@ class NeuralPolicy:
                 normalized = 1-normalized
             xy = encoded['low']+encoded['span']*normalized
             result['position'] = [float(xy[0]), float(xy[1]), 0]
-            if kind == 'build' and teacher is None and config.get('placement_search') == 'model':
-                result['candidates'] = placement_candidates(config, encoded, logits, x, y)
+            site_logits = logits
         if site_first and not placement_unavailable:
             from construction_bearings import bearings, site_point
-            logits = yield '_angle_logits', (trunk, action, bearings(encoded, site_point(config, x, y),
-                                                                     selected[0] if selected else None))
+            builder = selected[0] if selected else None
+            logits = yield '_angle_logits', (trunk, action, bearings(encoded, site_point(config, x, y), builder))
             angle = draw('angle', logits, np.ones(config['angle_bins'], bool), teacher.get('angle') if teacher else None)
-            result['angle'] = math.tau*angle/config['angle_bins']
-            if encoded['rotated']:
-                result['angle'] = (result['angle']+math.pi)%math.tau
+            result['angle'] = world_angle(config, encoded, angle)
+        if (kind == 'build' and teacher is None and config.get('placement_search') == 'model'
+                and not placement_unavailable):
+            points, site_logp = candidate_sites(config, encoded, site_logits, x, y)
+            if not config.get('search_angles'):
+                # Sites only, at the drawn angle. Turning to fit (search_angles) is off until a site-aware angle head
+                # shows a gain: with u82's site-blind head it built 12% of buildings turned and failed 3.5% of builds
+                # against 1.7% (32 games an arm, 21 Dec; notes/placement-search.md).
+                angle_logits = np.full((len(points), config['angle_bins']), -1e3)
+                angle_logits[:, int(angle)] = 0.
+            elif site_first:  # the angle head again at every candidate site, from that site's own bearings
+                many = np.stack([bearings(encoded, point, builder) for point in canonical_points(encoded, points)])
+                angle_logits = yield '_angle_logits_many', (trunk, action, many)
+            else:  # the angle does not depend on the site: one row for every site
+                angle_logits = np.tile(_location_values(angle_logits).reshape(1, -1), (len(points), 1))
+            result['candidates'] = placement_candidates(config, encoded, points, site_logp,
+                                                        _location_values(angle_logits), angle)
         return ([] if placement_unavailable else [result]), trace, trunk['state'], trunk['value'], logp, entropy
 
     def weight_hash(self):

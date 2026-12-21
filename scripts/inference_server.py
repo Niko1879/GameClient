@@ -200,6 +200,13 @@ class Batched:
                         if live.config.get('angle_bearings') else None)
             logits = model.angle_logits(cores, actions(), bearings).cpu()
             return [logits[i] for i in range(len(calls))]
+        if name == '_angle_logits_many':  # placement search: each call's K candidate sites, in one batch
+            sizes = [len(call[2]) for call in calls]
+            repeat = model.indices(sizes)
+            logits = model.angle_logits(torch.repeat_interleave(cores, repeat, dim=0),
+                                        torch.repeat_interleave(actions(), repeat, dim=0),
+                                        model.array(np.concatenate([np.asarray(call[2], dtype=np.float32) for call in calls]))).cpu()
+            return list(torch.split(logits, sizes))
         if name == '_location' and live.config.get('network') != 'movement':
             builds = [i for i, call in enumerate(calls) if call[3] is not None]
             build = (model.indices(builds), model.array(np.stack([calls[i][3] for i in builds]))) if builds else None

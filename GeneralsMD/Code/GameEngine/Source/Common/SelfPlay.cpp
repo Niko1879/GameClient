@@ -191,7 +191,7 @@ void select(int player, const Json &units)
     for (const Json &id : units) m->appendObjectIDArgument(static_cast<ObjectID>(id.get<unsigned>()));
 }
 // A policy's ranked placement search (validateAction `candidates`): scripts/generals_policy.py placement_candidates.
-static const size_t MAX_PLACEMENT_CANDIDATES = 512;
+static const size_t MAX_PLACEMENT_CANDIDATES = 2048;  // (site, angle) pairs: scripts/generals_policy.py
 void validateAction(int player, Json &a, float snapRadius, float snapStep, Json &feedback)
 {
     const std::string kind = a.at("kind").get<std::string>();
@@ -247,17 +247,20 @@ void validateAction(int player, Json &a, float snapRadius, float snapStep, Json 
             // disc, deterministically and without advancing time.
             //
             // A policy may instead send `candidates`: sites ranked by its own placement probabilities (TODO #6; the
-            // first is its sampled site). They are tried in that order and replace the disc.
-            std::vector<std::pair<float, float>> tries;
+            // first is its sampled site). They are tried in that order and replace the disc. A candidate [x, y, angle]
+            // also turns the building (rotating to fit, as players do); [x, y] keeps the order's angle.
+            struct Try { float x, y, angle; };
+            std::vector<Try> tries;
             if (a.contains("candidates")) {
                 const Json &candidates = a.at("candidates");
                 require(candidates.is_array() && !candidates.empty() && candidates.size() <= MAX_PLACEMENT_CANDIDATES,
                         "Invalid placement candidates");
                 for (const Json &c : candidates) {
-                    require(c.is_array() && c.size() >= 2 && c[0].is_number() && c[1].is_number(), "Invalid placement candidate");
-                    const float x = c[0].get<float>(), y = c[1].get<float>();
-                    require(std::isfinite(x) && std::isfinite(y), "Invalid placement candidate");
-                    tries.emplace_back(x, y);
+                    require(c.is_array() && (c.size() == 2 || c.size() == 3) && c[0].is_number() && c[1].is_number()
+                            && (c.size() == 2 || c[2].is_number()), "Invalid placement candidate");
+                    const float x = c[0].get<float>(), y = c[1].get<float>(), turn = c.size() == 3 ? c[2].get<float>() : angle;
+                    require(std::isfinite(x) && std::isfinite(y) && std::isfinite(turn), "Invalid placement candidate");
+                    tries.push_back({x, y, turn});
                 }
                 feedback["placement_candidates"] = static_cast<int>(tries.size());
                 // The list is the policy's search, not the order: the executed action and feedback omit it.
@@ -275,7 +278,7 @@ void validateAction(int player, Json &a, float snapRadius, float snapStep, Json 
                         return da != db ? da < db : a < b;
                     });
                 }
-                for (const auto &n : nearby) tries.emplace_back(requested.x + n.first*snapStep, requested.y + n.second*snapStep);
+                for (const auto &n : nearby) tries.push_back({requested.x + n.first*snapStep, requested.y + n.second*snapStep, angle});
             }
             Region3D bounds;
             TheTerrainLogic->getExtent(&bounds);
@@ -283,15 +286,17 @@ void validateAction(int player, Json &a, float snapRadius, float snapStep, Json 
             for (unsigned attempt = 0; attempt < tries.size(); ++attempt) {
                 feedback["placement_attempts"] = attempt + 1;
                 Coord3D p = requested;
-                p.x = tries[attempt].first;
-                p.y = tries[attempt].second;
+                p.x = tries[attempt].x;
+                p.y = tries[attempt].y;
                 if (p.x < bounds.lo.x || p.x > bounds.hi.x || p.y < bounds.lo.y || p.y > bounds.hi.y) continue;
                 p.z = TheTerrainLogic->getGroundHeight(p.x, p.y);
-                if (TheBuildAssistant->isLocationLegalToBuild(&p, what, angle,
+                if (TheBuildAssistant->isLocationLegalToBuild(&p, what, tries[attempt].angle,
                     BuildAssistant::TERRAIN_RESTRICTIONS | BuildAssistant::CLEAR_PATH |
                     BuildAssistant::NO_OBJECT_OVERLAP | BuildAssistant::SHROUD_REVEALED,
                     producer, nullptr) != LBC_OK) continue;
                 a["position"] = Json::array({p.x, p.y, p.z});
+                if (tries[attempt].angle != angle) a["angle"] = tries[attempt].angle;  // executed_action carries it
+                feedback["placement_rotated"] = tries[attempt].angle != angle;
                 feedback["placement_adjusted"] = attempt != 0;
                 feedback["placement_distance"] = std::hypot(p.x-requested.x, p.y-requested.y);
                 feedback["placement_snap_radius"] = snapRadius;
