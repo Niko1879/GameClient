@@ -371,6 +371,14 @@ bool upgradeArt(const Object *o)
 	return o->testWeaponSetFlag(WEAPONSET_PLAYER_UPGRADE) ? true : false;
 }
 
+// The construction percentage the client writes over a building it draws as a scaffold (Drawable::drawConstructPercent:
+// under construction, not sold), whoever owns it; -1 where none is drawn. A fog ghost keeps its last sight of it.
+float drawnConstruction(const Object *o)
+{
+	return o->testStatus(OBJECT_STATUS_UNDER_CONSTRUCTION) && !o->testStatus(OBJECT_STATUS_SOLD)
+		? o->getConstructionPercent() : -1.0f;
+}
+
 // An object's modules come from its template, so one object answers for all.
 bool hasDockInterface(Object *o)
 {
@@ -403,6 +411,17 @@ bool persistentSightingTemplate(const ThingTemplate *t)
 		}
 	}
 	return true;
+}
+
+// An immobile neutral object the viewer has never had in clear view but sees through the fog (user, 21 Dec 2026).
+// Multiplayer starts with the whole map revealed (multiplayer.ini UseShroud = No), and the game then draws every such
+// object in fog from the first frame (PartitionData::getShroudedStatus): supplies, tech and civilian buildings.
+bool drawnInFog(const Object *o, const Player *viewer)
+{
+	return !o->getContainedBy() && !o->getStealth() && !o->testStatus(OBJECT_STATUS_STEALTHED)
+		&& viewer->getRelationship(o->getTeam()) == NEUTRAL
+		&& o->getShroudedStatus(viewer->getPlayerIndex()) == OBJECTSHROUD_FOGGED
+		&& persistentSightingTemplate(o->getTemplate());
 }
 
 // ---- Observation v11 (re-export batch, user 15 Nov 2026) ----------------------------------------
@@ -1410,13 +1429,14 @@ struct DirectSighting {
 	float velocityX, velocityY, facing;
 	int veterancy, salvageLevel;
 	bool upgradeArt;
+	float drawnConstruction;
 	int supplyBoxes;
 	EntityArms arms;
 	bool firing, poisoned, burning, capturable;
 	VisibleStatus status;
 	const ThingTemplate *typeTemplate;
 	DirectSighting() : id(0), visible(false), persistent(true), lastSeen(0), owner(-1), health(0), maximumHealth(0),
-		velocityX(0), velocityY(0), facing(0), veterancy(0), salvageLevel(0), upgradeArt(false), supplyBoxes(0), firing(false), poisoned(false), burning(false),
+		velocityX(0), velocityY(0), facing(0), veterancy(0), salvageLevel(0), upgradeArt(false), drawnConstruction(-1), supplyBoxes(0), firing(false), poisoned(false), burning(false),
 		capturable(false), typeTemplate(nullptr) {
 		position.x = position.y = position.z = 0;
 	}
@@ -1483,6 +1503,7 @@ void refreshDirectSighting(DirectSighting &result, Object *object, unsigned fram
 	result.veterancy = static_cast<int>(object->getVeterancyLevel());
 	result.salvageLevel = salvageLevel(object);
 	result.upgradeArt = upgradeArt(object);
+	result.drawnConstruction = drawnConstruction(object);
 	result.supplyBoxes = supplyBoxes(object);
 	result.arms = entityArms(object, false);
 	result.firing = firingVisibly(object, frame, true);
@@ -1504,7 +1525,7 @@ void writeDirectSighting(DirectOutput &out, DirectCursor &parent, const DirectSi
 {
 	static const char *const sightingFields[] = {"id", "type", "owner", "position", "health", "max_health",
 		"last_seen_frame", "visible", "own", "velocity_x", "velocity_y", "facing", "veterancy", "salvage_level",
-		"upgrade_art", "supply_boxes",
+		"upgrade_art", "drawn_construction", "supply_boxes",
 		"weapons", "armor", "firing", "poisoned", "burning", "capturable", "disabled_icon", "selling",
 		"ability_targeted", "stealthed", "detected", "ability_target", "firing_at"};
 	DirectCursor fields = out.object(parent, FIELDS(sightingFields));
@@ -1514,6 +1535,7 @@ void writeDirectSighting(DirectOutput &out, DirectCursor &parent, const DirectSi
 	out.put(fields, entity.velocityX); out.put(fields, entity.velocityY);
 	out.put(fields, entity.facing); out.put(fields, entity.veterancy);
 	out.put(fields, entity.salvageLevel); out.put(fields, entity.upgradeArt);
+	out.put(fields, entity.drawnConstruction);
 	out.put(fields, entity.supplyBoxes);
 	DirectCursor weapons = out.array(fields, WEAPONSLOT_COUNT);
 	for (int s = 0; s < WEAPONSLOT_COUNT; ++s) out.put(weapons, entity.arms.weapons[s]);
@@ -1555,7 +1577,7 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 	const bool hasProducer = producer && producer->getControllingPlayer() == owner;
 	const bool hasBuilder = builder && builder->getControllingPlayer() == owner;
 	const char *names[] = {"id", "type", "owner", "position", "health", "max_health", "last_seen_frame", "visible", "own",
-		"velocity_x", "velocity_y", "facing", "veterancy", "salvage_level", "upgrade_art", "supply_boxes", "weapons", "armor",
+		"velocity_x", "velocity_y", "facing", "veterancy", "salvage_level", "upgrade_art", "drawn_construction", "supply_boxes", "weapons", "armor",
 		"firing", "poisoned", "burning", "capturable", "disabled_icon", "selling", "ability_targeted", "stealthed",
 		"detected", "ability_target", "firing_at", "weapon_bonus",
 		"task", "radius", "has_weapon", "weapon_cooldown_ticks", "ammo", "clip_size", "ticks_since_damage",
@@ -1563,8 +1585,8 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 		"construction_percent", "ai_state", "production_queue", "buildable_templates", "trainable_templates",
 		"commands", "command_cooldowns", "command_targets", "enter_targets", "container_id", "occupants", "capacity",
 		"upgrades", "can_guard", "repair_targets", "repair_depots", "has_rally", "rally_point", "builder_id", "builder_id"};
-	names[60] = hasProducer ? "producer_id" : "builder_id";
-	const size_t count = 60 + (hasProducer ? 1 : 0) + (hasBuilder ? 1 : 0);
+	names[61] = hasProducer ? "producer_id" : "builder_id";
+	const size_t count = 61 + (hasProducer ? 1 : 0) + (hasBuilder ? 1 : 0);
 	DirectCursor fields = out.writer.object(out.buffer, parent.next(), names, count);
 	out.put(fields, static_cast<unsigned>(object->getID())); out.put(fields, object->getTemplate()->getName().str());
 	out.put(fields, owner ? static_cast<int>(owner->getPlayerIndex()) : -1);
@@ -1575,6 +1597,7 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 	out.put(fields, velocity.x); out.put(fields, velocity.y);
 	out.put(fields, object->getOrientation()); out.put(fields, static_cast<int>(object->getVeterancyLevel()));
 	out.put(fields, salvageLevel(object)); out.put(fields, upgradeArt(object));
+	out.put(fields, drawnConstruction(object));
 	out.put(fields, supplyBoxes(object));
 	const EntityArms arms = entityArms(object, true);
 	DirectCursor weaponList = out.array(fields, WEAPONSLOT_COUNT);
@@ -1723,9 +1746,13 @@ void observeObjects(Player *player, unsigned frame, DirectOutput *out, DirectCur
 		if (object->getControllingPlayer() == player) {
 			if (out) directEntity(*out, *own, object, frame, lookups);
 			if (found < memory.size() && memory[found].id == id) memory.erase(memory.begin() + found);
-		} else if (TrainingObjectVisibleTo(object, index)) {
-			if (found == memory.size() || memory[found].id != id) memory.insert(memory.begin() + found, DirectSighting());
+		} else {
+			const bool known = found < memory.size() && memory[found].id == id;
+			const bool seen = TrainingObjectVisibleTo(object, index) ? true : false;
+			if (!seen && (known || !drawnInFog(object, player))) continue;
+			if (!known) memory.insert(memory.begin() + found, DirectSighting());
 			refreshDirectSighting(memory[found], object, frame, player);
+			memory[found].visible = seen;
 		}
 	}
 	const size_t before = memory.size();
