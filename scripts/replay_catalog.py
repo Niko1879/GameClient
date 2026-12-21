@@ -92,6 +92,14 @@ def connect(path=DEFAULT_CATALOG):
             manifest_sha256 TEXT NOT NULL REFERENCES catalog_document(sha256),
             ordinal INTEGER NOT NULL, archive_sha256 TEXT NOT NULL REFERENCES prepared_shard(archive_sha256),
             split TEXT NOT NULL, PRIMARY KEY(manifest_sha256,ordinal));
+        -- Shards streamed to object storage and deleted here (shard_offload.py, user 21 Dec 2026). available
+        -- stays "the file is here"; a shard is converted when it is available or offloaded.
+        CREATE TABLE IF NOT EXISTS offloaded_part (
+            remote TEXT NOT NULL, part TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL,
+            shards INTEGER NOT NULL, offloaded_utc TEXT NOT NULL, PRIMARY KEY(remote,part));
+        CREATE TABLE IF NOT EXISTS offloaded_shard (
+            archive_sha256 TEXT PRIMARY KEY REFERENCES prepared_shard(archive_sha256),
+            remote TEXT NOT NULL, part TEXT NOT NULL, name TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS replay_assignment (
             match_key TEXT NOT NULL, split TEXT NOT NULL,
             evidence_sha256 TEXT NOT NULL REFERENCES catalog_document(sha256),

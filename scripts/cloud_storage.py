@@ -50,9 +50,9 @@ def run(command, **kwargs):
         raise SystemExit(f'Failed ({process.returncode}): {" ".join(map(str, command[:3]))}')
 
 
-def tar(directory, names, output, workers):
+def tar(directory, names, output, workers, level=ZSTD_LEVEL):
     partial = output.with_name(output.name+'.partial')
-    options = {CompressionParameter.compression_level: ZSTD_LEVEL, CompressionParameter.nb_workers: workers}
+    options = {CompressionParameter.compression_level: level, CompressionParameter.nb_workers: workers}
     with tarfile.open(partial, 'w:zst', options=options, format=tarfile.PAX_FORMAT) as stream:
         for name in names:
             stream.add(directory/name, arcname=name, recursive=False)

@@ -231,11 +231,13 @@ def inventory(db,identity,reserve=None):
     existing=dict(db.execute('SELECT replay_sha256,split FROM conversion_job WHERE pipeline=?',(pipeline,)))
     archive_root=(ROOT/'replays').resolve()
     from replay_catalog import open_failures,refresh_availability
-    # Disk is the truth for exports: a deleted or moved shard no longer counts as converted.
+    # Disk is the truth for exports: a deleted or moved shard no longer counts as converted, unless
+    # shard_offload.py verified it into object storage before deleting it (offloaded_shard).
     refresh_availability(db)
     # Training selects shards by export engine too, so only this engine's count.
     converted=dict(db.execute('''SELECT replay_sha256,storage_path FROM prepared_shard
-        WHERE available=1 AND feature_key=? AND engine_sha256=? AND replay_sha256 IS NOT NULL''',
+        WHERE (available=1 OR archive_sha256 IN (SELECT archive_sha256 FROM offloaded_shard))
+        AND feature_key=? AND engine_sha256=? AND replay_sha256 IS NOT NULL''',
         (identity['feature_key'],identity['engine_sha256'])))
     failed=open_failures(db)
     def known_failure(sha):
