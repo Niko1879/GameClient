@@ -81,6 +81,8 @@ def default_config(vocabulary, placement_mode='fast'):
               'angle_bearings': True,
               # Weapon-set art: GLA salvage level, visible upgrade weapons (21 Dec 2026; generals_policy.weapon_art).
               'weapon_art': True,
+              # Cash and the clock on plain scales too (user, 21 Dec 2026; generals_policy.scalar_inputs). Model-only.
+              'plain_scalars': True,
               # No APM input: the policy plays at the calibrated pace the pace head and the actor's APM set
               # (generals_policy.apm_input; user, 21 Dec 2026). Model-only.
               'apm_input': False}

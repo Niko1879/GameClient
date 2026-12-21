@@ -55,9 +55,9 @@ class BatchedInferenceTests(unittest.TestCase):
         live = live_policy(self.policy, device='cpu', dtype=torch.float64)
         batched = Batched(live)
         with torch.inference_mode():
-            # Each look three times with different seeds; snapshots=100 makes them act, so the batch holds waits,
+            # Each look four times with different seeds; snapshots=100 makes them act, so the batch holds waits,
             # multi-unit selections, entity targets, builds (angle, placement-masked location) and positions.
-            cases = [(encoded, seed) for seed in (0, 10, 20) for encoded in self.encoded]
+            cases = [(encoded, seed) for seed in (0, 10, 20, 110) for encoded in self.encoded]
             bodies = batched.bodies([encoded for encoded, _ in cases], [None]*len(cases))
             # Every look's heads run in lockstep, each call batched over the looks waiting on it.
             answers = batched.decide([(body, encoded, None, np.random.default_rng(seed).bit_generator.state, False,

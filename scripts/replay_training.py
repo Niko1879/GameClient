@@ -295,7 +295,11 @@ def _check_entities(observation, player, frame, memory, excluded_templates, visi
         else:
             require(not any(entity.get(key) for key in CURRENT_FIELDS), "Fog ghost shows current activity")
             require(entity.get('type') not in visible_only_templates, 'Hidden temporary sighting retained')
-            require(player_memory.get(entity["id"]) == frozen, "Hidden sighting changed or was never seen")
+            # Neutral objects are drawn in fog from the start (TrainingExporter drawnInFog): known before any sighting,
+            # frozen from then on. Anyone else's must have been seen.
+            require(player_memory.get(entity["id"]) == frozen
+                    or (entity["id"] not in player_memory and entity["owner"] not in playable_players
+                        and entity["last_seen_frame"] == frame), "Hidden sighting changed or was never seen")
         player_memory[entity["id"]] = frozen
     # An absent track cannot later reappear hidden using obsolete
     # evidence. Visible observations may establish the ID afresh.

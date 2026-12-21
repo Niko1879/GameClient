@@ -150,6 +150,7 @@ struct DirectSighting : training_sightings::Flags {
     float velocityX = 0, velocityY = 0, facing = 0;
     int veterancy = 0, salvageLevel = 0;
     bool upgradeArt = false;
+    float drawnConstruction = -1;
     int supplyBoxes = 0;
     std::array<int, WEAPONSLOT_COUNT> weapons{};
     int armor = -1;
@@ -192,6 +193,7 @@ void refreshDirectSighting(DirectSighting &result, Object *object, unsigned fram
     result.veterancy = static_cast<int>(object->getVeterancyLevel());
     result.salvageLevel = salvageLevel(object);
     result.upgradeArt = upgradeArt(object);
+    result.drawnConstruction = drawnConstruction(object);
     result.supplyBoxes = supplyBoxes(object);
     const EntityArms arms = entityArms(object, false);
     result.weapons = arms.weapons;
@@ -215,7 +217,7 @@ void writeDirectSighting(DirectOutput &out, DirectCursor &parent, const DirectSi
 {
     auto fields = out.object(parent, {"id", "type", "owner", "position", "health", "max_health",
                                       "last_seen_frame", "visible", "own", "velocity_x", "velocity_y", "facing", "veterancy",
-                                      "salvage_level", "upgrade_art",
+                                      "salvage_level", "upgrade_art", "drawn_construction",
                                       "supply_boxes", "weapons", "armor", "firing", "poisoned", "burning", "capturable",
                                       "disabled_icon", "selling", "ability_targeted", "stealthed", "detected",
                                       "ability_target", "firing_at"});
@@ -225,6 +227,7 @@ void writeDirectSighting(DirectOutput &out, DirectCursor &parent, const DirectSi
     out.put(fields, entity.velocityX); out.put(fields, entity.velocityY);
     out.put(fields, entity.facing); out.put(fields, entity.veterancy);
     out.put(fields, entity.salvageLevel); out.put(fields, entity.upgradeArt);
+    out.put(fields, entity.drawnConstruction);
     out.put(fields, entity.supplyBoxes);
     auto weapons = out.array(fields, entity.weapons.size());
     for (const int id : entity.weapons) out.put(weapons, id);
@@ -248,7 +251,7 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
     const bool hasProducer = producer && producer->getControllingPlayer() == owner;
     const bool hasBuilder = builder && builder->getControllingPlayer() == owner;
     const char *names[] = {"id", "type", "owner", "position", "health", "max_health", "last_seen_frame", "visible", "own",
-        "velocity_x", "velocity_y", "facing", "veterancy", "salvage_level", "upgrade_art", "supply_boxes", "weapons", "armor",
+        "velocity_x", "velocity_y", "facing", "veterancy", "salvage_level", "upgrade_art", "drawn_construction", "supply_boxes", "weapons", "armor",
         "firing", "poisoned", "burning", "capturable", "disabled_icon", "selling", "ability_targeted", "stealthed",
         "detected", "ability_target", "firing_at", "weapon_bonus",
         "task", "radius", "has_weapon", "weapon_cooldown_ticks", "ammo", "clip_size", "ticks_since_damage",
@@ -257,7 +260,7 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
         "commands", "command_cooldowns", "command_targets", "enter_targets", "container_id", "occupants", "capacity",
         "upgrades", "can_guard", "repair_targets", "repair_depots", "has_rally", "rally_point",
         hasProducer ? "producer_id" : "builder_id", "builder_id"};
-    const size_t count = 60+hasProducer+hasBuilder;
+    const size_t count = 61+hasProducer+hasBuilder;
     auto fields = out.writer.literalObject(out.buffer, parent.next(), names, count);
     out.put(fields, static_cast<unsigned>(object->getID())); out.put(fields, object->getTemplate()->getName().str());
     out.put(fields, owner ? static_cast<int>(owner->getPlayerIndex()) : -1);
@@ -268,6 +271,7 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
     out.put(fields, velocity.x); out.put(fields, velocity.y);
     out.put(fields, object->getOrientation()); out.put(fields, static_cast<int>(object->getVeterancyLevel()));
     out.put(fields, salvageLevel(object)); out.put(fields, upgradeArt(object));
+    out.put(fields, drawnConstruction(object));
     out.put(fields, supplyBoxes(object));
     const EntityArms arms = entityArms(object, true);
     auto weapons = out.array(fields, arms.weapons.size());
@@ -432,11 +436,15 @@ template<class Own> void observeObjects(Player *player, unsigned frame, Own own)
             const auto found = std::lower_bound(memory.begin(), memory.end(), id,
                 [](const DirectSighting &item, unsigned key) { return item.id < key; });
             if (found != memory.end() && found->id == id) memory.erase(found);
-        } else if (TrainingObjectVisibleTo(object, index)) {
+        } else {
             auto found = std::lower_bound(memory.begin(), memory.end(), id,
                 [](const DirectSighting &item, unsigned key) { return item.id < key; });
-            if (found == memory.end() || found->id != id) found = memory.emplace(found);
+            const bool known = found != memory.end() && found->id == id;
+            const bool seen = TrainingObjectVisibleTo(object, index);
+            if (!seen && (known || !drawnInFog(object, player))) continue;
+            if (!known) found = memory.emplace(found);
             refreshDirectSighting(*found, object, frame, player);
+            found->visible = seen;
         }
     }
     temporarySightingsForgotten[index] += static_cast<unsigned>(training_sightings::forgetHiddenTemporary(memory));

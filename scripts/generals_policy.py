@@ -129,10 +129,11 @@ def derived_features(config):
 
 
 # Weapon-set art on every seen unit (user, 21 Dec 2026: salvage level is graphically communicated and must be known):
-# GLA salvage level / 2 (one or two crates collected) and a player upgrade's visible weapon (a Humvee's TOW). Stored
-# per row as `weapon_art` (n, 2); a model input only with config weapon_art (new models), so older checkpoints keep
-# their entity width.
-WEAPON_ART_FEATURES = 2
+# GLA salvage level / 2 (one or two crates collected) and a player upgrade's visible weapon (a Humvee's TOW). Then the
+# scaffold: under construction and its percentage / 100, which the client draws on any seen building; the owner-only
+# construction columns read finished for every enemy. Stored per row as `weapon_art` (n, 4); a model input only with
+# config weapon_art (new models), so older checkpoints keep their entity width.
+WEAPON_ART_FEATURES = 4
 
 
 def weapon_art(config, encoded):
@@ -242,7 +243,7 @@ def scalar_input_slices(config):
 
     Unit counts per type (square-rooted, as AlphaStar's): own units, and enemy units visible now."""
     e = config['embedding']
-    widths = [('scalars', SCALAR_FEATURES), ('player_identity', e), ('enemy_identity', e), ('ratings', RATING_FEATURES),
+    widths = [('scalars', SCALAR_FEATURES+(PLAIN_SCALARS if config.get('plain_scalars') else 0)), ('player_identity', e), ('enemy_identity', e), ('ratings', RATING_FEATURES),
               ('apm', APM_FEATURES), ('player_flags', len(config['upgrades'])+2*len(config['sciences'])),
               ('own_counts', len(config['types'])), ('enemy_counts', len(config['types'])), ('available_actions', len(KINDS))]
     slices, start = {}, 0
@@ -250,6 +251,22 @@ def scalar_input_slices(config):
         slices[name] = slice(start, start+width)
         start += width
     return slices
+
+
+# Config 'plain_scalars' (user, 21 Dec 2026): cash and the clock on plain scales beside their stored logarithms, which
+# move by only .07 from $1,000 to $2,000. Cash / 1,000 and / 5,000, each capped at 5, and minutes / 10, capped at 10.
+# Model-only, computed from the stored columns; checkpoints without the entry keep their width.
+PLAIN_SCALARS = 3
+CASH_SCALAR, CLOCK_SCALAR = 0, 6
+
+
+def scalar_inputs(config, encoded):
+    """A row's stored scalars, with the plain cash and clock appended when the config has them."""
+    scalars = np.asarray(encoded['scalars'], dtype=float)
+    if not config.get('plain_scalars'):
+        return scalars
+    cash, seconds = np.expm1(scalars[[CASH_SCALAR, CLOCK_SCALAR]]*10)
+    return np.concatenate([scalars, [min(cash/1000, 5.), min(cash/5000, 5.), min(seconds/600, 10.)]])
 
 
 def unit_counts(encoded):
@@ -937,7 +954,9 @@ class Encoder:
         from relative_positions import enemy_start, references
         encoded['references'] = references(home_position, enemy_start(terrain, home_position), low, span, rotated)
         # Weapon-set art (WEAPON_ART_FEATURES), in entity order: zero where the export has none (crates, structures).
-        encoded['weapon_art'] = (np.column_stack([column('salvage_level', 0)/2, column('upgrade_art', 0)])
+        drawn = column('drawn_construction', -1) if real_count else None  # -1: no scaffold drawn
+        encoded['weapon_art'] = (np.column_stack([column('salvage_level', 0)/2, column('upgrade_art', 0),
+                                                  drawn >= 0, np.maximum(drawn, 0)/100])
                                  if real_count else np.zeros((1, WEAPON_ART_FEATURES)))
         # The map's ground-distance table (ground_distance.py; zeros without one).
         from ground_distance import key_array
@@ -1632,6 +1651,7 @@ class NeuralPolicy:
             features = np.concatenate([encoded['numeric'], encoded['extra_numeric'],
                                        derived_inputs(encoded['numeric'], art=weapon_art(self.config, encoded))], axis=1)
         task_numeric = encoded['task_numeric'] if view is None else view['task_numeric']
+        relation_features = (encoded if view is None else view)['task_relation_features']
         effect_numeric = encoded['effect_numeric'] if view is None else view['effect_numeric']
         offset = features.shape[1]
         slots = encoded['entity_upgrades']
@@ -1651,7 +1671,7 @@ class NeuralPolicy:
         for i, role in enumerate(RELATIONS):
             linked = base[encoded['task_relations'][:, i]]
             addition = addition + (linked @ p['task_'+role+'_w']) * Tensor(encoded['task_relation_valid'][:, i:i+1])
-            addition = addition + Tensor(encoded['task_relation_features'][:, i]) @ p['task_'+role+'_features_w']
+            addition = addition + Tensor(relation_features[:, i]) @ p['task_'+role+'_features_w']
         units = (base+addition).tanh()
         effects = None
         if len(encoded['effect_numeric']):
@@ -1746,7 +1766,7 @@ class NeuralPolicy:
         enemy = p['base_faction_embedding'][faction]+p['general_embedding'][general]
         own, seen, types = unit_counts(encoded)
         size = len(self.config['types'])
-        parts = [Tensor(np.asarray(encoded['scalars'], dtype=float)), identity, enemy,
+        parts = [Tensor(scalar_inputs(self.config, encoded)), identity, enemy,
                  # Set per game by the dataset or the live actor; absent means both unrated.
                  Tensor(np.asarray(encoded.get('ratings', UNRATED), dtype=float)),
                  Tensor(apm_input(self.config, encoded)), Tensor(encoded['player_flags']),

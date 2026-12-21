@@ -100,6 +100,36 @@ class ViewTests(unittest.TestCase):
                                    (e['task_numeric'][has, point:point+2]-refs[:2])*span/RELATIVE_SCALE)
         np.testing.assert_array_equal(view['task_numeric'][~has, point:point+2], 0)
 
+    def test_waves_separate_near_places_and_depend_only_on_the_gap(self):
+        from relative_positions import WAVELENGTHS, waves
+        a = np.asarray([[1000., 0.], [1100., 0.]])
+        first, second = waves(a)
+        k, n = list(WAVELENGTHS).index(400), len(WAVELENGTHS)
+        np.testing.assert_allclose([first[k], first[2*n+k]], [0, -1], atol=1e-9)
+        np.testing.assert_allclose([second[k], second[2*n+k]], [-1, 0], atol=1e-9)
+        shifted = waves(a+[1234., -567.])
+        self.assertAlmostEqual(first@second, shifted[0]@shifted[1])
+        e, view = self.encoded, relative_view(self.policy.config, self.encoded)
+        count = len(e['entities'])
+        np.testing.assert_allclose(view['position'][:count, 8:],
+                                   waves((e['numeric'][:count, :2]-e['references'][:2])*e['span']))
+        self.assertFalse(view['position'][count:].any())  # padding stays zero
+
+    def test_task_and_link_offsets_are_world_units_with_plain_distance(self):
+        from unit_tasks import RELATIONS, STATUS, TASKS
+        point, first = len(TASKS)+3, len(STATUS)
+        e = dict(self.encoded, span=np.asarray([4000., 2000.]), task_numeric=self.encoded['task_numeric'].copy(),
+                 task_relation_features=self.encoded['task_relation_features'].copy())
+        e['task_numeric'][0, point-1:point+5] = [1, .5, .5, .075, -.2, .075**2+.2**2]  # 300, -400 units on this map
+        e['task_relation_features'][:] = 0
+        e['task_relation_features'][0, 1] = [0, 1, 0, .025, 0, .025**2]  # 100 units along x
+        view = relative_view(self.policy.config, e)
+        np.testing.assert_allclose(view['task_numeric'][0, point+2:point+5]*RELATIVE_SCALE, [300, -400, 500])
+        np.testing.assert_allclose(view['task_relation_features'][0, 1], [0, 1, 0, .1, 0, .1])
+        self.assertEqual(np.count_nonzero(view['task_relation_features']), 3)  # unlinked relations stay zero
+        self.assertEqual(view['task_relation_features'].shape[1], len(RELATIONS))
+        self.assertEqual(e['task_relation_features'][0, 1, first], .025)  # the stored row is unchanged
+
     def test_the_static_map_holds_offsets_and_the_enemy_start(self):
         static = relative_static(self.encoded)
         self.assertEqual(static.shape[1], STATIC_MAP_CHANNELS+RELATIVE_STATIC_CHANNELS)

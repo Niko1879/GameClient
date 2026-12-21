@@ -9,12 +9,14 @@ bounds like the entity columns) and `ground_key` (the map's ground-distance tabl
 What changes for the model, as relative_view replaces them:
 - entity x, y (numeric columns 0-1): the offset from the own start.
 - the 16 position bits (derived inputs) become POSITION_FEATURES columns: offset and ground distance to the own start
-  and to the enemy start (with a known flag), and the distance to the map edge. Landmarks (supply, tech buildings)
+  and to the enemy start (with a known flag), the distance to the map edge, and sines and cosines of the own-start
+  offset at several wavelengths. Landmarks (supply, tech buildings)
   are not columns: units relate to every one they have seen through attention with the distance bias (user, 20 Dec:
   per-landmark columns excessive, "nearest" arbitrary), and the static map shows them all.
 - rally points (extra columns 3-4): the offset from the entity that holds the rally.
-- task destinations (task_numeric point x, y): the offset from the own start (the per-unit deltas were relative
-  already).
+- task destinations (task_numeric point x, y): the offset from the own start. The offset from the unit to its
+  destination, and to each linked unit (task_relation_features), stored in map fractions with a squared length, become
+  world units with the plain distance (user, 21 Dec 2026: squaring shrank short distances to nothing).
 - effect and cue positions (effect columns 0-1): the offset from the own start.
 - map static channels 3-4 (x, y): each cell's offset from the own start. Appended (static): the enemy start's offset
   and known flag, and each cell's ground distance to the own and the enemy start. Then (dynamic) the ground distance
@@ -28,8 +30,9 @@ import numpy as np
 
 import ground_distance
 
-RELATIVE_SCALE = 4000.
-GROUND_FAR = 2.
+# 1000, not 4000 (user, 21 Dec 2026): 100 units reads .1, so near things separate; a map's far side reads ~4.
+RELATIVE_SCALE = 1000.
+GROUND_FAR = 8.  # 8,000 units: beyond any ordinary path
 # Own start x, y; enemy start x, y; enemy start known.
 REFERENCES = 5
 # Appended static map channels: enemy start dx, dy, known; ground distance to the own start, to the enemy start.
@@ -40,8 +43,13 @@ RELATIVE_MAP_CHANNELS = RELATIVE_STATIC_CHANNELS+1
 DISTANCE_EDGES = np.asarray([25, 50, 100, 150, 200, 300, 400, 550, 750, 1000, 1300, 1700, 2200, 2900, 3800], dtype=float)
 LINE_BUCKETS = len(DISTANCE_EDGES)+1
 GROUND_BUCKETS = LINE_BUCKETS+1
-# Entity columns in place of the position bits: own start dx, dy, ground; enemy start dx, dy, ground; known; edge.
-POSITION_FEATURES = 8
+# Sine and cosine of the offset from the own start at these wavelengths (world units), per axis: the old bits' coarse
+# to fine views, smooth and free of map coordinates (user, 21 Dec 2026). v16 used its fine bits, mostly to pick units
+# (notes/feature-review.md).
+WAVELENGTHS = 100.*2.**np.arange(7)
+# Entity columns in place of the position bits: own start dx, dy, ground; enemy start dx, dy, ground; known; edge; then
+# the waves: sin x, sin y, cos x, cos y, each over WAVELENGTHS.
+POSITION_FEATURES = 8+4*len(WAVELENGTHS)
 # Static map column x (generals_policy.Encoder._static_map: x 3, y 4).
 _X = 3
 # extra_numeric: container, occupancy, has rally, rally x, rally y, ...
@@ -121,6 +129,18 @@ def _offset(xy, point, span):
     return (np.asarray(point)[None]-xy)*span/RELATIVE_SCALE
 
 
+def _delta(values, span):
+    """(..., 3) stored dx, dy (map fractions) and squared length as dx, dy and distance in world units / RELATIVE_SCALE."""
+    offset = np.asarray(values, dtype=np.float64)[..., :2]*span/RELATIVE_SCALE
+    return np.concatenate([offset, np.hypot(offset[..., :1], offset[..., 1:])], axis=-1)
+
+
+def waves(offset):
+    """(n, 2) world-unit offsets as (n, 4*len(WAVELENGTHS)): sin x, sin y, cos x, cos y, each over WAVELENGTHS."""
+    phase = (np.asarray(offset, dtype=np.float64)[..., None]*(2*np.pi/WAVELENGTHS)).reshape(len(offset), -1)
+    return np.concatenate([np.sin(phase), np.cos(phase)], axis=1)
+
+
 def position_features(xy, cells, refs, span, ground):
     """(n, POSITION_FEATURES): the relative block that replaces the position bits."""
     xy = np.asarray(xy, dtype=np.float64)
@@ -129,7 +149,7 @@ def position_features(xy, cells, refs, span, ground):
     own = np.concatenate([_offset(xy, refs[:2], span), ground.between(cells, own_cell)[:, None]], axis=1)
     enemy = np.concatenate([_offset(xy, refs[2:4], span), ground.between(cells, enemy_cell)[:, None]], axis=1)*known
     edge = (np.minimum(xy, 1-xy).clip(0)*span).min(axis=1, keepdims=True)/RELATIVE_SCALE
-    return np.concatenate([own, enemy, np.full((len(xy), 1), known), edge], axis=1)
+    return np.concatenate([own, enemy, np.full((len(xy), 1), known), edge, waves((xy-refs[:2])*span)], axis=1)
 
 
 def _count(encoded):
@@ -138,8 +158,9 @@ def _count(encoded):
 
 def relative_view(config, encoded):
     """The model inputs that relative positions replace, as new arrays (the row itself is unchanged):
-    numeric, extra_numeric, task_numeric, effect_numeric and position (the derived position columns)."""
-    from unit_tasks import TASKS
+    numeric, extra_numeric, task_numeric, task_relation_features, effect_numeric and position (the derived position
+    columns)."""
+    from unit_tasks import STATUS, TASKS
     refs, span = _row_references(encoded), np.asarray(encoded['span'], dtype=np.float64)
     ground = _Ground(encoded)
     count = _count(encoded)
@@ -160,12 +181,16 @@ def relative_view(config, encoded):
         flag, point = len(TASKS)+2, len(TASKS)+3
         has = task[:, flag] > .5
         task[:, point:point+2] = np.where(has[:, None], (task[:, point:point+2]-refs[:2])*span/RELATIVE_SCALE, 0.)
+        task[:, point+2:point+5] = _delta(task[:, point+2:point+5], span)
+    # Per relation: the status one-hot, then delta x, delta y, squared length (all zero without a link).
+    relations = np.array(encoded['task_relation_features'], dtype=np.float64)
+    relations[..., len(STATUS):] = _delta(relations[..., len(STATUS):], span)
     effects = np.array(encoded['effect_numeric'], dtype=np.float64)
     if effects.size:
         placed = effects[:, 3] > 0
         effects[:, :2] = np.where(placed[:, None], (effects[:, :2]-refs[:2])*span/RELATIVE_SCALE, 0.)
-    return {'numeric': numeric, 'extra_numeric': extra, 'task_numeric': task, 'effect_numeric': effects,
-            'position': position}
+    return {'numeric': numeric, 'extra_numeric': extra, 'task_numeric': task,
+            'task_relation_features': relations, 'effect_numeric': effects, 'position': position}
 
 
 _STATICS = {}

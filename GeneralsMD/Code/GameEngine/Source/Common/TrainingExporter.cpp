@@ -642,6 +642,14 @@ bool upgradeArt(const Object *o)
     return o->testWeaponSetFlag(WEAPONSET_PLAYER_UPGRADE);
 }
 
+// The construction percentage the client writes over a building it draws as a scaffold (Drawable::drawConstructPercent:
+// under construction, not sold), whoever owns it; -1 where none is drawn. A fog ghost keeps its last sight of it.
+float drawnConstruction(const Object *o)
+{
+    return o->testStatus(OBJECT_STATUS_UNDER_CONSTRUCTION) && !o->testStatus(OBJECT_STATUS_SOLD)
+        ? o->getConstructionPercent() : -1.0f;
+}
+
 // An object's modules come from its template, so one object answers for all.
 bool hasDockInterface(Object *o)
 {
@@ -675,6 +683,17 @@ bool persistentSightingTemplate(const ThingTemplate *t)
         }
     }
     return true;
+}
+
+// An immobile neutral object the viewer has never had in clear view but sees through the fog (user, 21 Dec 2026).
+// Multiplayer starts with the whole map revealed (multiplayer.ini UseShroud = No), and the game then draws every such
+// object in fog from the first frame (PartitionData::getShroudedStatus): supplies, tech and civilian buildings.
+bool drawnInFog(const Object *o, const Player *viewer)
+{
+    return !o->getContainedBy() && !o->getStealth() && !o->testStatus(OBJECT_STATUS_STEALTHED)
+        && viewer->getRelationship(o->getTeam()) == NEUTRAL
+        && o->getShroudedStatus(viewer->getPlayerIndex()) == OBJECTSHROUD_FOGGED
+        && persistentSightingTemplate(o->getTemplate());
 }
 
 // ---- Observation v11 (re-export batch, user 15 Nov 2026) ----------------------------------------
@@ -1240,6 +1259,7 @@ Json entity(Object *object, bool own, unsigned frame, ObservationLookups &lookup
     j["veterancy"] = static_cast<int>(object->getVeterancyLevel());
     j["salvage_level"] = salvageLevel(object);
     j["upgrade_art"] = upgradeArt(object);
+    j["drawn_construction"] = drawnConstruction(object);
     j["supply_boxes"] = supplyBoxes(object);
     const EntityArms arms = entityArms(object, own);
     j["weapons"] = Json::array();
@@ -1766,13 +1786,14 @@ Json observation(Player *player, unsigned frame, Json result = Json())
     }
     auto &memory = sightings[index];
     ExportTimer flags(EXPORT_SIGHTING_FLAGS);
-    for (auto &entry : memory) {
+    const auto hide = [](Sighting &entry) {
         entry.visible = false; entry.value["visible"] = false;
         // A fog ghost shows no current activity.
         entry.value["firing"] = false; entry.value["poisoned"] = false; entry.value["burning"] = false;
         entry.value["capturable"] = false;  // as the direct capture (it was left set here until v13)
         setVisibleStatus(entry.value, VisibleStatus());
-    }
+    };
+    for (auto &entry : memory) hide(entry);
     flags.stop();
     refreshDrawnAbilityTargets();
     ExportTimer world(EXPORT_WORLD_SCAN);
@@ -1788,10 +1809,13 @@ Json observation(Player *player, unsigned frame, Json result = Json())
             const unsigned id = static_cast<unsigned>(o->getID());
             const auto found = training_sightings::find(memory, id);
             if (found != memory.end() && found->id == id) memory.erase(found);
-        } else if (TrainingObjectVisibleTo(o, index)) {
+        } else {
             const unsigned id = static_cast<unsigned>(o->getID());
             auto found = training_sightings::find(memory, id);
-            if (found == memory.end() || found->id != id) found = memory.emplace(found);
+            const bool known = found != memory.end() && found->id == id;
+            const bool seen = TrainingObjectVisibleTo(o, index);
+            if (!seen && (known || !drawnInFog(o, player))) continue;
+            if (!known) found = memory.emplace(found);
             found->id = id;
             found->visible = true;
             if (found->type != o->getTemplate()) {
@@ -1808,6 +1832,7 @@ Json observation(Player *player, unsigned frame, Json result = Json())
             }
             found->value["capturable"] = capturableBy(o, player);
             setVisibleStatus(found->value, visibleStatus(o, player, frame));
+            if (!seen) hide(*found);
         }
     }
     world.stop();

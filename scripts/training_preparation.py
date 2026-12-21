@@ -12,7 +12,7 @@ import numpy as np
 
 from generals_policy import (EFFECT_FEATURES, GROUPS, MAP_POOL, SCATTER_SCALE, UNIT_GROUPS,
                              UNRATED, NeuralPolicy, apm_input, coarse_pixels, command_target, count_channels,
-                             derived_features, derived_inputs, weapon_art,
+                             derived_features, derived_inputs, scalar_inputs, weapon_art,
                              paced_network, pool_grid, unit_groups)
 from training_legality import cached_legality
 
@@ -185,7 +185,7 @@ def encode_values(spec, encoded):
         'map_channels': (channels, 'int64'),
         'map_statics': (np.stack(statics), 'float'), 'map_static_index': (static_index, 'int64'),
         'map_visibility': (visibility_shares(np.stack([row['map_visibility'] for row in encoded]), side, spec.float_dtype), 'float'),
-        'scalars': (np.stack([row['scalars'] for row in encoded]), 'float'),
+        'scalars': (np.stack([scalar_inputs(spec.config, row) for row in encoded]), 'float'),
         'entity_upgrades': (upgrades, 'int64'),
         'entity_commands': (commands, 'int64'), 'entity_command_states': (command_states, 'float'),
         'player_flags': (np.stack([row['player_flags'] for row in encoded]), 'float'),
@@ -233,7 +233,7 @@ def encode_values(spec, encoded):
         for index, (row, rows) in enumerate(zip(encoded, owned))]), 'int64'
     for name, dtype in (('task_numeric', 'float'), ('task_relation_valid', 'bool'),
                         ('task_relation_features', 'float')):
-        source = encoded if name != 'task_numeric' or views is None else views
+        source = encoded if name == 'task_relation_valid' or views is None else views
         values[name] = np.concatenate([np.asarray(row[name])[rows] for row, rows in zip(source, owned)]), dtype
     # Unit groups (generals_policy.unit_groups) as gather indices into each row's tokens: its
     # entities (padded to `count`), then its effect tokens. Padding is never a group member.

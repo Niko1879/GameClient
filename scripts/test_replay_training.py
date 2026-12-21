@@ -237,6 +237,21 @@ class TrainingAuditTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "never seen"):
             audit(self.path, level='full')
 
+    def test_a_neutral_in_fog_is_known_before_any_sighting_then_frozen(self):
+        # Multiplayer starts revealed, so the game draws neutral structures in fog from the start.
+        def rows_with(owner, health=100):
+            rows = fixture()
+            entity = rows[2]['observation']['known_nonowned_entities'][0]
+            entity.update(owner=owner, visible=False)
+            rows[3]['observation']['known_nonowned_entities'][0] = {**entity, 'health': health}
+            return rows
+        self.write(rows_with(1))
+        audit(self.path, level='full')
+        for rows in (rows_with(2), rows_with(1, health=50)):  # a player's object; a ghost that changed
+            self.write(rows)
+            with self.assertRaisesRegex(ValueError, 'never seen'):
+                audit(self.path, level='full')
+
     def test_private_enemy_queue_rejected(self):
         for field in ('production_queue', 'buildable_templates', 'trainable_templates'):
             with self.subTest(field=field):
