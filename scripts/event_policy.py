@@ -78,7 +78,10 @@ def default_config(vocabulary, placement_mode='fast'):
               'positions': 'relative',
               # The site first, then the angle from bearings at that site to the builder, both starts and the
               # nearest supply (construction_bearings; user, 21 Dec 2026). Model-only; fast placement only.
-              'angle_bearings': True}
+              'angle_bearings': True,
+              # No APM input: the policy plays at the calibrated pace the pace head and the actor's APM set
+              # (generals_policy.apm_input; user, 21 Dec 2026). Model-only.
+              'apm_input': False}
     return placement_config(vanilla_china_production(config), placement_mode)
 
 

@@ -396,6 +396,15 @@ def apm_inputs(apm):
 UNKNOWN_APM = apm_inputs(None)
 
 
+def apm_input(config, encoded):
+    """The model's APM input for a row. Config 'apm_input' False (user, 21 Dec 2026): always unknown, so the policy
+    never conditions on the player's whole-game pace (a statistic of the future in training, a constant in play); the
+    row's APM still sets the live base order rate (order_rate). Absent: the input as before."""
+    if config.get('apm_input', True) is False:
+        return UNKNOWN_APM
+    return np.asarray(encoded.get('apm', UNKNOWN_APM), dtype=float)
+
+
 def position_bits(xy):
     """(..., 2) normalized positions as 8 bits per axis."""
     cells = np.clip((np.asarray(xy, dtype=np.float64)*256).astype(np.int64), 0, 255).astype(np.uint8)
@@ -1678,7 +1687,7 @@ class NeuralPolicy:
         parts = [Tensor(np.asarray(encoded['scalars'], dtype=float)), identity, enemy,
                  # Set per game by the dataset or the live actor; absent means both unrated.
                  Tensor(np.asarray(encoded.get('ratings', UNRATED), dtype=float)),
-                 Tensor(np.asarray(encoded.get('apm', UNKNOWN_APM), dtype=float)), Tensor(encoded['player_flags']),
+                 Tensor(apm_input(self.config, encoded)), Tensor(encoded['player_flags']),
                  Tensor(np.sqrt(np.bincount(types[own], minlength=size))), Tensor(np.sqrt(np.bincount(types[seen], minlength=size))),
                  Tensor(np.asarray(self.verb_mask(encoded), dtype=float))]
         x = (concatenate(parts) @ p['scalar_in_w']+p['scalar_in_b']).relu()

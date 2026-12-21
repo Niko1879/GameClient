@@ -11,7 +11,7 @@ import os
 import numpy as np
 
 from generals_policy import (EFFECT_FEATURES, GROUPS, MAP_POOL, SCATTER_SCALE, UNIT_GROUPS,
-                             UNKNOWN_APM, UNRATED, NeuralPolicy, coarse_pixels, command_target, count_channels,
+                             UNRATED, NeuralPolicy, apm_input, coarse_pixels, command_target, count_channels,
                              derived_features, derived_inputs,
                              paced_network, pool_grid, unit_groups)
 from training_legality import cached_legality
@@ -194,7 +194,7 @@ def encode_values(spec, encoded):
         'enemy_identities': ([row.get('enemy_identity', (0, 0)) for row in encoded], 'int64'),
         'ratings': (np.stack([np.asarray(row.get('ratings', UNRATED) if rated else UNRATED, dtype=spec.float_dtype) for row in encoded]), 'float'),
         # The player's own pace (generals_policy.apm_inputs), set per row by event_dataset; absent means unknown.
-        'apm': (np.stack([np.asarray(row.get('apm', UNKNOWN_APM), dtype=spec.float_dtype) for row in encoded]), 'float')}
+        'apm': (np.stack([np.asarray(apm_input(spec.config, row), dtype=spec.float_dtype) for row in encoded]), 'float')}
     # v11 effect and sound-cue tokens (generals_policy.Encoder._effects), padded per chunk; padding is never a key.
     effects = max(len(row['effect_numeric']) for row in encoded)
     effect_numeric = np.zeros((batch, effects, EFFECT_FEATURES), dtype=spec.float_dtype)

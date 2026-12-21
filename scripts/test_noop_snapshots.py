@@ -270,10 +270,14 @@ class LiveTests(unittest.TestCase):
                 apm_inputs(wrong)
         rows = scalar_input_slices(self.config)['apm']
         self.assertEqual(rows.stop-rows.start, 2)
-        with no_grad():
+        # Checkpoints with the input (apm_input absent or True) read it; new models have it off (test_apm_input).
+        with no_grad(), patch.dict(self.policy.config, {'apm_input': True}):
             values = [self.policy._scalars({**self.encoded, 'apm': apm_inputs(apm)}).data for apm in (None, 40, 80)]
         self.assertFalse(np.array_equal(values[1], values[2]))
         self.assertFalse(np.array_equal(values[0], values[1]))
+        with no_grad():
+            off = [self.policy._scalars({**self.encoded, 'apm': apm_inputs(apm)}).data for apm in (40, 80)]
+        np.testing.assert_array_equal(*off)
         actor = EventActor(self.policy)
         actor.configure_apm(75)
         actor.reset()
