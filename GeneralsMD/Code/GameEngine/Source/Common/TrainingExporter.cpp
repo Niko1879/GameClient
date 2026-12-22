@@ -49,6 +49,7 @@
 #include "GameLogic/Module/SpecialAbilityUpdate.h"
 #include "GameLogic/Module/ActiveBody.h"
 #include "GameLogic/Module/CrateCollide.h"
+#include "GameLogic/Module/BattlePlanUpdate.h"
 #include "Common/SpecialPower.h"
 #include "Common/SpecialPowerType.h"
 #include "Common/GameAudio.h"
@@ -648,6 +649,51 @@ float drawnConstruction(const Object *o)
 {
     return o->testStatus(OBJECT_STATUS_UNDER_CONSTRUCTION) && !o->testStatus(OBJECT_STATUS_SOLD)
         ? o->getConstructionPercent() : -1.0f;
+}
+
+// What a vehicle visibly carries on top (user, 21 Dec 2026): 1 Gattling cannon, 2 propaganda tower, 3 battle bunker. The
+// add-on is an object contained by its Overlord or Helix, so the rule that hides occupants hid every enemy's.
+int drawnAddon(const Object *o)
+{
+    const ContainModuleInterface *contain = o->getContain();
+    const Object *rider = contain ? contain->friend_getRider() : nullptr;
+    if (!rider || !rider->isKindOf(KINDOF_PORTABLE_STRUCTURE)) return 0;
+    const char *name = rider->getTemplate()->getName().str();
+    if (!strstr(name, "Overlord") && !strstr(name, "Helix")) return 0;
+    return strstr(name, "GattlingCannon") ? 1 : strstr(name, "PropagandaTower") ? 2 : strstr(name, "BattleBunker") ? 3 : 0;
+}
+
+// The battle plan a Strategy Center has deployed, from the start of unpacking to the end of packing: 1 bombardment, 2 hold
+// the line, 3 search and destroy. Public: BattlePlanUpdate messages and voices every new plan to all players (user, 21 Dec
+// 2026), so the observation lists each player's, scouted or not.
+int deployedBattlePlan(const Object *o)
+{
+    if (!o->isKindOf(KINDOF_FS_STRATEGY_CENTER) || o->isEffectivelyDead() || o->isDestroyed() || !o->getControllingPlayer()) return 0;
+    static const NameKeyType key = NAMEKEY("BattlePlanUpdate");
+    const BattlePlanUpdate *plan = static_cast<const BattlePlanUpdate *>(o->findUpdateModule(key));
+    return plan ? static_cast<int>(plan->getDisplayedBattlePlan()) : 0;
+}
+
+// Combat bonuses the client draws on any seen unit, as bits: horde decal 1, with nationalism 2, with fanaticism 4
+// (HordeUpdate); propaganda icon 8, subliminal 16 (Drawable::drawEnthusiastic); frenzy tint 32. Nationalism outlasts
+// the horde in the logic but is drawn only within it.
+int drawnMorale(const Object *o)
+{
+    int bits = 0;
+    if (o->testWeaponBonusCondition(WEAPONBONUSCONDITION_HORDE)) {
+        bits |= 1;
+        if (o->testWeaponBonusCondition(WEAPONBONUSCONDITION_NATIONALISM)) {
+            bits |= 2;
+            if (o->testWeaponBonusCondition(WEAPONBONUSCONDITION_FANATICISM)) bits |= 4;
+        }
+    }
+    if (o->testWeaponBonusCondition(WEAPONBONUSCONDITION_ENTHUSIASTIC)) {
+        bits |= 8;
+        if (o->testWeaponBonusCondition(WEAPONBONUSCONDITION_SUBLIMINAL)) bits |= 16;
+    }
+    if (o->testWeaponBonusCondition(WEAPONBONUSCONDITION_FRENZY_ONE) || o->testWeaponBonusCondition(WEAPONBONUSCONDITION_FRENZY_TWO)
+        || o->testWeaponBonusCondition(WEAPONBONUSCONDITION_FRENZY_THREE)) bits |= 32;
+    return bits;
 }
 
 // An object's modules come from its template, so one object answers for all.
@@ -1260,6 +1306,8 @@ Json entity(Object *object, bool own, unsigned frame, ObservationLookups &lookup
     j["salvage_level"] = salvageLevel(object);
     j["upgrade_art"] = upgradeArt(object);
     j["drawn_construction"] = drawnConstruction(object);
+    j["addon"] = drawnAddon(object);
+    j["morale"] = drawnMorale(object);
     j["supply_boxes"] = supplyBoxes(object);
     const EntityArms arms = entityArms(object, own);
     j["weapons"] = Json::array();
@@ -1790,6 +1838,7 @@ Json observation(Player *player, unsigned frame, Json result = Json())
         entry.visible = false; entry.value["visible"] = false;
         // A fog ghost shows no current activity.
         entry.value["firing"] = false; entry.value["poisoned"] = false; entry.value["burning"] = false;
+        entry.value["morale"] = 0;
         entry.value["capturable"] = false;  // as the direct capture (it was left set here until v13)
         setVisibleStatus(entry.value, VisibleStatus());
     };
@@ -1908,6 +1957,11 @@ Json observation(Player *player, unsigned frame, Json result = Json())
                                     {"ready_seconds", seconds}, {"ready", ready}});
         });
         result["superweapons"] = std::move(superweapons);
+        Json plans = Json::array();
+        for (Object *o = TheGameLogic->getFirstObject(); o; o = o->getNextObject())
+            if (const int plan = deployedBattlePlan(o))
+                plans.push_back({{"owner", static_cast<int>(o->getControllingPlayer()->getPlayerIndex())}, {"plan", plan}});
+        result["battle_plans"] = std::move(plans);
         Json cues = Json::array();
         audibleCues(player, frame, [&](const PowerCue &cue, unsigned ticks, const Coord3D *where) {
             cues.push_back({{"power", cue.power}, {"owner", cue.owner}, {"ticks_since", ticks},

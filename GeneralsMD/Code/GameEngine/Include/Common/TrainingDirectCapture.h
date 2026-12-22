@@ -151,6 +151,7 @@ struct DirectSighting : training_sightings::Flags {
     int veterancy = 0, salvageLevel = 0;
     bool upgradeArt = false;
     float drawnConstruction = -1;
+    int addon = 0, morale = 0;
     int supplyBoxes = 0;
     std::array<int, WEAPONSLOT_COUNT> weapons{};
     int armor = -1;
@@ -194,6 +195,8 @@ void refreshDirectSighting(DirectSighting &result, Object *object, unsigned fram
     result.salvageLevel = salvageLevel(object);
     result.upgradeArt = upgradeArt(object);
     result.drawnConstruction = drawnConstruction(object);
+    result.addon = drawnAddon(object);
+    result.morale = drawnMorale(object);
     result.supplyBoxes = supplyBoxes(object);
     const EntityArms arms = entityArms(object, false);
     result.weapons = arms.weapons;
@@ -217,7 +220,7 @@ void writeDirectSighting(DirectOutput &out, DirectCursor &parent, const DirectSi
 {
     auto fields = out.object(parent, {"id", "type", "owner", "position", "health", "max_health",
                                       "last_seen_frame", "visible", "own", "velocity_x", "velocity_y", "facing", "veterancy",
-                                      "salvage_level", "upgrade_art", "drawn_construction",
+                                      "salvage_level", "upgrade_art", "drawn_construction", "addon", "morale",
                                       "supply_boxes", "weapons", "armor", "firing", "poisoned", "burning", "capturable",
                                       "disabled_icon", "selling", "ability_targeted", "stealthed", "detected",
                                       "ability_target", "firing_at"});
@@ -228,6 +231,8 @@ void writeDirectSighting(DirectOutput &out, DirectCursor &parent, const DirectSi
     out.put(fields, entity.facing); out.put(fields, entity.veterancy);
     out.put(fields, entity.salvageLevel); out.put(fields, entity.upgradeArt);
     out.put(fields, entity.drawnConstruction);
+    out.put(fields, entity.addon);
+    out.put(fields, entity.visible ? entity.morale : 0);  // current, as firing: none on a fog ghost
     out.put(fields, entity.supplyBoxes);
     auto weapons = out.array(fields, entity.weapons.size());
     for (const int id : entity.weapons) out.put(weapons, id);
@@ -251,7 +256,8 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
     const bool hasProducer = producer && producer->getControllingPlayer() == owner;
     const bool hasBuilder = builder && builder->getControllingPlayer() == owner;
     const char *names[] = {"id", "type", "owner", "position", "health", "max_health", "last_seen_frame", "visible", "own",
-        "velocity_x", "velocity_y", "facing", "veterancy", "salvage_level", "upgrade_art", "drawn_construction", "supply_boxes", "weapons", "armor",
+        "velocity_x", "velocity_y", "facing", "veterancy", "salvage_level", "upgrade_art", "drawn_construction",
+        "addon", "morale", "supply_boxes", "weapons", "armor",
         "firing", "poisoned", "burning", "capturable", "disabled_icon", "selling", "ability_targeted", "stealthed",
         "detected", "ability_target", "firing_at", "weapon_bonus",
         "task", "radius", "has_weapon", "weapon_cooldown_ticks", "ammo", "clip_size", "ticks_since_damage",
@@ -260,7 +266,7 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
         "commands", "command_cooldowns", "command_targets", "enter_targets", "container_id", "occupants", "capacity",
         "upgrades", "can_guard", "repair_targets", "repair_depots", "has_rally", "rally_point",
         hasProducer ? "producer_id" : "builder_id", "builder_id"};
-    const size_t count = 61+hasProducer+hasBuilder;
+    const size_t count = 63+hasProducer+hasBuilder;
     auto fields = out.writer.literalObject(out.buffer, parent.next(), names, count);
     out.put(fields, static_cast<unsigned>(object->getID())); out.put(fields, object->getTemplate()->getName().str());
     out.put(fields, owner ? static_cast<int>(owner->getPlayerIndex()) : -1);
@@ -272,6 +278,7 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
     out.put(fields, object->getOrientation()); out.put(fields, static_cast<int>(object->getVeterancyLevel()));
     out.put(fields, salvageLevel(object)); out.put(fields, upgradeArt(object));
     out.put(fields, drawnConstruction(object));
+    out.put(fields, drawnAddon(object)); out.put(fields, drawnMorale(object));
     out.put(fields, supplyBoxes(object));
     const EntityArms arms = entityArms(object, true);
     auto weapons = out.array(fields, arms.weapons.size());
@@ -470,8 +477,8 @@ void directObservation(training_binary::Writer<Json> &writer, Player *player, un
     out.writer.begin(buffer);
     const char *names[] = {"player", "own_entities", "known_nonowned_entities", "visibility_grid",
         "observation_policy_version", "last_submission", "last_validation", "template_stats",
-        "effects", "superweapons", "audio_cues", "build_placements"};
-    auto root = out.writer.literalObject(buffer, 0, names, fullPlacementMask ? 12 : 11);
+        "effects", "superweapons", "battle_plans", "audio_cues", "build_placements"};
+    auto root = out.writer.literalObject(buffer, 0, names, fullPlacementMask ? 13 : 12);
     const int index = static_cast<int>(player->getPlayerIndex());
     auto state = out.object(root, {"index", "faction", "cash", "power_production", "power_consumption", "radar", "rank",
                                    "skill_points", "rank_progress", "science_points", "dead", "sciences",
@@ -494,7 +501,7 @@ void directObservation(training_binary::Writer<Json> &writer, Player *player, un
         ExportTimer timer(EXPORT_DOCK_SCAN);
         for (Object *target = TheGameLogic->getFirstObject(); target; target = target->getNextObject()) {
             if (!retainedEntity(target)) continue;
-            if (!target->isEffectivelyDead() && !target->isDestroyed() && target->getControllingPlayer() == player) ++owned;
+            if (observedAlive(target) && target->getControllingPlayer() == player) ++owned;  // as written: a supply drop's crates too
             const bool dock = hasDockInterface(target);
             // TrainingCanDock also requires a live, owned or visible target.
             const bool seen = !target->isEffectivelyDead()
@@ -562,6 +569,17 @@ void directObservation(training_binary::Writer<Json> &writer, Player *player, un
             fields.finish();
         }
         superweapons.finish();
+        std::vector<std::pair<int, int>> deployed;
+        for (Object *o = TheGameLogic->getFirstObject(); o; o = o->getNextObject())
+            if (const int plan = deployedBattlePlan(o))
+                deployed.emplace_back(static_cast<int>(o->getControllingPlayer()->getPlayerIndex()), plan);
+        auto plans = out.array(root, deployed.size());
+        for (const auto &item : deployed) {
+            auto fields = out.object(plans, {"owner", "plan"});
+            out.put(fields, item.first); out.put(fields, item.second);
+            fields.finish();
+        }
+        plans.finish();
         struct Heard { const PowerCue *cue; unsigned ticks; const Coord3D *where; };
         std::vector<Heard> heard;
         audibleCues(player, frame, [&](const PowerCue &cue, unsigned ticks, const Coord3D *where) {

@@ -19,6 +19,7 @@
 #include "GameLogic/TerrainLogic.h"
 #include "GameLogic/Weapon.h"
 #include "GameLogic/Module/AIUpdate.h"
+#include "GameLogic/Module/CommandSetUpgrade.h"
 #include "GameLogic/Module/ContainModule.h"
 #include "GameLogic/Module/ProductionUpdate.h"
 #include "GameLogic/Module/SpecialAbilityUpdate.h"
@@ -451,9 +452,19 @@ Json catalog()
     Json menus = Json::object();
     for (const ThingTemplate *t = TheThingFactory->firstTemplate(); t; t = t->friend_getNextTemplate()) {
         Json names = Json::array();
-        visitSet(t->friend_getCommandSetString(), [&](const CommandButton *button) {
-            if (const Command *command = canonicalFor(button)) names.push_back(command->name);
-        });
+        const auto offer = [&](const CommandButton *button) {
+            const Command *command = canonicalFor(button);
+            if (command && std::find(names.begin(), names.end(), command->name) == names.end()) names.push_back(command->name);
+        };
+        visitSet(t->friend_getCommandSetString(), offer);
+        // The sets an upgrade swaps in (Satellite Hack Two is only in the Internet Center's second; user, 21 Dec 2026).
+        const ModuleInfo &modules = t->getBehaviorModuleInfo();
+        for (int i = 0; i < modules.getCount(); ++i)
+            if (modules.getNthName(i) == "CommandSetUpgrade") {
+                const auto *sets = static_cast<const CommandSetUpgradeModuleData *>(modules.getNthData(i));
+                visitSet(sets->m_newCommandSet, offer);
+                visitSet(sets->m_newCommandSetAlt, offer);
+            }
         if (!names.empty()) menus[t->getName().str()] = std::move(names);
     }
     Json shortcuts = Json::object(), promotions = Json::object();

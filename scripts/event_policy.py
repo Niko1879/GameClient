@@ -83,6 +83,8 @@ def default_config(vocabulary, placement_mode='fast'):
               'weapon_art': True,
               # Cash and the clock on plain scales too (user, 21 Dec 2026; generals_policy.scalar_inputs). Model-only.
               'plain_scalars': True,
+              # USA battle plans, public once announced (user, 21 Dec 2026; Encoder._battle_plans). Model-only.
+              'battle_plans': True,
               # Enemy buildings remembered in the fog, counted per type (user, 21 Dec 2026). Model-only.
               'remembered_counts': True,
               # No APM input: the policy plays at the calibrated pace the pace head and the actor's APM set

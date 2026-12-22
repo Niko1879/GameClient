@@ -94,6 +94,9 @@ APM_CENTER, PLAY_APM, APM_FEATURES = 50, 50, 2
 # collecting supplies now; the source rate; then the public superweapon timers, own then enemy: present, soonest ready
 # (/SUPERWEAPON_SECONDS), ready now.
 SCALAR_FEATURES = 20
+# Config 'battle_plans': the public plans, own then enemy (Encoder._battle_plans); stored apart from SCALAR_FEATURES so
+# that older checkpoints keep their width.
+BATTLE_PLAN_FEATURES = 6
 # One supply source: the supply objects one supply center serves, the AI's rule (AIPlayer::findSupplyCenter:
 # SUPPLY_CENTER_CLOSE_DIST = 20 pathfinding cells of 10 world units), chained.
 SUPPLY_SOURCE_RADIUS = 200
@@ -131,9 +134,13 @@ def derived_features(config):
 # Weapon-set art on every seen unit (user, 21 Dec 2026: salvage level is graphically communicated and must be known):
 # GLA salvage level / 2 (one or two crates collected) and a player upgrade's visible weapon (a Humvee's TOW). Then the
 # scaffold: under construction and its percentage / 100, which the client draws on any seen building; the owner-only
-# construction columns read finished for every enemy. Stored per row as `weapon_art` (n, 4); a model input only with
+# construction columns read finished for every enemy. Then (user, 21 Dec 2026) an Overlord's or Helix's add-on (Gattling,
+# propaganda tower, bunker), the combat bonuses drawn on any seen unit (horde, with nationalism, with fanaticism,
+# propaganda, subliminal, frenzy) and, for own units, the current weapon's exact damage, range and fire-rate bonuses
+# (multiplier - 1: rank, garrison, upgrades and spin-up included). Stored per row as `weapon_art`; a model input only with
 # config weapon_art (new models), so older checkpoints keep their entity width.
-WEAPON_ART_FEATURES = 4
+ADDONS, MORALE_BITS = 3, 6
+WEAPON_ART_FEATURES = 4+ADDONS+MORALE_BITS+3
 
 
 def weapon_art(config, encoded):
@@ -244,7 +251,8 @@ def scalar_input_slices(config):
     Unit counts per type (square-rooted, as AlphaStar's): own units, enemy units visible now and, with config
     'remembered_counts' (user, 21 Dec 2026), enemy buildings remembered in the fog, apart as they may be out of date."""
     e = config['embedding']
-    widths = [('scalars', SCALAR_FEATURES+(PLAIN_SCALARS if config.get('plain_scalars') else 0)), ('player_identity', e), ('enemy_identity', e), ('ratings', RATING_FEATURES),
+    widths = [('scalars', SCALAR_FEATURES+(PLAIN_SCALARS if config.get('plain_scalars') else 0)
+               +(BATTLE_PLAN_FEATURES if config.get('battle_plans') else 0)), ('player_identity', e), ('enemy_identity', e), ('ratings', RATING_FEATURES),
               ('apm', APM_FEATURES), ('player_flags', len(config['upgrades'])+2*len(config['sciences'])),
               ('own_counts', len(config['types'])), ('enemy_counts', len(config['types'])),
               *([('remembered_counts', len(config['types']))] if config.get('remembered_counts') else []),
@@ -265,13 +273,17 @@ CASH_SCALAR, CLOCK_SCALAR = 0, 6
 
 
 def scalar_inputs(config, encoded):
-    """A row's stored scalars, with the plain cash and clock appended when the config has them."""
+    """A row's stored scalars, with the plain cash and clock and the battle plans appended when the config has them."""
     scalars = np.asarray(encoded['scalars'], dtype=float)
-    if not config.get('plain_scalars'):
-        return scalars
-    cash, seconds = np.expm1(scalars[[CASH_SCALAR, CLOCK_SCALAR]]*10)
-    return np.concatenate([scalars, [min(cash/1000, 5.), min(cash/5000, 5.),
-                                     min(seconds/60, 5.), min(seconds/600, 10.)]])
+    parts = [scalars]
+    if config.get('plain_scalars'):
+        cash, seconds = np.expm1(scalars[[CASH_SCALAR, CLOCK_SCALAR]]*10)
+        parts.append([min(cash/1000, 5.), min(cash/5000, 5.), min(seconds/60, 5.), min(seconds/600, 10.)])
+    if config.get('battle_plans'):
+        if 'battle_plans' not in encoded:
+            raise ValueError('battle_plans needs rows that store them (re-export)')
+        parts.append(np.asarray(encoded['battle_plans'], dtype=float))
+    return np.concatenate(parts)
 
 
 def unit_counts(encoded):
@@ -750,6 +762,15 @@ class Encoder:
                        float(any(t['ready'] for t in timers))]
         return np.minimum(np.asarray(values), 1.)
 
+    @staticmethod
+    def _battle_plans(observation):
+        """Deployed USA battle plans (bombardment, hold the line, search and destroy), own then enemy: announced to every
+        player as they deploy, so known unscouted (user, 21 Dec 2026)."""
+        me, values = observation['player']['index'], np.zeros(BATTLE_PLAN_FEATURES)
+        for item in observation.get('battle_plans', []):
+            values[(0 if item['owner'] == me else 3)+item['plan']-1] = 1
+        return values
+
     def _effects(self, observation, low, high, span, rotated, source_ticks_per_second):
         """(numeric (n, EFFECT_FEATURES), catalog types, power ids): v11's projectiles, hazards and sound cues.
 
@@ -961,8 +982,12 @@ class Encoder:
         # Weapon-set art (WEAPON_ART_FEATURES), in entity order: zero where the export has none (crates, structures).
         drawn = column('drawn_construction', -1) if real_count else None  # -1: no scaffold drawn
         encoded['weapon_art'] = (np.column_stack([column('salvage_level', 0)/2, column('upgrade_art', 0),
-                                                  drawn >= 0, np.maximum(drawn, 0)/100])
+                                                  drawn >= 0, np.maximum(drawn, 0)/100,
+                                                  column('addon', 0)[:, None] == np.arange(1, ADDONS+1),
+                                                  column('morale', 0).astype(int)[:, None] >> np.arange(MORALE_BITS) & 1,
+                                                  np.asarray([e.get('weapon_bonus') or (1, 1, 1) for e in entities], dtype=float)-1])
                                  if real_count else np.zeros((1, WEAPON_ART_FEATURES)))
+        encoded['battle_plans'] = self._battle_plans(observation)
         # The map's ground-distance table (ground_distance.py; zeros without one).
         from ground_distance import key_array
         encoded['ground_key'] = key_array(terrain)
