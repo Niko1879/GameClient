@@ -158,6 +158,8 @@ public:
 
 	//Returns the currently active battle plan -- unpacked and ready... returns PLANSTATUS_NONE if in transition!
 	BattlePlanStatus getActiveBattlePlan() const;
+	// The plan the building displays, packing and unpacking included (the training exporter).
+	BattlePlanStatus getDisplayedBattlePlan() const { return m_currentPlan; }
 
 	virtual void onObjectCreated() override;
 	virtual void onDelete() override;

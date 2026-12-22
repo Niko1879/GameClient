@@ -50,6 +50,7 @@
 #include "GameLogic/Module/SpecialAbilityUpdate.h"
 #include "GameLogic/Module/ActiveBody.h"
 #include "GameLogic/Module/CrateCollide.h"
+#include "GameLogic/Module/BattlePlanUpdate.h"
 #include "GameLogic/AIPathfind.h"
 #include "Common/SpecialPower.h"
 #include "Common/SpecialPowerType.h"
@@ -377,6 +378,51 @@ float drawnConstruction(const Object *o)
 {
 	return o->testStatus(OBJECT_STATUS_UNDER_CONSTRUCTION) && !o->testStatus(OBJECT_STATUS_SOLD)
 		? o->getConstructionPercent() : -1.0f;
+}
+
+// What a vehicle visibly carries on top (user, 21 Dec 2026): 1 Gattling cannon, 2 propaganda tower, 3 battle bunker. The
+// add-on is an object contained by its Overlord or Helix, so the rule that hides occupants hid every enemy's.
+int drawnAddon(const Object *o)
+{
+	const ContainModuleInterface *contain = o->getContain();
+	const Object *rider = contain ? contain->friend_getRider() : nullptr;
+	if (!rider || !rider->isKindOf(KINDOF_PORTABLE_STRUCTURE)) return 0;
+	const char *name = rider->getTemplate()->getName().str();
+	if (!strstr(name, "Overlord") && !strstr(name, "Helix")) return 0;
+	return strstr(name, "GattlingCannon") ? 1 : strstr(name, "PropagandaTower") ? 2 : strstr(name, "BattleBunker") ? 3 : 0;
+}
+
+// The battle plan a Strategy Center has deployed, from the start of unpacking to the end of packing: 1 bombardment, 2 hold
+// the line, 3 search and destroy. Public: BattlePlanUpdate messages and voices every new plan to all players (user, 21 Dec
+// 2026), so the observation lists each player's, scouted or not.
+int deployedBattlePlan(const Object *o)
+{
+	if (!o->isKindOf(KINDOF_FS_STRATEGY_CENTER) || o->isEffectivelyDead() || o->isDestroyed() || !o->getControllingPlayer()) return 0;
+	static const NameKeyType key = NAMEKEY("BattlePlanUpdate");
+	const BattlePlanUpdate *plan = static_cast<const BattlePlanUpdate *>(o->findUpdateModule(key));
+	return plan ? static_cast<int>(plan->getDisplayedBattlePlan()) : 0;
+}
+
+// Combat bonuses the client draws on any seen unit, as bits: horde decal 1, with nationalism 2, with fanaticism 4
+// (HordeUpdate); propaganda icon 8, subliminal 16 (Drawable::drawEnthusiastic); frenzy tint 32. Nationalism outlasts
+// the horde in the logic but is drawn only within it.
+int drawnMorale(const Object *o)
+{
+	int bits = 0;
+	if (o->testWeaponBonusCondition(WEAPONBONUSCONDITION_HORDE)) {
+		bits |= 1;
+		if (o->testWeaponBonusCondition(WEAPONBONUSCONDITION_NATIONALISM)) {
+			bits |= 2;
+			if (o->testWeaponBonusCondition(WEAPONBONUSCONDITION_FANATICISM)) bits |= 4;
+		}
+	}
+	if (o->testWeaponBonusCondition(WEAPONBONUSCONDITION_ENTHUSIASTIC)) {
+		bits |= 8;
+		if (o->testWeaponBonusCondition(WEAPONBONUSCONDITION_SUBLIMINAL)) bits |= 16;
+	}
+	if (o->testWeaponBonusCondition(WEAPONBONUSCONDITION_FRENZY_ONE) || o->testWeaponBonusCondition(WEAPONBONUSCONDITION_FRENZY_TWO)
+		|| o->testWeaponBonusCondition(WEAPONBONUSCONDITION_FRENZY_THREE)) bits |= 32;
+	return bits;
 }
 
 // An object's modules come from its template, so one object answers for all.
@@ -1430,13 +1476,14 @@ struct DirectSighting {
 	int veterancy, salvageLevel;
 	bool upgradeArt;
 	float drawnConstruction;
+	int addon, morale;
 	int supplyBoxes;
 	EntityArms arms;
 	bool firing, poisoned, burning, capturable;
 	VisibleStatus status;
 	const ThingTemplate *typeTemplate;
 	DirectSighting() : id(0), visible(false), persistent(true), lastSeen(0), owner(-1), health(0), maximumHealth(0),
-		velocityX(0), velocityY(0), facing(0), veterancy(0), salvageLevel(0), upgradeArt(false), drawnConstruction(-1), supplyBoxes(0), firing(false), poisoned(false), burning(false),
+		velocityX(0), velocityY(0), facing(0), veterancy(0), salvageLevel(0), upgradeArt(false), drawnConstruction(-1), addon(0), morale(0), supplyBoxes(0), firing(false), poisoned(false), burning(false),
 		capturable(false), typeTemplate(nullptr) {
 		position.x = position.y = position.z = 0;
 	}
@@ -1504,6 +1551,8 @@ void refreshDirectSighting(DirectSighting &result, Object *object, unsigned fram
 	result.salvageLevel = salvageLevel(object);
 	result.upgradeArt = upgradeArt(object);
 	result.drawnConstruction = drawnConstruction(object);
+	result.addon = drawnAddon(object);
+	result.morale = drawnMorale(object);
 	result.supplyBoxes = supplyBoxes(object);
 	result.arms = entityArms(object, false);
 	result.firing = firingVisibly(object, frame, true);
@@ -1525,7 +1574,7 @@ void writeDirectSighting(DirectOutput &out, DirectCursor &parent, const DirectSi
 {
 	static const char *const sightingFields[] = {"id", "type", "owner", "position", "health", "max_health",
 		"last_seen_frame", "visible", "own", "velocity_x", "velocity_y", "facing", "veterancy", "salvage_level",
-		"upgrade_art", "drawn_construction", "supply_boxes",
+		"upgrade_art", "drawn_construction", "addon", "morale", "supply_boxes",
 		"weapons", "armor", "firing", "poisoned", "burning", "capturable", "disabled_icon", "selling",
 		"ability_targeted", "stealthed", "detected", "ability_target", "firing_at"};
 	DirectCursor fields = out.object(parent, FIELDS(sightingFields));
@@ -1536,6 +1585,8 @@ void writeDirectSighting(DirectOutput &out, DirectCursor &parent, const DirectSi
 	out.put(fields, entity.facing); out.put(fields, entity.veterancy);
 	out.put(fields, entity.salvageLevel); out.put(fields, entity.upgradeArt);
 	out.put(fields, entity.drawnConstruction);
+	out.put(fields, entity.addon);
+	out.put(fields, entity.visible ? entity.morale : 0);  // current, as firing: none on a fog ghost
 	out.put(fields, entity.supplyBoxes);
 	DirectCursor weapons = out.array(fields, WEAPONSLOT_COUNT);
 	for (int s = 0; s < WEAPONSLOT_COUNT; ++s) out.put(weapons, entity.arms.weapons[s]);
@@ -1577,7 +1628,8 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 	const bool hasProducer = producer && producer->getControllingPlayer() == owner;
 	const bool hasBuilder = builder && builder->getControllingPlayer() == owner;
 	const char *names[] = {"id", "type", "owner", "position", "health", "max_health", "last_seen_frame", "visible", "own",
-		"velocity_x", "velocity_y", "facing", "veterancy", "salvage_level", "upgrade_art", "drawn_construction", "supply_boxes", "weapons", "armor",
+		"velocity_x", "velocity_y", "facing", "veterancy", "salvage_level", "upgrade_art", "drawn_construction",
+		"addon", "morale", "supply_boxes", "weapons", "armor",
 		"firing", "poisoned", "burning", "capturable", "disabled_icon", "selling", "ability_targeted", "stealthed",
 		"detected", "ability_target", "firing_at", "weapon_bonus",
 		"task", "radius", "has_weapon", "weapon_cooldown_ticks", "ammo", "clip_size", "ticks_since_damage",
@@ -1585,8 +1637,8 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 		"construction_percent", "ai_state", "production_queue", "buildable_templates", "trainable_templates",
 		"commands", "command_cooldowns", "command_targets", "enter_targets", "container_id", "occupants", "capacity",
 		"upgrades", "can_guard", "repair_targets", "repair_depots", "has_rally", "rally_point", "builder_id", "builder_id"};
-	names[61] = hasProducer ? "producer_id" : "builder_id";
-	const size_t count = 61 + (hasProducer ? 1 : 0) + (hasBuilder ? 1 : 0);
+	names[63] = hasProducer ? "producer_id" : "builder_id";
+	const size_t count = 63 + (hasProducer ? 1 : 0) + (hasBuilder ? 1 : 0);
 	DirectCursor fields = out.writer.object(out.buffer, parent.next(), names, count);
 	out.put(fields, static_cast<unsigned>(object->getID())); out.put(fields, object->getTemplate()->getName().str());
 	out.put(fields, owner ? static_cast<int>(owner->getPlayerIndex()) : -1);
@@ -1598,6 +1650,7 @@ void directEntity(DirectOutput &out, DirectCursor &parent, Object *object, unsig
 	out.put(fields, object->getOrientation()); out.put(fields, static_cast<int>(object->getVeterancyLevel()));
 	out.put(fields, salvageLevel(object)); out.put(fields, upgradeArt(object));
 	out.put(fields, drawnConstruction(object));
+	out.put(fields, drawnAddon(object)); out.put(fields, drawnMorale(object));
 	out.put(fields, supplyBoxes(object));
 	const EntityArms arms = entityArms(object, true);
 	DirectCursor weaponList = out.array(fields, WEAPONSLOT_COUNT);
@@ -1859,6 +1912,19 @@ void directPerception(DirectOutput &out, DirectCursor &root, Player *player, uns
 		fields.finish();
 	}
 	superweapons.finish();
+	static const char *const planFields[] = {"owner", "plan"};
+	std::vector<std::pair<int, int> > deployed;
+	for (Object *center = TheGameLogic->getFirstObject(); center; center = center->getNextObject()) {
+		const int plan = deployedBattlePlan(center);
+		if (plan) deployed.push_back(std::make_pair(static_cast<int>(center->getControllingPlayer()->getPlayerIndex()), plan));
+	}
+	DirectCursor plans = out.array(root, deployed.size());
+	for (size_t p = 0; p < deployed.size(); ++p) {
+		DirectCursor fields = out.object(plans, FIELDS(planFields));
+		out.put(fields, deployed[p].first); out.put(fields, deployed[p].second);
+		fields.finish();
+	}
+	plans.finish();
 	// Special-power launch sounds this player hears.
 	static const char *const cueFields[] = {"power", "owner", "ticks_since", "position"};
 	std::vector<std::pair<const PowerCue *, const Coord3D *> > heard;
@@ -1890,7 +1956,7 @@ void directObservation(Player *player, unsigned frame, DirectBuffer &buffer)
 	out.writer.begin(buffer);
 	static const char *const rootFields[] = {"player", "own_entities", "known_nonowned_entities", "visibility_grid",
 		"observation_policy_version", "last_submission", "last_validation", "template_stats",
-		"effects", "superweapons", "audio_cues"};
+		"effects", "superweapons", "battle_plans", "audio_cues"};
 	DirectCursor root = out.writer.object(buffer, 0, FIELDS(rootFields));
 	const int index = static_cast<int>(player->getPlayerIndex());
 	static const char *const playerFields[] = {"index", "faction", "cash", "power_production", "power_consumption", "radar", "rank",
@@ -1919,7 +1985,7 @@ void directObservation(Player *player, unsigned frame, DirectBuffer &buffer)
 	size_t owned = 0;
 	for (Object *target = TheGameLogic->getFirstObject(); target; target = target->getNextObject()) {
 		if (!retainedEntity(target)) continue;
-		if (!target->isEffectivelyDead() && !target->isDestroyed() && target->getControllingPlayer() == player) ++owned;
+		if (observedAlive(target) && target->getControllingPlayer() == player) ++owned;  // as written: a supply drop's crates too
 		const bool dock = hasDockInterface(target);
 		// canDock also requires a live, owned or visible target.
 		const bool seen = !target->isEffectivelyDead()
