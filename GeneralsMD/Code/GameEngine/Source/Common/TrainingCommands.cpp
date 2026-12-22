@@ -584,10 +584,10 @@ bool resolve(const GameMessage *message, const AIGroup *selection, TrainingJson 
 		Object *target = argumentObject(message, 1);
 		if (group.empty() || !target) return fail(reason, "Enter needs a selection and container");
 		if (!visibleTarget(player, target)) return fail(reason, "Container not currently observable");
-		// The dispatcher sends every selected member; keep only eligible entrants.
+		// The dispatcher sends every selected member; the others ignore the order, so it is the entrants' decision.
 		std::vector<Object *> entrants;
 		for (size_t i = 0; i < group.size(); ++i) if (canEnter(group[i], target)) entrants.push_back(group[i]);
-		if (entrants.size() != group.size()) return fail(reason, "Not every selected unit can enter");
+		if (entrants.empty()) return fail(reason, "No selected unit can enter");
 		action.set("kind", TrainingJson::string("enter"));
 		action.set("units", ids(entrants));
 		action.set("target", idOf(target));
@@ -679,9 +679,12 @@ bool resolve(const GameMessage *message, const AIGroup *selection, TrainingJson 
 	}
 	if (type == GameMessage::MSG_EVACUATE) {
 		if (group.empty()) return fail(reason, "Evacuate needs a selection");
-		for (size_t i = 0; i < group.size(); ++i) if (!canEvacuate(group[i])) return fail(reason, "Selected object cannot evacuate");
+		// The dispatcher sends every selected member; one with nothing to unload ignores it.
+		std::vector<Object *> carriers;
+		for (size_t i = 0; i < group.size(); ++i) if (canEvacuate(group[i])) carriers.push_back(group[i]);
+		if (carriers.empty()) return fail(reason, "No selected object can evacuate");
 		action.set("kind", TrainingJson::string("evacuate"));
-		action.set("units", ids(group));
+		action.set("units", ids(carriers));
 		return true;
 	}
 	// Remaining messages name a command button: find the one pressed.

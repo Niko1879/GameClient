@@ -402,8 +402,16 @@ int drawnAddon(const Object *o)
 {
 	const ContainModuleInterface *contain = o->getContain();
 	const Object *rider = contain ? contain->friend_getRider() : nullptr;
-	if (!rider || !rider->isKindOf(KINDOF_PORTABLE_STRUCTURE)) return 0;
+	if (!rider) return 0;
 	const char *name = rider->getTemplate()->getName().str();
+	// A Combat Bike's rider, drawn on it, decides its weapon (22 Dec 2026): 4 worker, 5 rebel, 6 RPG trooper, 7 Jarmen
+	// Kell, 8 terrorist, 9 hijacker, 10 saboteur.
+	if (contain->isRiderChangeContain()) {
+		static const char *const RIDERS[] = {"Worker", "Rebel", "TunnelDefender", "JarmenKell", "Terrorist", "Hijacker", "Saboteur"};
+		for (int i = 0; i < 7; ++i) if (strstr(name, RIDERS[i])) return 4 + i;
+		return 0;
+	}
+	if (!rider->isKindOf(KINDOF_PORTABLE_STRUCTURE)) return 0;
 	if (!strstr(name, "Overlord") && !strstr(name, "Helix")) return 0;
 	return strstr(name, "GattlingCannon") ? 1 : strstr(name, "PropagandaTower") ? 2 : strstr(name, "BattleBunker") ? 3 : 0;
 }
@@ -1260,27 +1268,36 @@ Json templateCatalog()
 	return catalog;
 }
 
-// The China factions whose players are exported (13 Nov 2026: vanilla, Tank and Nuke; 29 Nov: the Infantry
-// General too, user). Players of any other faction are only observed. Same list and order as the Generals
-// Online exporter; Infantry is last, so replays without one keep their faction string.
-// The factions whose players are exported: one base faction's vanilla side and its three generals, learned through
-// their vanilla twins. China is the default; -trainingBaseFaction USA|GLA picks another for the per-faction models
-// (GameClient 20 Dec 2026). Players of any other faction are only observed. China's Infantry is last, so replays
-// without one keep their faction string.
-static const char *const EXPORTED_FACTION_SETS[3][4] = {
-	{"FactionChina", "FactionChinaTankGeneral", "FactionChinaNukeGeneral", "FactionChinaInfantryGeneral"},
-	{"FactionAmerica", "FactionAmericaAirForceGeneral", "FactionAmericaLaserGeneral", "FactionAmericaSuperWeaponGeneral"},
-	{"FactionGLA", "FactionGLAToxinGeneral", "FactionGLADemolitionGeneral", "FactionGLAStealthGeneral"}};
-static int exportedBase = 0;  // index into EXPORTED_FACTION_SETS
-#define EXPORTED_FACTIONS (EXPORTED_FACTION_SETS[exportedBase])
-static const int EXPORTED_FACTION_COUNT = 4;
+// The factions whose players are exported: every playable side, learned through their vanilla twins. Same list and
+// order as the Generals Online exporter. -trainingPlayers (or a server job's "players") narrows them to lobby slots,
+// so a game's low-rated player is left out (GameClient 22 Dec 2026).
+static const char *const EXPORTED_FACTIONS[] = {
+	"FactionChina", "FactionChinaTankGeneral", "FactionChinaNukeGeneral", "FactionChinaInfantryGeneral",
+	"FactionAmerica", "FactionAmericaAirForceGeneral", "FactionAmericaLaserGeneral", "FactionAmericaSuperWeaponGeneral",
+	"FactionGLA", "FactionGLAToxinGeneral", "FactionGLADemolitionGeneral", "FactionGLAStealthGeneral"};
+static const int EXPORTED_FACTION_COUNT = sizeof(EXPORTED_FACTIONS) / sizeof(EXPORTED_FACTIONS[0]);
+static unsigned exportedSlots = 0;  // bit per lobby slot, 0: all
+
+// The lobby slot a player was created from ("player<slot>"), else -1.
+static int lobbySlot(const Player *p)
+{
+	for (int slot = 0; slot < MAX_SLOTS; ++slot) {
+		AsciiString name;
+		name.format("player%d", slot);
+		if (p->getPlayerNameKey() == TheNameKeyGenerator->nameToKey(name)) return slot;
+	}
+	return -1;
+}
 
 static Bool exportedFaction(Player *p)
 {
 	if (!p || !p->getPlayerTemplate()) return FALSE;
 	const char *name = p->getPlayerTemplate()->getName().str();
 	for (int f = 0; f < EXPORTED_FACTION_COUNT; ++f)
-		if (!strcmp(name, EXPORTED_FACTIONS[f])) return TRUE;
+		if (!strcmp(name, EXPORTED_FACTIONS[f])) {
+			const int slot = exportedSlots ? lobbySlot(p) : 0;
+			return !exportedSlots || (slot >= 0 && ((exportedSlots >> slot) & 1)) ? TRUE : FALSE;
+		}
 	return FALSE;
 }
 
@@ -1296,7 +1313,7 @@ void mapRecord()
 		Bool present = FALSE;
 		for (int i = 0; i < ThePlayerList->getPlayerCount() && !present; ++i) {
 			Player *p = ThePlayerList->getNthPlayer(i);
-			present = p && p->getPlayerTemplate() && !strcmp(p->getPlayerTemplate()->getName().str(), EXPORTED_FACTIONS[f]);
+			present = exportedFaction(p) && !strcmp(p->getPlayerTemplate()->getName().str(), EXPORTED_FACTIONS[f]);
 		}
 		if (present) {
 			if (!factions.empty()) factions += ",";
@@ -1304,6 +1321,15 @@ void mapRecord()
 		}
 	}
 	if (!factions.empty()) pendingHeader.set("controlled_faction", S(factions.c_str()));
+	Json slots = Json::object();
+	for (int n = 0; n < ThePlayerList->getPlayerCount(); ++n) {
+		Player *p = ThePlayerList->getNthPlayer(n);
+		if (!exportedFaction(p) || lobbySlot(p) < 0) continue;
+		char index[16];
+		sprintf(index, "%d", n);
+		slots.set(index, I(lobbySlot(p)));
+	}
+	pendingHeader.set("player_slots", slots);
 	write(pendingHeader, nullptr);
 	pendingHeader = Json();
 	write(mapFeatures(), nullptr);
@@ -2279,12 +2305,14 @@ void TrainingObserveCommand(const GameMessage *message, const AIGroup *selection
 void TrainingExporterConfigure(const char *directory) { outputDirectory = directory; }
 void TrainingExporterSetInterval(Int milliseconds) { intervalMilliseconds = milliseconds; }
 void TrainingExporterSetScheduledQuietCapture(Bool scheduled) { scheduledQuietCapture = scheduled ? true : false; }
-Bool TrainingExporterSetBaseFaction(const char *base)
+Bool TrainingExporterSetPlayers(const char *slots)
 {
-	static const char *const BASES[] = {"China", "USA", "GLA"};
-	for (int i = 0; i < 3; ++i)
-		if (base && !strcmp(base, BASES[i])) { exportedBase = i; return TRUE; }
-	return FALSE;
+	exportedSlots = 0;
+	for (const char *c = slots ? slots : ""; *c; ++c) {
+		if (*c >= '0' && *c < '0' + MAX_SLOTS) exportedSlots |= 1u << (*c - '0');
+		else if (*c != ',') return FALSE;
+	}
+	return exportedSlots != 0;
 }
 Bool TrainingExporterSetGroundCache(const char *directory)
 {
@@ -2340,6 +2368,11 @@ Int TrainingExporterServe()
 		int exitCode = 1;
 		try {
 			outputDirectory = jobString(job, "output");
+			exportedSlots = 0;
+			size_t at = job.find("\"players\"");
+			if (at == std::string::npos) throw std::runtime_error("Replay job lacks its players");
+			for (at = job.find('[', at); at < job.size() && job[at] != ']'; ++at)
+				if (job[at] >= '0' && job[at] < '0' + MAX_SLOTS) exportedSlots |= 1u << (job[at] - '0');
 			if (jobString(job, "logic") != "current") throw std::runtime_error("This engine plays current logic only");
 			// The controller swaps this replay's map into the private profile just before its job. The cache
 			// knows a map by name and size only, so forget custom maps and read the one that is there now.

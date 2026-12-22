@@ -486,11 +486,11 @@ Int parseTrainingQuietCapture(char *args[], int num)
 	return 2;
 }
 
-Int parseTrainingBaseFaction(char *args[], int num)
+Int parseTrainingPlayers(char *args[], int num)
 {
-	if (num < 2 || !TrainingExporterSetBaseFaction(args[1]))
+	if (num < 2 || !TrainingExporterSetPlayers(args[1]))
 	{
-		printf("-trainingBaseFaction requires China, USA or GLA\n");
+		printf("-trainingPlayers requires comma-separated lobby slots\n");
 		exit(1);
 	}
 	return 2;
@@ -1277,7 +1277,7 @@ static CommandLineParam paramsForStartup[] =
 	{ "-trainingFormat", parseTrainingFormat },
 	{ "-trainingPlacement", parseTrainingPlacement },
 	{ "-trainingQuietCapture", parseTrainingQuietCapture },
-	{ "-trainingBaseFaction", parseTrainingBaseFaction },
+	{ "-trainingPlayers", parseTrainingPlayers },
 	{ "-trainingGroundCache", parseTrainingGroundCache },
 #endif
 
