@@ -66,6 +66,14 @@ class CommandActionTests(unittest.TestCase):
         self.config, self.obs, self.terrain = fixture_commands()
         self.policy = NeuralPolicy(self.config, 5)
 
+    def test_a_group_order_keeps_the_members_able_to_follow_it(self):
+        # A building (or a captured prop) selected with units ignores the order; alone, it gives no decision.
+        encoded, action = self.encode(), {'kind': 'move', 'position': [400.0, 300.0, 0]}
+        together = self.policy.target(encoded, [{**action, 'units': [10, 11, 50]}])
+        self.assertEqual(together['selection'], self.policy.target(encoded, [{**action, 'units': [10, 11]}])['selection'])
+        with self.assertRaises(ValueError):
+            self.policy.target(encoded, [{**action, 'units': [50]}])
+
     def encode(self, obs=None):
         return self.policy.encoder.encode(self.obs if obs is None else obs, self.terrain, 6)
 
@@ -113,10 +121,9 @@ class CommandActionTests(unittest.TestCase):
                        {'kind': 'get_repaired', 'units': [10], 'target': 20}):
             with self.assertRaises(Unrepresentable, msg=str(action)):
                 self.policy.target(encoded, [action])
-        # Science purchases are automated in live play (re-export fix 2): not a policy action.
-        self.assertNotIn('science', KINDS)
+        # A science that is not purchasable now.
         with self.assertRaises(Unrepresentable):
-            self.policy.target(encoded, [{'kind': 'science', 'science': 'SCIENCE_Frenzy1'}])
+            self.policy.target(encoded, [{'kind': 'science', 'science': 'SCIENCE_Unknown'}])
 
     def test_group_ability_needs_a_command_shared_by_every_member(self):
         encoded = self.encode()
@@ -188,11 +195,12 @@ class CommandActionTests(unittest.TestCase):
         # The deprecated area selection is a logic no-op: it must not cost the command sent with it.
         alone = ReplayActionAdapter({}).decode(sample(command('MSG_AREA_SELECTION_DEPRECATED', 1, 2)))
         self.assertEqual((alone['actions'], alone['unsupported'], alone['imitation_loss_mask']), ([], [], False))
-        # Science purchases are automated in live play: a human purchase is not a demonstration.
+        # A human's science purchase is a demonstration (user, 22 Dec 2026).
         purchase = command('MSG_PURCHASE_SCIENCE', 12)
         purchase['command_result'] = {'resolved': True, 'action': {'kind': 'science', 'science': 'SCIENCE_Frenzy1'}}
         bought = ReplayActionAdapter({}).decode(sample(purchase))
-        self.assertEqual((bought['actions'], bought['unsupported'], bought['imitation_loss_mask']), ([], [], False))
+        self.assertEqual((bought['actions'], bought['unsupported'], bought['imitation_loss_mask']),
+                         ([purchase['command_result']['action']], [], True))
         mixed = ReplayActionAdapter({}).decode(sample(command('MSG_AREA_SELECTION_DEPRECATED', 1, 2), disarm))
         self.assertEqual((mixed['actions'], mixed['unsupported']), ([disarm['command_result']['action']], []))
         self.assertTrue(mixed['imitation_loss_mask'])

@@ -15,14 +15,16 @@ import time
 import traceback
 from types import SimpleNamespace
 
+import export_players
+
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT/'.cache/replay-converter'
 CATALOG = ROOT/'replays/catalog/replay-catalog.sqlite3'
 POLICY = ROOT/'replay-runtime/policy.json'
-# 21 Dec 2026, GameClient ai 116310f54-era build (exporter at 664b737af): crates, salvage level, upgrade art, enemies
-# see GLA fakes as real, start positions, static ground distances, -trainingBaseFaction. Replaces 2a017992 (7 Dec).
-ENGINE = ROOT/'replay-runtime/game/engine-3dba9c7d370d0000.exe'
-ENGINE_SHA = '3dba9c7d370d00001e66e013bf5a59f8d934923c74a6d4c0ffa06bd678c378c9'
+# 22 Dec 2026, profile-optimised: every playable side in one pass, narrowed by lobby slot (-trainingPlayers, the server
+# job's players). Replaces 3dba9c7d, which exported one base faction; 59 replays, 18 of them CRC divergers, play the same.
+ENGINE = ROOT/'replay-runtime/game/engine-caea99b6532b39ac.exe'
+ENGINE_SHA = 'caea99b6532b39acc8a275e8f1c17e29d8d4174ff3c8ed0461a01896fc1e7270'
 ENGINE_HAS_REPLAY_SERVER = True
 DATA = ROOT/'training-data'
 RAW = ROOT/'replays/vanilla-china'
@@ -128,7 +130,8 @@ def contract():
     # Resource controls are intentionally absent: resizing does not change data.
     identity=dict(engine_sha256=ENGINE_SHA,feature_key=feature_identity(NeuralPolicy(config,parameters=False)),
                   policy_sha256=file_sha256(POLICY),rules=rules,storage='binary',interval_ms=100,
-                  quiet_capture='scheduled',replay_logic=REPLAY_LOGIC)
+                  quiet_capture='scheduled',replay_logic=REPLAY_LOGIC,min_player_rating=export_players.MIN_RATING,
+                  min_player_estimate=export_players.MIN_ESTIMATE)
     identity['pipeline']=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
     # Editing learner, evaluation or tooling sources never interrupts conversion.
     identity['source_pins']={name:file_sha256(Path(__file__).with_name(name)) for name in source_closure()}
@@ -172,7 +175,9 @@ def recover(db,pipeline):
 # 29 Nov 2026: replays/strata-1500 holds API-listed 1500+ matches the crawler never collected (mostly Infantry
 # General games without vanilla China), fetched by match ID with scripts/strata_fetch.py; IDs never overlap.
 ARCHIVES=((RAW/'harvest.sqlite3',''),(RAW.parent/'china-generals'/'harvest.sqlite3','../china-generals/'),
-          (RAW.parent/'strata-1500'/'harvest.sqlite3','../strata-1500/'))
+          (RAW.parent/'strata-1500'/'harvest.sqlite3','../strata-1500/'),
+          # 21 Dec 2026: 1500+ USA/GLA matches without a China player (scripts/strata_fetch.py).
+          (RAW.parent/'strata-usa-gla'/'harvest.sqlite3','../strata-usa-gla/'))
 
 
 def refresh_collection(db,archive=None,prefix=''):
@@ -250,6 +255,13 @@ def inventory(db,identity,reserve=None):
         sql+=' AND match_key IN ('+','.join('?' for _ in identity['only_match_keys'])+')'
         params=identity['only_match_keys']
     rows=db.execute(sql+' ORDER BY raw_sha256,match_key',params).fetchall()
+    # Players rated 1500+ or estimated at 1400+ only (export_players); listings are read for unqueued games alone.
+    unseen=[r['match_key'] for r in rows if r['raw_sha256'] not in existing]
+    listings={}
+    for offset in range(0,len(unseen),500):
+        keys=unseen[offset:offset+500]
+        listings.update(db.execute('SELECT match_key,listing_json FROM replay WHERE match_key IN ('+','.join('?'*len(keys))+')',keys).fetchall())
+    qualify=export_players.qualifying(listings)
     added=0
     for sha,group in groupby(rows,key=lambda r:r['raw_sha256']):
         aliases=list(group)
@@ -269,6 +281,7 @@ def inventory(db,identity,reserve=None):
         elif split=='test':status,message='heldout','Protected test recording'
         elif release_exclusion(source.parent.name):
             status,message='excluded',release_exclusion(source.parent.name)
+        elif not qualify[row['match_key']][1]:status,message='excluded',export_players.NONE_QUALIFY
         elif sha in converted:status,message='done','Existing shard: '+converted[sha]
         elif sha in failed:status,message='rejected',known_failure(sha)
         else:status,message='pending',None
@@ -433,6 +446,8 @@ def convert(job,identity,settings,runtime,profile,catalog,progress,session=None,
             return dict(status='rejected',stage='rejected',message='Replay header flags a desync',
                 failure=dict(stage='header',reason='desync',
                     evidence=dict(desync=header['desync'],player_disconnections=header['player_disconnections'])))
+        slots=export_players.slots(job['match_key'],header)
+        if not slots:return dict(status='excluded',stage='excluded',message=export_players.NONE_QUALIFY)
         sidecar=source.with_suffix('.json')
         metadata=json.loads(sidecar.read_text(encoding='utf-8-sig')) if sidecar.exists() else {}
         row=dict(replay=str(source),header=header,metadata=metadata)
@@ -457,7 +472,7 @@ def convert(job,identity,settings,runtime,profile,catalog,progress,session=None,
                     user_data=profile,data_pack=pack,interval_ms=100,timeout=settings['timeout_seconds'],
                     ticks_per_second=backend['ticks_per_second'],storage='binary',placement_mode='fast',
                     audit_level=settings['audit_level'],quiet_capture=backend['quiet_capture'],capture_policy=POLICY,
-                    replay_logic=logic,
+                    replay_logic=logic,player_slots=slots,
                     # 062026 loads particle templates at engine start: a reused session can't switch to it.
                     engine_session=None if logic=='062026' else session))
             except ExportPlaybackError as error:

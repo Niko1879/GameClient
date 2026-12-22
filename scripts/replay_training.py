@@ -19,19 +19,12 @@ OBSERVATION_VERSION = 13
 # status and links (ids, 0 = none).
 CURRENT_FIELDS = ('firing', 'poisoned', 'burning', 'capturable', 'disabled_icon', 'selling', 'ability_targeted', 'stealthed',
                   'detected', 'ability_target', 'firing_at')
-# Factions whose players are exported and learned from, per base faction: the engine's EXPORTED_FACTION_SETS and
-# generals_identity.PLAYER_FACTIONS (this module stays stdlib-only). One base per export (-trainingBaseFaction).
-FACTION_SETS = {
-    'China': {"FactionChina", "FactionChinaTankGeneral", "FactionChinaInfantryGeneral", "FactionChinaNukeGeneral"},
-    'USA': {"FactionAmerica", "FactionAmericaAirForceGeneral", "FactionAmericaLaserGeneral",
-            "FactionAmericaSuperWeaponGeneral"},
-    'GLA': {"FactionGLA", "FactionGLAToxinGeneral", "FactionGLADemolitionGeneral", "FactionGLAStealthGeneral"}}
-CHINA_FACTIONS = FACTION_SETS['China']
-
-
-def base_of(factions):
-    """The base faction whose set holds every one of `factions`, else None."""
-    return next((base for base, members in FACTION_SETS.items() if factions and set(factions) <= members), None)
+# Factions whose players are exported, every playable side: the engine's EXPORTED_FACTIONS and
+# generals_identity.PLAYER_FACTIONS (this module stays stdlib-only).
+EXPORTED_FACTIONS = {
+    "FactionChina", "FactionChinaTankGeneral", "FactionChinaInfantryGeneral", "FactionChinaNukeGeneral",
+    "FactionAmerica", "FactionAmericaAirForceGeneral", "FactionAmericaLaserGeneral", "FactionAmericaSuperWeaponGeneral",
+    "FactionGLA", "FactionGLAToxinGeneral", "FactionGLADemolitionGeneral", "FactionGLAStealthGeneral"}
 
 
 def _finite_float(token):
@@ -132,10 +125,7 @@ def audit(path, *, level='integrity', command_counter=None, record_consumer=None
             require(header is None and samples == 0 and terrain is None, "Duplicate/misordered header")
             require(record["schema_version"] == 1, "Unsupported schema")
             # any_faction: an all-players export (critic_export.py) observes every side.
-            # One base faction's players (the export's -trainingBaseFaction); the dataset checks it is the model's.
-            base = base_of(record["controlled_faction"].split(","))
-            require(any_faction or base is not None, "Wrong training faction")
-            exported = FACTION_SETS.get(base, set())
+            require(any_faction or set(record["controlled_faction"].split(",")) <= EXPORTED_FACTIONS, "Wrong training faction")
             require(record["ticks_per_second"] > 0, "Invalid tick rate")
             policy = record.get('observation_policy', {})
             require(policy.get('version') == OBSERVATION_VERSION, 'Unsupported observation version')
@@ -193,7 +183,7 @@ def audit(path, *, level='integrity', command_counter=None, record_consumer=None
             require(light or observation.get('observation_policy_version') == OBSERVATION_VERSION,
                     'Observation version mismatch')
             require(light or observation["player"]["index"] == player, "Player identity mismatch")
-            require(light or any_faction or observation["player"]["faction"] in exported, "Sample outside the base faction")
+            require(light or any_faction or observation["player"]["faction"] in EXPORTED_FACTIONS, "Sample outside the playable factions")
             require(light or len(observation["visibility_grid"]) == terrain["grid_size"] ** 2, "Bad visibility shape")
             require(light or set(observation["visibility_grid"]) <= {0, 1, 2}, "Invalid visibility status")
             if full:
@@ -256,8 +246,6 @@ def audit(path, *, level='integrity', command_counter=None, record_consumer=None
     result['placement_mode'] = header['placement_mode']
     result['quiet_capture'] = header['quiet_capture']
     result['audit_level'] = level
-    if not any_faction:
-        result['base_faction'] = base_of(header['controlled_faction'].split(','))
     return result
 
 
@@ -436,11 +424,9 @@ def export(args):
     # all_players: every playable side's own observations, not only China's (the critic export, critic_export.py).
     if getattr(args, 'all_players', False):
         options.append('-trainingAllPlayers')
-    # base_faction: whose players are exported (engine -trainingBaseFaction China|USA|GLA; absent: China, as before).
-    base = getattr(args, 'base_faction', None)
-    if base is not None:
-        require(base in ('China', 'USA', 'GLA'), 'Base faction must be China, USA or GLA')
-        options.extend(['-trainingBaseFaction', base])
+    # player_slots: the lobby slots whose players are exported (engine -trainingPlayers; None: every player).
+    slots = getattr(args, 'player_slots', None)
+    require(slots is None or (slots and all(type(s) is int and 0 <= s < 8 for s in slots)), 'Invalid player slots')
     # An earlier release's game logic, for replays it recorded (engine Common/ReplayLogic.h).
     logic = getattr(args, 'replay_logic', 'current')
     require(logic in ('current', '081326', '062026'), 'Unknown replay logic')
@@ -464,6 +450,8 @@ def export(args):
         command = [str(exe), "-headless", "-replay", replay_arg, "-exportTraining", str(destination), *options]
         if logic != 'current':
             command.extend(['-replayLogic', logic])
+        if slots is not None:
+            command.extend(['-trainingPlayers', ','.join(map(str, slots))])
     else:
         # Everything fixed at engine startup; the rest travels with each job.
         command = [str(exe), "-headless", "-replayServer", *options]
@@ -480,7 +468,8 @@ def export(args):
                 returncode = run_engine(command, cwd=exe.parent, log_path=log_path, timeout=args.timeout,
                                         creationflags=creationflags, controller=controller)
             else:
-                returncode, earlier = session.run(command, dict(replay=replay_arg, output=str(destination), logic=logic),
+                returncode, earlier = session.run(command, dict(replay=replay_arg, output=str(destination), logic=logic,
+                                                                players=slots or []),
                                                   cwd=exe.parent, log_path=log_path, timeout=args.timeout,
                                                   creationflags=creationflags, controller=controller)
         except subprocess.TimeoutExpired as error:
@@ -671,7 +660,7 @@ def main():
     exp.add_argument("--output", default="training-data/vanilla-china")
     exp.add_argument("--data-pack", help="Historical BIG package to mount instead of the installed community patch")
     exp.add_argument("--interval-ms", type=int, default=100)
-    exp.add_argument('--base-faction', choices=('China', 'USA', 'GLA'), help='Whose players are exported (default China)')
+    exp.add_argument('--player-slots', type=int, nargs='+', help='Lobby slots whose players are exported (default: all)')
     exp.add_argument('--placement-mode', choices=('fast','full_mask'), default='fast')
     exp.add_argument("--timeout", type=int, default=180)
     exp.add_argument('--storage', choices=('binary', 'jsonl'), default='binary',

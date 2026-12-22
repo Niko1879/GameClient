@@ -26,7 +26,6 @@ from audit_replay_commands import binary_commands, message_names
 from binary_replay import stream_records
 from engine_runtime import disable_power_throttling
 from replay_actions import ReplayActionAdapter
-from replay_events import outside_production_scope
 
 IGNORED = {'MSG_BEGIN_NETWORK_MESSAGES', 'MSG_LOGIC_CRC', 'MSG_SET_REPLAY_CAMERA'}
 ROWS_READY = 'GAIX {"event":"rows"}\n'
@@ -126,7 +125,6 @@ class CaptureController:
         self.file = GrowingFile(Path(str(trajectory)+'.part'), self.finished)
         self.header = None
         self.adapters, self.last_frame = {}, {}
-        self.ended = set()  # Players whose training episode ended early (production scope).
         self.cadence, self.error = None, None
         self.dispatched = 0  # bytes whose records have been read
         self.ready, self.asking = threading.Condition(), False
@@ -164,15 +162,11 @@ class CaptureController:
         if record.get('light') and (commanded or frame % self.cadence):
             raise ValueError('Light sample outside a quiet cadence frame')
         self.last_frame[player] = frame
-        if player in self.ended:
-            return
         if player not in self.adapters:
             self.adapters[player] = ReplayActionAdapter(self.header['template_catalog'])
         row = self.adapters[player].decode(record)
         if row['actions']:
             row['observation'] = record['observation']
-            if any(outside_production_scope(self.config, row, action) for action in row['actions']):
-                self.ended.add(player)
 
     def quiet(self, player, frame):
         return frame % self.cadence == 0 and frame not in self.commands.get(player, ())

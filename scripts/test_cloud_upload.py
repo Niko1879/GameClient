@@ -24,7 +24,7 @@ class CloudUploadTests(unittest.TestCase):
             bundle, source = self.bundle(Path(temporary))
             self.assertEqual(cloud_upload.shard_source(bundle), source)
             manifest, *shards = cloud_upload.parts(bundle, 2)
-            self.assertEqual(manifest, ['bundle.json', 'train.sh', 'code/train_events.py', 'replay-runtime/science-orders.json', 'data/dataset.json'])
+            self.assertEqual(manifest, ['bundle.json', 'train.sh', 'code/train_events.py', 'data/dataset.json'])
             self.assertEqual(shards, [['a.zip', 'b.zip'], ['c.zip']])
             self.assertTrue(all((source/name).is_file() for part in shards for name in part))
             self.assertFalse(any((bundle/'data'/name).exists() for part in shards for name in part))

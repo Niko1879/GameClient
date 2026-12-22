@@ -43,15 +43,16 @@ def load_replays(paths, *, use_metadata_cache=True):
         for key, values in metadata['menus'].items():
             menus.setdefault(key, set()).update(values)
         rate = header['ticks_per_second']
-        from replay_training import base_of
-        base = base_of(header['controlled_faction'].split(','))
-        if rate not in (30, 60) or base is None:
-            raise ValueError("Expected one base faction's (vanilla or general) 30 or 60 Hz export")
+        from replay_training import EXPORTED_FACTIONS
+        if rate not in (30, 60) or not set(header['controlled_faction'].split(',')) <= EXPORTED_FACTIONS:
+            raise ValueError('Expected a 30 or 60 Hz export of playable factions')
         types.update(header['template_catalog'].values())
         for player, length in dict(metadata['players']).items():
             games.append({'path': str(Path(path).resolve()), 'player': player, 'map': terrain,
                           'rows': ReplayRows(path, player, length, rate, validated=True),
-                          'source_ticks_per_second': rate, 'base_faction': base,
+                          'source_ticks_per_second': rate,
+                          # The lobby slot: ratings and results are keyed by it, not by the engine's player index.
+                          'slot': header.get('player_slots', {}).get(str(player)),
                           # The original recording's hash (provenance).
                           'replay_sha256': manifest['replay_sha256'] if manifest is not None else None})
         source = {'path': str(Path(path).resolve()), 'sha256': _digest(path), 'audit': summary,

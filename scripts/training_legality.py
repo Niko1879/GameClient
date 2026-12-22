@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from generals_policy import COMMAND_KINDS, command_target, selection_limit
+from generals_policy import COMMAND_KINDS, UNITLESS_KINDS, command_target, selection_limit
 from generals_identity import production_twin
 
 
@@ -19,7 +19,7 @@ def build_legality(policy, encoded, teacher, key):
               # such objects); preparation still has the full observation, so the exact mask is frozen here.
               'action': policy.live_mask(encoded)}
     kind = teacher['kind']
-    if kind == 'wait':
+    if kind in UNITLESS_KINDS:
         return result
     obj = int(policy.actions[policy.action_choice(teacher)][1])
     # As in live play: the units that can perform this kind with this object now.

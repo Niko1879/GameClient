@@ -11,21 +11,6 @@ from __future__ import annotations
 from itertools import chain
 
 from generals_policy import KINDS, Unrepresentable, initial_home
-from generals_identity import in_production_scope, production_twin
-
-
-def outside_production_scope(config, row, action):
-    if config.get('production_scope') is None or action['kind'] not in ('build', 'train'):
-        return False
-    template = action.get('template')
-    if not isinstance(template, str):
-        return False
-    if not in_production_scope(config, production_twin(config, template)):
-        return True
-    actor = action.get('builder', action.get('producer'))
-    entity = next((e for e in row.get('observation', {}).get('own_entities', ()) if e['id'] == actor), None)
-    # Missing actors retain the existing structural-rejection path.
-    return entity is not None and not in_production_scope(config, production_twin(config, entity['type']))
 
 
 def decisions(rows, config, counts, validate=None):
@@ -65,15 +50,6 @@ def decisions(rows, config, counts, validate=None):
             counts['raw_kind:'+action['kind']] += 1
         if ui_only:
             counts['ui_only_messages'] += 1
-        foreign = [action for action in actions if outside_production_scope(config, row, action)] if actions else ()
-        if foreign:
-            counts['excluded:production_scope'] += 1
-            for action in foreign:
-                counts['excluded:production_scope:'+action['kind']] += 1
-            counts['truncated:production_scope'] += 1
-            # write_shard records this per player, rather than summing frames.
-            counts['production_scope_cutoff_frame'] = frame
-            return
         if gameplay:
             if row['unsupported'] or not eligible:
                 exclude('unsupported', actions)

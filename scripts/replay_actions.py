@@ -36,11 +36,6 @@ class ReplayActionAdapter:
         for raw in sample['actions']:
             name = raw['name']
             values = [argument['value'] for argument in raw['arguments']]
-            if name == 'MSG_PURCHASE_SCIENCE':
-                # Science purchases are automated in live play (scripted matchup presets,
-                # re-export fix 2, user 11 Nov 2026): a human purchase is neither a decision
-                # nor unsupported. The bought science still reaches the model as an input.
-                continue
             if 'command_result' in raw:
                 # Upgrades, abilities, garrison and promotions: the engine resolved
                 # the pressed button against the real selection at dispatch.

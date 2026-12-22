@@ -38,6 +38,7 @@ import time
 for variable in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
     os.environ[variable] = '1'
 
+import export_players
 import replay_conversion as rc
 from random_sides import RETAIL_RELEASES
 
@@ -65,8 +66,9 @@ RETAIL = rc.ROOT/'replay-runtime/retail-104'
 RETAIL_ENGINE = RETAIL/'game/generalszh.exe'
 # VC6 build of TheSuperHackers branch ai at bde9e3263, the GeneralsAI exporter port as GameClient f6a2b6c62
 # (22 Dec 2026): observation v13 plus crates, salvage level, add-ons, combat bonuses, battle plans, drawn
-# construction and fogged neutrals; -replayServer and the main engine's speed work.
-RETAIL_ENGINE_SHA = '4670045b0141e152858ba5e0de7896e4247e6ceacea6338a9ec9c7976dbeda27'
+# construction and fogged neutrals; -replayServer and the main engine's speed work. Then every playable side in one
+# pass, narrowed by lobby slot (22 Dec 2026).
+RETAIL_ENGINE_SHA = '125ad1fb115b181311a1142e49913495cb277435e10ede47e279a0f9098c1fe7'
 MAPS = RETAIL/'maps'
 # Generals Online's handshake: retail shards train a policy deployed on that engine.
 DEPLOYMENT_CATALOG = rc.ROOT/'replay-runtime/action-catalog.json'
@@ -182,7 +184,8 @@ def contract():
                     engine_path=RETAIL_ENGINE.relative_to(rc.ROOT).as_posix(),
                     feature_key=feature_identity(NeuralPolicy(config, parameters=False)),
                     policy_sha256=file_sha256(rc.POLICY), deployment_catalog_sha256=file_sha256(DEPLOYMENT_CATALOG),
-                    rules={}, storage='binary', interval_ms=100, quiet_capture='scheduled', ticks_per_second=30)
+                    rules={}, storage='binary', interval_ms=100, quiet_capture='scheduled', ticks_per_second=30,
+                    min_player_rating=export_players.MIN_RATING, min_player_estimate=export_players.MIN_ESTIMATE)
     identity['pipeline'] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     identity['source_pins'] = {name: file_sha256(Path(__file__).with_name(name))
                                for name in rc.source_closure('retail_conversion.py')}
@@ -237,6 +240,9 @@ def inventory(db, identity):
         if header['exe_crc'] not in RETAIL_RELEASES and sha not in known:
             go.setdefault(header['exe_crc'], {})[match_identity(header)] = sha
     duplicates = set()
+    keys_of = {sha: match_key(header, replay_path=None if header['exe_crc'] in RETAIL_RELEASES else path)
+               for path, sha, header in rows if sha not in known}
+    qualify = export_players.qualifying(dict.fromkeys(keys_of.values()))
     for release, keys in go.items():
         if (rc.RAW/release).is_dir():
             duplicates |= {keys[k] for k in collected_matches(release, set(keys))}
@@ -265,6 +271,8 @@ def inventory(db, identity):
                 pipeline, status, message = retail, 'duplicate', 'Match already collected from Generals Online'
         else:
             pipeline, status, message = retail, 'excluded', 'Unknown release '+release
+        if status == 'pending' and not qualify[key][1]:
+            status, message = 'excluded', export_players.NONE_QUALIFY
         if status == 'pending' and sha in failed:
             status, message = 'rejected', 'Known %s failure: %s' % failed[sha]
         db.execute('''INSERT OR IGNORE INTO conversion_job

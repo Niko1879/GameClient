@@ -8,7 +8,7 @@ from pathlib import Path
 from shutil import copy2
 
 from engine_runtime import PROFILE_ENV, isolation_profile
-from event_policy import LOOK_TICKS, science_buyer
+from event_policy import LOOK_TICKS
 from generals_env import GeneralsEnv, run_episode
 from generals_policy import PLAY_APM, PLAY_RATING
 from prepared_io import _digest, _write_json
@@ -78,9 +78,8 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
             check_live_rules(env.metadata, deployment)
         else:
             check_live_provenance(env.metadata, engine_sha256, deployment)
-        science = science_buyer
         policy.constant_pace, policy.pace_bias = args.constant_pace, args.pace_bias
-        actors = [actor_class(policy)(policy, args.seed, deterministic=args.deterministic, science=science(args.faction))]
+        actors = [actor_class(policy)(policy, args.seed, deterministic=args.deterministic)]
         actors[0].configure_ratings(*rating_view(args.rating, args.opponent_rating, args.rating_view))
         configure_timing(actors[0], args.apm, args.look_ms)
         if args.opponent_kind == 'policy':
@@ -88,8 +87,7 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                          args.opponent_rating_input if args.opponent else args.rating_input,
                          getattr(args, 'opponent_inference_server', None) or getattr(args, 'inference_server', None))
             other.constant_pace, other.pace_bias = args.opponent_constant_pace, args.opponent_pace_bias
-            actors.append(actor_class(other)(other, args.seed+1, deterministic=args.deterministic,
-                                             science=science(args.opponent_policy_faction)))
+            actors.append(actor_class(other)(other, args.seed+1, deterministic=args.deterministic))
             actors[1].configure_ratings(*rating_view(args.opponent_rating, args.rating, args.rating_view))
             configure_timing(actors[1], args.opponent_apm, args.look_ms)
             if args.learning_side == 1:
@@ -217,7 +215,7 @@ def make_parser():
     parser.add_argument('--learning-side', type=int, choices=(0, 1), default=0)
     from generals_identity import CHINA_PLAYER_FACTIONS as chinas
     parser.add_argument('--faction', choices=chinas, default='FactionChina',
-                        help='China general of the checkpoint side (Tank/Infantry/Nuke buy no sciences)')
+                        help='China general of the checkpoint side')
     parser.add_argument('--opponent-policy-faction', choices=chinas, default='FactionChina',
                         help='China general of the --opponent side in policy games')
     parser.add_argument('--seed', type=int, default=123)

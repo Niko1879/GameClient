@@ -59,8 +59,6 @@ class CriticTests(unittest.TestCase):
         upgrades, sciences = len(model.widened['upgrades']), len(model.widened['sciences'])
         self.assertEqual(flags[upgrades+model.widened['sciences'].index('SCIENCE_MOAB')], 1)
         self.assertEqual(len(flags), upgrades+2*sciences)
-        with self.assertRaises(ValueError):
-            policy.encoder.encode(american, self.terrain, 600)  # The policy itself stays China-only.
 
     def test_head_is_antisymmetric(self):
         policy = NeuralPolicy(copy.deepcopy(self.config), seed=4)

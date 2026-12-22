@@ -118,21 +118,8 @@ def any_faction_encoder(config):
     """generals_policy.Encoder over the widened config, accepting every faction (the critic reads both sides)."""
     import generals_policy
     encoder = generals_policy.Encoder(config)
-    encoder.encode = _any_faction(encoder.encode)
+    encoder.factions = frozenset(PLAYER_FACTIONS)
     return encoder
-
-
-def _any_faction(encode):
-    import generals_policy
-    every = frozenset(PLAYER_FACTIONS)
-    def wrapper(observation, terrain, frame, **options):
-        saved = generals_policy.CHINA_FACTIONS
-        generals_policy.CHINA_FACTIONS = every
-        try:
-            return encode(observation, terrain, frame, **options)
-        finally:
-            generals_policy.CHINA_FACTIONS = saved
-    return wrapper
 
 
 def build_critic(checkpoint, *, device='cpu', dtype=None, parameters=True):

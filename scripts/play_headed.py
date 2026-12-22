@@ -17,7 +17,7 @@ from datetime import datetime
 
 from engine_runtime import PROFILE_ENV, disable_power_throttling, isolation_profile
 from evaluate_events import evaluate, make_parser
-from event_policy import DECISION_LOG_ENV, LOOK_TICKS, science_buyer
+from event_policy import DECISION_LOG_ENV, LOOK_TICKS
 from event_schedule import step_ticks
 from generals_env import EngineClosed, placement_options
 from generals_policy import OBSERVATION_VERSION
@@ -147,8 +147,6 @@ def skirmish_worker(checkpoint, rating, device, apm, look_ms, pace_bias=0.):
         player, = state['controlled_players']
         if terrain is None:
             terrain = state['map']
-            # The lobby's China general for this slot (China, Tank or Nuke General).
-            actor.science = science_buyer(state['observations'][str(player)]['player']['faction'])
             actor.configure_enemy(state['setup']['opponent_faction'])
             actor.policy.warm_up(actor, state['observations'][str(player)], terrain, state['frame'])
         actor.feedback(state['action_feedback'])

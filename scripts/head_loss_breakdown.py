@@ -67,7 +67,7 @@ def evaluate(args):
             model, name = learner.model, Path(checkpoint).parent.name+'/'+Path(checkpoint).stem
             config = policy.config
             actions = [KINDS[k]+('' if o < 0 else ' '+(config['templates'][o] if KINDS[k] in ('build', 'train')
-                                                      else config['commands'][o])) for k, o in policy.actions]
+                                                      else config['sciences'][o] if KINDS[k] == 'science' else config['commands'][o])) for k, o in policy.actions]
             started, total, pending = time.time(), 0, []
 
             def flush(rows):

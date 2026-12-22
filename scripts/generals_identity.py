@@ -63,87 +63,123 @@ def template_identity(name):
     return FAMILY_OVERRIDES.get(name, family), base, general
 
 
+# One production vocabulary for every policy (user, 22 Dec 2026): each base faction's vanilla choices, because a
+# player can use everything a captured building or stolen dozer offers. Bosses and other scripted sides stay out.
+SCOPE = 'every_faction'
+BASES = BASE_FACTIONS[1:]
+
+
 @lru_cache(maxsize=None)
-def _vanilla_china(name):
+def _vanilla(name):
     # Base faction and general depend only on the constant prefix table.
-    return template_identity(name)[1:] == ('China', 'vanilla')
+    return name in OWN_CHOICES or template_identity(name)[2] == 'vanilla'
 
 
 # Four-faction China (user, 14 Nov 2026; Infantry General added 29 Nov): Tank, Infantry and Nuke generals'
 # production is learned and played as its vanilla twin, so the output vocabulary stays vanilla China's. The general
 # stays visible through entity types and the player identity. Each general's unique unit maps to the vanilla unit it
 # replaces: the Emperor is the Overlord, the Infantry General's Minigunner its Red Guard.
-TWIN_PREFIXES = ('Tank_', 'Infa_', 'Nuke_')
 TWIN_OVERRIDES = {'Tank_ChinaTankEmperor': 'ChinaTankOverlord',
-                  'Infa_ChinaInfantryMiniGunner': 'ChinaInfantryRedguard'}
-# The China player factions a policy plays (vanilla and the three generals).
-CHINA_PLAYER_FACTIONS = ('FactionChina', 'FactionChinaTankGeneral', 'FactionChinaInfantryGeneral',
-                         'FactionChinaNukeGeneral')
+                  'Infa_ChinaInfantryMiniGunner': 'ChinaInfantryRedguard',
+                  # A script-only button of the Stealth General's Arms Dealer, after their real bike's.
+                  'GLAVehicleCombatBikeTerrorist': 'GLAVehicleCombatBike'}
+
+# Production with no vanilla counterpart, a choice of its own: the Air Force General trains the plain Chinook (AFG_)
+# and the armed Combat Chinook at the same Supply Center.
+OWN_CHOICES = frozenset({'AirF_AmericaVehicleChinook'})
+
+
+def base_players(base):
+    """The player factions a base faction's policy plays: vanilla and its three generals."""
+    return tuple(name for name, (owner, _) in PLAYER_FACTIONS.items() if owner == base)
+
+
+def policy_factions(config):
+    """The player factions a policy plays: its 'base_faction' entry's (model-only), every one without it."""
+    base = config.get('base_faction')
+    return tuple(PLAYER_FACTIONS) if base is None else base_players(base)
 
 
 @lru_cache(maxsize=None)
 def _twin(name):
+    if name in OWN_CHOICES:
+        return name
     twin = TWIN_OVERRIDES.get(name)
     if twin is None:
-        prefix = next((p for p in TWIN_PREFIXES if name.startswith(p)), None)
+        prefix = next((p for p in PREFIXES if name.startswith(p)), None)
         if prefix is None:
             return name
         twin = name[len(prefix):]
-    return twin if _vanilla_china(twin) else name
+    return twin if _vanilla(twin) else name
 
 
 def production_twin(config, name):
-    """The vanilla China template a Tank/Nuke production template is learned as (identity otherwise)."""
-    if config.get('production_scope') != 'vanilla_china' or not isinstance(name, str):
+    """The vanilla template a general's production template is learned as (identity otherwise)."""
+    if config.get('production_scope') is None or not isinstance(name, str):
         return name
     return _twin(name)
 
 
 def in_production_scope(config, name):
-    """Production scope is independent of ownership and observable object types."""
+    """Whether a (twinned) template belongs to a playable side, whoever owns or observes it."""
     scope = config.get('production_scope')
     if scope is None:
         return True
-    if scope != 'vanilla_china':
+    if scope != SCOPE:
         raise ValueError('Unsupported production scope: '+str(scope))
-    return _vanilla_china(name)
+    return _vanilla(name)
 
 
-def vanilla_china_production(config):
-    """Narrow output choices while retaining complete producer/unit facts."""
+def every_production(config):
+    """Every playable side's production, commands and sciences as output choices; scripted sides' left out."""
     result = copy.deepcopy(config)
-    result['production_scope'] = 'vanilla_china'
-    allowed = {name for key, values in result['menus'].items()
+    result['production_scope'] = SCOPE
+    allowed = {production_twin(result, name) for key, values in result['menus'].items()
                if key.rsplit('|', 1)[1] in ('build', 'train')
-               and in_production_scope(result, key.rsplit('|', 1)[0])
-               for name in values if in_production_scope(result, name)}
-    result['templates'] = sorted(set(result['templates']) & allowed)
+               and in_production_scope(result, production_twin(result, key.rsplit('|', 1)[0])) for name in values}
+    allowed = {name for name in allowed if in_production_scope(result, name)}
+    # A producer is looked up by its vanilla twin, so that menu also needs what only a general's own building offers
+    # (the Air Force Supply Center's armed Chinook); what an actor can really train is its trainable_templates.
+    for key, values in config['menus'].items():
+        owner, operation = key.rsplit('|', 1)
+        twin = production_twin(result, owner)
+        if operation in ('build', 'train') and twin != owner and in_production_scope(result, twin):
+            menu = result['menus'].setdefault(twin+'|'+operation, [])
+            menu += sorted({production_twin(result, name) for name in values} & allowed
+                           - {production_twin(result, name) for name in menu})
+    # A twin is learned as its vanilla unit, never as a choice of its own.
+    result['templates'] = sorted(allowed - set(TWIN_OVERRIDES))
     if not result['templates']:
-        raise ValueError('Vanilla-China production needs a nonempty native production menu')
-    # Canonical command names may come from another faction's identical button,
-    # so command scope follows in-scope menus and China's shortcut bar, not names.
-    # The generals' buttons (their upgrades, abilities and powers) are learned under their
-    # own names: a producer counts by its vanilla twin (user, 15 Nov 2026: support their upgrades
-    # and abilities fully), and so do the generals' shortcut bars and science trees.
+        raise ValueError('Vanilla production needs a nonempty native production menu')
+    # The generals' buttons (their upgrades, abilities and powers) are learned under their own names: a producer
+    # counts by its vanilla twin (user, 15 Nov 2026), and so do the generals' shortcut bars and science trees.
     offered = {name for owner, names in result['command_menus'].items()
                if in_production_scope(result, production_twin(result, owner)) for name in names}
-    sides = CHINA_PLAYER_FACTIONS
-    for side in sides:
+    for side in PLAYER_FACTIONS:
         offered.update(result['command_shortcuts'].get(side, []))
     result['commands'] = sorted(set(result['commands']) & offered)
-    result['sciences'] = sorted({name for side in sides for name in result['promotions'].get(side, [])})
+    result['sciences'] = sorted({name for side in PLAYER_FACTIONS for name in result['promotions'].get(side, [])})
     result['identity_hierarchy'] = hierarchy_config(result['types'], result['templates'])
     return result
 
 
 def validate_production_scope(config):
-    if config.get('production_scope') not in (None, 'vanilla_china'):
+    if config.get('production_scope') not in (None, SCOPE):
         raise ValueError('Unsupported production scope')
     if config.get('production_scope') is not None:
         if any(not in_production_scope(config, name) for name in config['templates']):
             raise ValueError('Policy template outside declared production scope')
+    if config.get('base_faction') not in (None, *BASES):
+        raise ValueError('Unknown base faction')
     if any(config['command_info'].get(name, [None])[0] not in ('upgrade', 'ability') for name in config['commands']):
         raise ValueError('Policy command outside the native command catalogue')
+
+
+def player_faction(config, identity):
+    """The native player faction of an encoded (base faction, general) index pair, or None."""
+    pair = [int(value) for value in identity]
+    return next((name for name, indices in config['identity_hierarchy']['player_factions'].items()
+                 if list(indices) == pair), None)
 
 
 def hierarchy_config(types, templates):

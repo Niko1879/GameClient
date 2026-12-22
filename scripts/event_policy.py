@@ -10,7 +10,7 @@ import numpy as np
 
 import order_cleaning
 from event_schedule import canonical_frame, native_deadline
-from generals_identity import vanilla_china_production
+from generals_identity import every_production
 from generals_policy import (ARCHITECTURE, OBSERVATION_VERSION, PLAY_APM, PLAY_RATING, UNRATED, apm_inputs, initial_home,
                              rating_inputs)
 from nn_numpy import no_grad
@@ -57,7 +57,7 @@ def command_vocabulary(command_catalog):
             'powers': sorted({info['special_power'] for info in commands.values() if info.get('special_power')})}
 
 
-def default_config(vocabulary, placement_mode='fast'):
+def default_config(vocabulary, placement_mode='fast', base=None):
     config = {'types': vocabulary['types'], 'templates': vocabulary['templates'], 'menus': vocabulary['menus'],
               'commands': vocabulary['commands'], 'command_info': vocabulary['command_info'],
               'command_menus': vocabulary['command_menus'], 'command_shortcuts': vocabulary['command_shortcuts'],
@@ -90,16 +90,19 @@ def default_config(vocabulary, placement_mode='fast'):
               # No APM input: the policy plays at the calibrated pace the pace head and the actor's APM set
               # (generals_policy.apm_input; user, 21 Dec 2026). Model-only.
               'apm_input': False}
-    return placement_config(vanilla_china_production(config), placement_mode)
+    # Whose games this policy plays and learns from; absent for the export, which covers every side. Model-only.
+    if base is not None:
+        config['base_faction'] = base
+    return placement_config(every_production(config), placement_mode)
 
 
-def training_config(policy):
+def training_config(policy, base=None):
     """A new model's config over existing shards: what shapes the stored rows (event_store.DATA_CONFIG) from the
     converter's `policy` (replay-runtime/policy.json), every model setting from default_config. policy.json is as old as
     the last format change, so a dataset that copied it whole silently missed each default added since (v16's bundle
     kept old loss weights; relative positions, weapon_art and the rest would have been dropped; 21 Dec 2026)."""
     from event_store import DATA_CONFIG
-    current = default_config(policy, policy['placement_mode'])
+    current = default_config(policy, policy['placement_mode'], base)
     return {**{k: v for k, v in policy.items() if k in DATA_CONFIG},
             **{k: v for k, v in current.items() if k not in DATA_CONFIG}}
 
@@ -120,12 +123,18 @@ def check_settings(config):
                if k not in DATA_CONFIG or not isinstance(v, (dict, list))}}
 
 
-def frozen_config(catalog, placement_mode='fast'):
+def frozen_config(catalog, placement_mode='fast', base=None):
     """Fixed vocabulary from the engine handshake: every object type, menu and production choice."""
     menus = {key: sorted(values) for key, values in sorted(catalog['action_menus'].items())}
+    # The engine lists each builder's first command set. A GLA worker swaps to a second one, its decoy buildings.
+    for owner, names in catalog['command_catalog']['menus'].items():
+        if 'Command_UpgradeGLAWorkerFakeCommandSet' in names and owner+'|build' in menus:
+            decoys = owner[:-len('GLAInfantryWorker')]+'FakeGLA'
+            menus[owner+'|build'] = sorted({*menus[owner+'|build'], *(
+                name for name in catalog['template_catalog'].values() if name.startswith(decoys))})
     return default_config({'types': ['<unknown>'] + sorted(set(catalog['template_catalog'].values()) - {'<unknown>'}),
                            'templates': sorted({name for values in menus.values() for name in values}),
-                           'menus': menus, **command_vocabulary(catalog['command_catalog'])}, placement_mode)
+                           'menus': menus, **command_vocabulary(catalog['command_catalog'])}, placement_mode, base)
 
 
 def placement_config(config, mode):
@@ -141,46 +150,6 @@ def placement_config(config, mode):
     config = {k: v for k, v in config.items() if k not in search+(() if fast else ('angle_bearings',))}
     return dict(config, placement_mode=mode, build_snap_radius=32.0 if fast else 0.0, build_snap_step=4.0,
                 **({'placement_search': 'model', 'build_search_radius': 160.0, 'site_top_p': .9} if fast else {}))
-
-
-SCIENCE_ORDERS = Path(__file__).resolve().parents[1]/'replay-runtime/science-orders.json'
-
-
-class ScienceBuyer:
-    """Scripted general's-promotion purchases: the model has no science action (re-export fix 2).
-
-    One fixed priority list per own China general and opponent faction (replay-runtime/science-orders.json, made
-    by scripts/science_presets.py from top-10% players; user sign-off 12 Nov 2026, generals 3 Dec 2026). The buyer
-    takes the first science of the list it does not own and buys it once the engine lists it as purchasable.
-    It never skips ahead: against GLA and China the vanilla list opens with a rank-3 science, so waiting is
-    what saves the rank-1 point, as top players do. An unknown opponent gets the general's pooled default list;
-    a general without orders buys nothing.
-    """
-    def __init__(self, path=SCIENCE_ORDERS, general='FactionChina'):
-        document = json.loads(Path(path).read_text(encoding='utf-8'))
-        if document.get('kind') != 'generals_science_orders' or document.get('schema') != 2:
-            raise ValueError('Not a science orders file (schema 2)')
-        own = document['generals'].get(general, {'default': [], 'orders': {}})
-        self.orders, self.default = own['orders'], own['default']
-        self.order = self.default
-
-    def configure(self, faction):
-        """The opponent's native faction name (EventActor.configure_enemy); None or unknown uses the default."""
-        self.order = self.orders.get(faction, self.default)
-
-    def __call__(self, observation):
-        # Every step: a lazy live observation (binary_replay.LiveObservation) is read through its view, not built.
-        player = getattr(observation, 'view', observation)['player']
-        owned = set(player.get('sciences', ()))
-        wanted = next((name for name in self.order if name not in owned), None)
-        if wanted is not None and wanted in player.get('purchasable_sciences', ()):
-            return [{'kind': 'science', 'science': wanted}]
-        return []
-
-
-def science_buyer(faction):
-    """The science buyer for the actor's own China general (FactionChina, or a Tank/Infantry/Nuke General)."""
-    return ScienceBuyer(general=faction)
 
 
 # Live play's default look interval (canonical ticks): 200 ms. Nothing about it is learned.
@@ -202,7 +171,7 @@ def decision_line(frame, actions, trace):
         return head+('no-op (no placement)' if trace.get('placement_unavailable') else 'no-op')+top_orders(trace)
     order = actions[0]
     parts = [order['kind']]
-    for key in ('template', 'command'):
+    for key in ('template', 'command', 'science'):
         if isinstance(order.get(key), str):
             parts.append(order[key])
     units = order.get('units')
@@ -228,9 +197,8 @@ class EventActor:
     rate x P(act)/P(no-op) orders a second, and a look acts with that pace x the time since the last look
     (NeuralPolicy.decide). The core memory advances at
     rows, as in training: at an order, and at a no-op look with probability rate x time."""
-    def __init__(self, policy, seed=1, deterministic=False, science=None):
+    def __init__(self, policy, seed=1, deterministic=False):
         self.policy, self.rng, self.deterministic = policy, np.random.default_rng(seed), deterministic
-        self.science = science if science is not None else ScienceBuyer()
         # Default to an evenly matched rated game (strong play is the goal);
         # configure_ratings persists across reset(). Training includes unrated
         # games (rated flag off) since 7 Nov 2026; models from before saw only
@@ -269,7 +237,6 @@ class EventActor:
         """The opponent's native faction name, as a lobby shows it; None or a random pick is unknown."""
         self.enemy_identity = self.policy.encoder.identity.player_identity(faction)
         self.enemy_faction = faction
-        self.science.configure(faction)
 
     def configure_ratings(self, own=PLAY_RATING, opponent=PLAY_RATING):
         """Pre-match ratings to condition on (default: an evenly matched rated game).
@@ -295,15 +262,12 @@ class EventActor:
 
     def act(self, observation, terrain, frame):
         frame = canonical_frame(frame, self.rate)
-        # Science purchases are scripted and checked on every observation, not on the model's schedule.
-        bought = self.science(observation)
-        self.counters['science_purchases'] += len(bought)
         if frame < self.next_decision_frame:
             self.counters['skipped_inferences'] += 1
-            return bought
-        return self._look(bought, observation, terrain, frame)
+            return []
+        return self._look(observation, terrain, frame)
 
-    def _look(self, bought, observation, terrain, frame):
+    def _look(self, observation, terrain, frame):
         encoded = self._encode(observation, terrain, frame)
         elapsed = self.look_ticks if self.last_look is None else frame-self.last_look
         # Snapshots the training rows would hold in this time: the action rate, and the memory's commit rate.
@@ -329,7 +293,8 @@ class EventActor:
         self._decided(encoded, trace, frame, actions, value, logp, entropy)
         if self.decision_log is not None:
             self.decision_log.write(decision_line(frame, actions, trace)+'\n')
-        return bought + actions
+        self.counters['science_purchases'] += sum(action['kind'] == 'science' for action in actions)
+        return actions
 
     def _encode(self, observation, terrain, frame):
         observation = normalize_demonstration({'frame': 0, 'hold_ticks': 0,

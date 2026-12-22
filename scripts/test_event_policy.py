@@ -14,11 +14,11 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from event_policy import SCIENCE_ORDERS, EventActor
+from event_policy import EventActor
 from event_schedule import native_deadline, step_ticks
 from event_dataset import EventDataset
 from event_store import feature_identity, write_shard
-from generals_policy import NeuralPolicy, Unrepresentable
+from generals_policy import KINDS, NeuralPolicy, Unrepresentable
 from nn_numpy import Tensor
 from prepared_io import _write_json
 from replay_events import decisions, encoded_events
@@ -184,57 +184,24 @@ class EventTests(unittest.TestCase):
             actor.act(self.obs, self.terrain, 0)
         np.testing.assert_array_equal(decide.call_args[0][0]['ratings'], rated)
 
-    def test_science_buyer_waits_for_the_next_science_and_never_skips(self):
-        from event_policy import ScienceBuyer
-        buyer = ScienceBuyer()
-        orders = json.loads(SCIENCE_ORDERS.read_text(encoding='utf-8'))['generals']['FactionChina']
-        state = lambda owned, purchasable: {'player': {'sciences': owned, 'purchasable_sciences': purchasable}}
-        buyer.configure('FactionGLA')
-        gla = orders['orders']['FactionGLA']
-        self.assertEqual(gla[0], 'Early_SCIENCE_ChinaCarpetBomb')
-        # Rank 1 against GLA: Red Guard is purchasable but not first on the list, so the point is saved.
-        self.assertEqual(buyer(state([], ['SCIENCE_RedGuardTraining', 'SCIENCE_NukeLauncher'])), [])
-        self.assertEqual(buyer(state([], ['SCIENCE_RedGuardTraining', gla[0], gla[1]])),
-                         [{'kind': 'science', 'science': gla[0]}])
-        self.assertEqual(buyer(state(gla[:1], [gla[1], 'SCIENCE_CashHack1'])), [{'kind': 'science', 'science': gla[1]}])
-        self.assertEqual(buyer(state(gla, [])), [])  # list done: nothing more is bought
-        buyer.configure('FactionAmerica')
-        self.assertEqual(buyer(state([], ['SCIENCE_RedGuardTraining'])),
-                         [{'kind': 'science', 'science': 'SCIENCE_RedGuardTraining'}])
-        for unknown in (None, 'random', 'FactionCivilian'):
-            buyer.configure(unknown)
-            self.assertEqual(buyer.order, orders['default'])
-        # A general without orders in the file buys nothing (rather than vanilla China's list).
-        from event_policy import science_buyer
-        document = json.loads(SCIENCE_ORDERS.read_text(encoding='utf-8'))
-        absent = next(g for g in ('FactionChinaTankGeneral', 'FactionChinaInfantryGeneral', 'FactionChinaNukeGeneral',
-                                  'FactionAmerica') if g not in document['generals'])
-        empty = science_buyer(absent)
-        empty.configure('FactionGLA')
-        self.assertEqual(empty(state([], ['SCIENCE_RedGuardTraining'])), [])
-        # Every list is a China science the deployed vocabulary knows, and none repeats.
-        # (Cloud bundles ship the orders but not the deployed policy.json; the vocabulary check runs locally.)
-        deployed = SCIENCE_ORDERS.parent/'policy.json'
-        known = set(json.loads(deployed.read_text(encoding='utf-8'))['sciences']) if deployed.exists() else None
-        for order in [o for g in document['generals'].values() for o in (g['default'], *g['orders'].values())]:
-            self.assertEqual(len(order), len(set(order)))
-            if known is not None:
-                self.assertLessEqual(set(order), known)
-
-    def test_actor_buys_sciences_on_every_observation_with_the_model_actions(self):
-        actor = EventActor(self.policy)
-        actor.configure_enemy('FactionAmerica')
+    def test_the_model_buys_sciences_it_can_afford(self):
+        science = self.policy.config['sciences'][0]
         obs = copy.deepcopy(self.obs)
-        obs['player'].update(sciences=[], purchasable_sciences=['SCIENCE_RedGuardTraining'])
-        buy = {'kind': 'science', 'science': 'SCIENCE_RedGuardTraining'}
-        stop = {'kind': 'stop', 'units': [10]}
-        trace = ([stop], {'kind': 'stop'}, None, Tensor(0), Tensor(0), Tensor(0))
-        with patch.object(self.policy, 'decide', return_value=trace):
-            self.assertEqual(actor.act(obs, self.terrain, 0), [buy, stop])
-            self.assertEqual(actor.act(obs, self.terrain, 5), [buy])  # a skipped inference still buys
-            obs['player'].update(sciences=['SCIENCE_RedGuardTraining'], purchasable_sciences=[])
-            self.assertEqual(actor.act(obs, self.terrain, 6), [])
-        self.assertEqual(actor.counters['science_purchases'], 2)
+        obs['player'].update(sciences=[], purchasable_sciences=[science])
+        encoded = self.policy.encoder.encode(obs, self.terrain, 0)
+        teacher = self.policy.target(encoded, [{'kind': 'science', 'science': science}])
+        self.assertEqual(teacher, {'kind': 'science', 'science': self.policy.science_index[science]})
+        mask = self.policy.live_mask(encoded)
+        rows = self.policy.actions[:, 0] == KINDS.index('science')
+        self.assertEqual([self.policy.config['sciences'][i] for i in self.policy.actions[mask & rows][:, 1]], [science])
+        actions, trace, *_ = self.policy.decide(encoded, teacher=teacher)
+        self.assertEqual((actions, trace['kind']), ([{'kind': 'science', 'science': science}], 'science'))
+        # Nothing to buy: the action is masked and a purchase is unrepresentable.
+        obs['player'].update(purchasable_sciences=[])
+        encoded = self.policy.encoder.encode(obs, self.terrain, 0)
+        self.assertFalse((self.policy.live_mask(encoded) & rows).any())
+        with self.assertRaises(Unrepresentable):
+            self.policy.target(encoded, [{'kind': 'science', 'science': science}])
 
     def test_actor_looks_at_its_interval_after_acceptance_or_rejection(self):
         for look, gap in ((3, 6), (12, 12)):  # At most ten orders a second, however often it looks.

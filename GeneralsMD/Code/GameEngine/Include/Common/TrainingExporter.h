@@ -13,8 +13,8 @@ void TrainingExporterSetPlacementMode(Bool fullMask);
 void TrainingExporterSetBinaryFormat(Bool binary);
 void TrainingExporterSetScheduledQuietCapture(Bool scheduled);
 void TrainingExporterSetAllPlayers(Bool all);
-// -trainingBaseFaction China|USA|GLA: whose players are exported (default China). FALSE for an unknown name.
-Bool TrainingExporterSetBaseFaction(const char *base);
+// -trainingPlayers 0,1: the lobby slots whose players are exported (default: every player). FALSE if malformed.
+Bool TrainingExporterSetPlayers(const char *slots);
 // -trainingGroundCache DIR: where each map's ground-distance table is cached (computed once per map; the map record
 // names it). FALSE for an empty directory.
 Bool TrainingExporterSetGroundCache(const char *directory);

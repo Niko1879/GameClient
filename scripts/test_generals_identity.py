@@ -107,8 +107,9 @@ class IdentityHierarchyTests(unittest.TestCase):
         encoded = self.policy.encoder.encode(observation, self.terrain, 6)
         self.assertEqual(encoded['player_identity'], (BASE_FACTIONS.index('China'), GENERALS.index('infantry')))
         observation['player']['faction'] = 'FactionAmerica'
-        with self.assertRaisesRegex(ValueError, 'Policy is for China'):
-            self.policy.encoder.encode(observation, self.terrain, 6)
+        self.policy.encoder.encode(observation, self.terrain, 6)  # the export covers every side
+        with self.assertRaisesRegex(ValueError, 'Policy does not play'):
+            NeuralPolicy(dict(self.config, base_faction='China'), parameters=False).encoder.encode(observation, self.terrain, 6)
 
     def test_shared_production_features_keep_exact_legality_and_dispatch(self):
         action = {'kind': 'train', 'producer': 20, 'template': 'ChinaVehicleDozer'}

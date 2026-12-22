@@ -116,7 +116,7 @@ class FlatActionTests(unittest.TestCase):
                 np.testing.assert_array_equal(mask[policy.actions[:, 1] < 0], policy.verb_mask(encoded)[policy.actions[policy.actions[:, 1] < 0, 0]])
                 for entry in np.flatnonzero(exact & (policy.actions[:, 1] >= 0)):
                     kind, obj = policy.actions[entry]
-                    self.assertTrue(policy.object_actors(encoded, KINDS[kind], int(obj)).any())
+                    self.assertTrue(KINDS[kind] == 'science' or policy.object_actors(encoded, KINDS[kind], int(obj)).any())
 
     def test_decision_log_probability_is_the_flat_entry_of_kind_and_object(self):
         config, observation, terrain = fixture_commands()

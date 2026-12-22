@@ -14,6 +14,7 @@ import zipfile
 import numpy as np
 
 import generals_policy
+from generals_identity import player_faction
 from generals_policy import ARCHITECTURE, NeuralPolicy
 from prepared_io import _array_bytes, _common, _digest, _json_bytes, _write_json
 from replay_events import encoded_events
@@ -39,7 +40,7 @@ FEATURE_CODE = (generals_policy.entity_key, generals_policy.initial_home, genera
                 NeuralPolicy.object_masks, NeuralPolicy.action_mask, NeuralPolicy.object_actors,
                 NeuralPolicy.exact_action_mask, NeuralPolicy.live_mask, NeuralPolicy._production_menu)
 FEATURE_CONSTANTS = ('OBSERVATION_VERSION', 'KINDS', 'TARGET_KINDS', 'BUILDER_KINDS', 'GROUP_KINDS', 'SPATIAL_KINDS',
-                     'COMMAND_KINDS', 'GUARD_KINDS', 'QUEUE_SLOTS', 'PAIR_FIELDS', 'ENTITY_FEATURES', 'EXTRA_ENTITY_FEATURES', 'ENTITY_UPGRADE_SLOTS',
+                     'COMMAND_KINDS', 'GUARD_KINDS', 'UNITLESS_KINDS', 'QUEUE_SLOTS', 'PAIR_FIELDS', 'ENTITY_FEATURES', 'EXTRA_ENTITY_FEATURES', 'ENTITY_UPGRADE_SLOTS',
                      'ENTITY_COMMAND_SLOTS', 'SUPPLY_BOX_SCALE', 'CLIP_SCALE',
                      'SCALAR_FEATURES', 'MAP_CHANNELS')
 # The config entries that shape stored rows: vocabularies, the observation version, clocks, target grids and the
@@ -115,12 +116,12 @@ def write_shard(destination, games, policy, source):
                 for row in encoded_events(policy, game, episode_counts):
                     if common is None:
                         common = _common(row)
+                        faction = player_faction(policy.config, row['encoded']['player_identity'])
                     estimate = _array_bytes(row['encoded'])
                     if buffer and (len(buffer) >= 128 or size+estimate > CHUNK_ARRAY_BYTES):
                         flush()
                     buffer.append(row); size += estimate
                 flush()
-                cutoff = episode_counts.pop('production_scope_cutoff_frame', None)
                 counts.update(episode_counts)
                 if common is None:
                     continue
@@ -130,12 +131,10 @@ def write_shard(destination, games, policy, source):
                 archive.writestr(member, raw)
                 index['shared'][str(number)] = {'member': member, 'bytes': len(raw),
                                               'sha256': hashlib.sha256(raw).hexdigest()}
-                episode = {'player': game['player'], 'length': start,
+                episode = {'player': game['player'], 'slot': game.get('slot'), 'faction': faction, 'length': start,
                            'shared': str(number), 'chunks': chunks,
                            # The player's own pace over the episode, for reporting (event_dataset).
                            'commands': episode_counts['commands'], 'ticks': episode_counts['observed_canonical_ticks']}
-                if cutoff is not None:
-                    episode['censored'] = {'reason': 'production_scope', 'frame': cutoff}
                 index['episodes'].append(episode)
             index['coverage'] = dict(counts)
             archive.writestr('index.json', _json_bytes(index))

@@ -29,8 +29,8 @@ def now():
 def connect(path=DEFAULT_CATALOG):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=60)
-    db.execute('PRAGMA busy_timeout=60000')
+    db = sqlite3.connect(path, timeout=600)
+    db.execute('PRAGMA busy_timeout=600000')
     db.execute('PRAGMA synchronous=FULL')
     db.execute('PRAGMA foreign_keys=ON')
     db.executescript('''

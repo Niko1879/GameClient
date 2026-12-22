@@ -208,9 +208,9 @@ class DeepNetworkTests(PacedNetworkTests):
     network = 'deep'
     extra = {'effects': 'map'}
     # Every parameter must get a gradient on one update: with the rally inputs (28 Nov) seed 6 leaves the few
-    # neutral scatter units' ReLUs dead; 7 was alive. Relative positions (20 Dec) kill 7 and 8; 9 is alive (also
-    # absolute).
-    seed = 9
+    # neutral scatter units' ReLUs dead; 7 was alive. Relative positions (20 Dec) kill 7 and 8, the
+    # wider add-on input (22 Dec) 9; 4 is alive.
+    seed = 4
 
     def test_parameters_replace_the_lstm_and_linear_action_layer(self):
         from network_alphastar import CORE_BLOCKS, CORE_EXPANSION
@@ -315,8 +315,8 @@ class EffectsMapNetworkTests(AlphaStarNetworkTests):
     extra = {'effects': 'map'}
     # The 3-channel test map is nearly dead after its ReLU at seed 5 (units would read zeros); with the rally
     # inputs (28 Nov) seed 6 leaves the neutral scatter units dead; 7 was alive for both. Relative positions (20 Dec)
-    # kill 7; 9 is alive (also absolute).
-    seed = 9
+    # kill 7, the wider add-on input (22 Dec) 9; 4 is alive.
+    seed = 4
 
     def test_parameters_replace_the_lstm_and_linear_action_layer(self):
         names = set(self.policy.parameters)

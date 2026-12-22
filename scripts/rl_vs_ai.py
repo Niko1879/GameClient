@@ -206,8 +206,6 @@ def push_code(run):
     with tarfile.open(archive, 'w') as tar:
         for path in sorted((ROOT/'scripts').glob('*.py')):
             tar.add(path, 'code/'+path.name)
-        # event_policy.SCIENCE_ORDERS resolves next to code/: the scripted science buyer every EventActor loads.
-        tar.add(ROOT/'replay-runtime/science-orders.json', 'replay-runtime/science-orders.json')
     scp(run, archive, 'REMOTE:/root/rl-code.tar')
     archive.unlink()
     ssh(run, 'set -e; mkdir -p ~/rl && cd ~/rl && rm -rf code && tar -xf ~/rl-code.tar && rm ~/rl-code.tar')

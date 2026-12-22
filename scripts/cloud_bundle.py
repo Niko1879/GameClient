@@ -191,9 +191,7 @@ def main():
         order_cleaning.annotate(output/'data/dataset.json', 8, str(experiment.DATA))
     for script in sorted((ROOT/'scripts').glob('*.py')):
         shutil.copy2(script, output/'code'/script.name)
-    # event_policy.SCIENCE_ORDERS resolves next to code/: the scripted science buyer every EventActor loads.
     (output/'replay-runtime').mkdir()
-    shutil.copy2(ROOT/'replay-runtime/science-orders.json', output/'replay-runtime/science-orders.json')
     # Relative positions read each map's ground-distance table (ground_distance.py): ship every cached table (~32 MB a
     # map; the manifests do not list the maps, and a missing table fails the read loudly).
     from relative_positions import relative

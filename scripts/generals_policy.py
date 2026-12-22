@@ -20,11 +20,12 @@ import threading
 import numpy as np
 
 from event_schedule import grid_ticks
-from generals_identity import IdentityHierarchy, in_production_scope, production_twin, validate_production_scope
+from generals_identity import (IdentityHierarchy, in_production_scope, policy_factions, production_twin,
+                               validate_production_scope)
 from nn_numpy import Adam, Tensor, categorical, concatenate, conv2d, conv_transpose2d, scatter_sum, tensor
 
 # v6 (re-export, Nov 2026): logit caps on every head (exact shift gradient), weapon/armour inputs,
-# full production queue, no science action, visible-only enemies (observation v10). Older models
+# full production queue, visible-only enemies (observation v10). Older models
 # play from their own code snapshot (their run's sources.zip), never through compatibility branches.
 # The name is the stored data's contract (config architecture, part of the feature key).
 ARCHITECTURE = 'generals-relational-v6-event'
@@ -32,7 +33,10 @@ OBSERVATION_VERSION = 13
 KINDS = ('wait', 'move', 'attack_move', 'attack', 'stop', 'sell', 'build', 'train', 'rally', 'dock',
          'resume_construction', 'upgrade', 'ability', 'enter', 'exit', 'evacuate',
          'guard', 'guard_air', 'cancel_production', 'cancel_construction', 'scatter', 'add_waypoint',
-         'force_attack', 'force_attack_ground', 'repair', 'get_repaired')
+         'force_attack', 'force_attack_ground', 'repair', 'get_repaired', 'science')
+# Decisions without units: no-op, and a general's promotion (user, 22 Dec 2026: the model buys its own; a script
+# did before). Their rows score the selected action only, no argument head.
+UNITLESS_KINDS = ('wait', 'science')
 # Ability commands add an entity target or a position according to their command.
 TARGET_KINDS = ('attack', 'dock', 'resume_construction', 'enter', 'force_attack', 'repair', 'get_repaired')
 BUILDER_KINDS = ('build', 'resume_construction')
@@ -139,7 +143,7 @@ def derived_features(config):
 # propaganda, subliminal, frenzy) and, for own units, the current weapon's exact damage, range and fire-rate bonuses
 # (multiplier - 1: rank, garrison, upgrades and spin-up included). Stored per row as `weapon_art`; a model input only with
 # config weapon_art (new models), so older checkpoints keep their entity width.
-ADDONS, MORALE_BITS = 3, 6
+ADDONS, MORALE_BITS = 10, 6  # add-ons 1-3 on an Overlord or Helix, 4-10 a Combat Bike's rider
 WEAPON_ART_FEATURES = 4+ADDONS+MORALE_BITS+3
 
 
@@ -225,12 +229,14 @@ def unit_groups(own, owners, real):
 def action_vocabulary(config):
     """SCC's selected action as one flat vocabulary: (kind index, object index or -1) per entry.
 
-    The object is the production template for build/train and the command for upgrade/ability
+    The object is the production template for build/train, the science for science and the command for upgrade/ability
     (the kinds whose stored target carries one); every other kind, wait included, is one entry."""
     entries = []
     for k, kind in enumerate(KINDS):
         if kind in ('build', 'train'):
             entries += [(k, t) for t in range(len(config['templates']))]
+        elif kind == 'science':
+            entries += [(k, s) for s in range(len(config['sciences']))]
         elif kind in COMMAND_KINDS:
             entries += [(k, c) for c, name in enumerate(config['commands']) if config['command_info'][name][0] == kind]
         else:
@@ -239,7 +245,9 @@ def action_vocabulary(config):
 
 
 def action_object(target):
-    """The object index of a teacher or decision target: template, command or -1."""
+    """The object index of a teacher or decision target: template, science, command or -1."""
+    if target['kind'] == 'science':
+        return target['science']
     if target['kind'] in ('build', 'train'):
         return target['template']
     return target['command'] if target['kind'] in COMMAND_KINDS else -1
@@ -517,12 +525,6 @@ def map_channels(config):
     return MAP_CHANNELS+(RELATIVE_MAP_CHANNELS if relative(config) else 0)
 
 
-# The factions the policy plays and learns from (13 Nov 2026: vanilla China plus the Tank and Nuke
-# generals; 29 Nov: the Infantry General too. They share its buildings and economy; "my general" is the
-# player_identity input).
-from generals_identity import CHINA_PLAYER_FACTIONS as CHINA_FACTIONS  # noqa: E402
-
-
 def count_channels(numeric, count):
     """The count plane of each real entity (own, seen enemy, remembered enemy, neutral)."""
     own, visible, enemy = (numeric[:count, column] > .5 for column in (OWN_COLUMN, VISIBLE_COLUMN, ENEMY_COLUMN))
@@ -663,6 +665,7 @@ MASK_CACHE_ROWS = 160
 class Encoder:
     def __init__(self, config):
         self.config, self.grid = config, grid_ticks(config)
+        self.factions = policy_factions(config)
         self.types = {name: i for i, name in enumerate(config['types'])}
         self.identity = IdentityHierarchy(config)
         self.upgrade_ids = {name: i+1 for i, name in enumerate(config['upgrades'])}
@@ -803,8 +806,9 @@ class Encoder:
     def encode(self, observation, terrain, frame, *, home_position=None, source_ticks_per_second=60):
         if observation.get('observation_policy_version') != OBSERVATION_VERSION:
             raise ValueError('Policy requires observation version %d' % OBSERVATION_VERSION)
-        if observation['player']['faction'] not in CHINA_FACTIONS:
-            raise ValueError('Policy is for China: vanilla, Tank, Infantry and Nuke')
+        # A policy plays one base faction, vanilla and its three generals; "my general" is the player_identity input.
+        if observation['player']['faction'] not in self.factions:
+            raise ValueError('Policy does not play '+str(observation['player']['faction']))
         low, high, span = self._bounds(terrain)
         # Canonical coordinates: every player starts in the same half of the map.
         home_position = home_position if home_position is not None else initial_home(observation)
@@ -1020,6 +1024,10 @@ class NeuralPolicy:
             else:
                 self.mobile_types.add(name)
                 self.structure_types.update(choices)
+        # Units no menu lists under the type they have on the map: a trained Technical becomes one of three chassis
+        # (the engine's build variations), and a pilot leaves its wreck.
+        self.mobile_types.update(name for name in config['types'] if name.endswith('AmericaInfantryPilot')
+                                 or name.partition('Chassis')[0] in self.mobile_types)
         self.structure_types -= self.mobile_types
         n, bins = config['map_side'], config['position_bins']
         if n <= 0 or 32 % n or bins % n or bins <= n or (bins//n) & (bins//n-1):
@@ -1322,6 +1330,8 @@ class NeuralPolicy:
             for i, e in rows:
                 menu = self._production_menu(e['type'], kind)
                 passes = bool(menu and (kind == 'rally' or e.get('construction_percent') == -1))
+                if kind == 'rally' and production_twin(self.config, e['type']) == 'GLATunnelNetwork':
+                    passes = True  # units leaving a tunnel gather at its rally point, though it trains nothing
                 if kind != 'rally' and passes:
                     passes = not menu.isdisjoint(self.production_available(e, kind))
                 mask[i] = passes
@@ -1498,7 +1508,8 @@ class NeuralPolicy:
         return mask
 
     def verb_mask(self, encoded):
-        mask = np.asarray([True] + [self._cached_mask(encoded, k)[1] for k in KINDS[1:]])
+        mask = np.asarray([True] + [k not in UNITLESS_KINDS and self._cached_mask(encoded, k)[1] for k in KINDS[1:]])
+        mask[KINDS.index('science')] = bool(np.any(encoded['purchasable_sciences']))
         mask[KINDS.index('attack')] &= bool(encoded['visible_target'].any())
         # A forced attack needs some other observable object to aim at.
         mask[KINDS.index('force_attack')] &= int(self.force_targets(encoded, []).sum()) > 1
@@ -1515,8 +1526,18 @@ class NeuralPolicy:
         try:
             if not self.verb_mask(encoded)[KINDS.index(kind)]:
                 raise Unrepresentable('Verb outside current action mask')
+            if kind == 'science':
+                target['science'] = self.science_index[a['science']]
+                if not self.science_mask(encoded)[target['science']]:
+                    raise Unrepresentable('Science not purchasable now')
+                return target
             ids = a['units'] if kind in GROUP_KINDS else [a.get('builder', a.get('producer'))]
             selection = sorted({encoded['ids'][i] for i in ids})
+            if kind in ('attack', 'force_attack', 'move', 'attack_move', 'add_waypoint', 'stop'):
+                # The engine sends the order to the whole selection; members that cannot follow it (an ambulance told
+                # to attack among Humvees, a captured car wreck told to move) ignore it: the decision is the others'.
+                able = self.actor_mask(encoded, kind)
+                selection = [i for i in selection if able[i]] or selection
             if not selection or len(selection) > selection_limit(config, kind):
                 raise Unrepresentable('Invalid or oversized selected group')
             if kind == 'resume_construction' and len(selection) != 1:
@@ -1602,6 +1623,7 @@ class NeuralPolicy:
             mask = np.zeros(len(config['commands']), dtype=bool)
             mask[[c for c in ready if info[config['commands'][c]][0] == kind]] = True
             masks[kind] = mask
+        masks['science'] = self.science_mask(encoded)
         return masks
 
     def action_mask(self, encoded, verb=None):
@@ -1632,6 +1654,8 @@ class NeuralPolicy:
         mask = self.action_mask(encoded) if mask is None else mask.copy()
         for i in np.flatnonzero(mask & (self.actions[:, 1] >= 0)):
             k, obj = self.actions[i]
+            if KINDS[k] in UNITLESS_KINDS:
+                continue
             mask[i] = bool(self.object_actors(encoded, KINDS[k], int(obj)).any())
         return mask
 
@@ -2058,6 +2082,10 @@ class NeuralPolicy:
         kind = KINDS[k]
         if kind == 'wait':
             return [], {'kind': 'wait', 'act_probability': acting, **({'top': trace['top']} if 'top' in trace else {})}, trunk['state'], trunk['value'], logp, entropy
+        if kind == 'science':
+            return ([{'kind': 'science', 'science': config['sciences'][obj]}],
+                    {'kind': 'science', 'science': obj, 'act_probability': acting, **({'top': trace['top']} if 'top' in trace else {})},
+                    trunk['state'], trunk['value'], logp, entropy)
         actors = self.actor_mask(encoded, kind)
         if obj >= 0:
             actors &= self.object_actors(encoded, kind, obj)

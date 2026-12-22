@@ -10,7 +10,7 @@ import os
 
 import numpy as np
 
-from generals_policy import (EFFECT_FEATURES, GROUPS, MAP_POOL, SCATTER_SCALE, UNIT_GROUPS,
+from generals_policy import (UNITLESS_KINDS, EFFECT_FEATURES, GROUPS, MAP_POOL, SCATTER_SCALE, UNIT_GROUPS,
                              UNRATED, NeuralPolicy, apm_input, coarse_pixels, command_target, count_channels,
                              derived_features, derived_inputs, scalar_inputs, weapon_art,
                              paced_network, pool_grid, unit_groups)
@@ -276,7 +276,7 @@ def teacher_plan(spec, encoded, teachers, entity_count):
     actions = [reference.action_choice(t) for t in teachers]
     categorical('decision', [mask['action'] for mask in masks], actions)
     add('actions', actions)
-    command_rows = np.asarray([i for i, target in enumerate(teachers) if target['kind'] != 'wait'], dtype=np.int64)
+    command_rows = np.asarray([i for i, target in enumerate(teachers) if target['kind'] not in UNITLESS_KINDS], dtype=np.int64)
     add('command_rows', command_rows)
     plan = {'values': values, 'categories': categories, 'command_rows': command_rows,
             'command_count': len(command_rows), 'batch': len(teachers), 'unit_tokens': 0}

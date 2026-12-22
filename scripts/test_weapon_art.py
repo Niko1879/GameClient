@@ -50,13 +50,15 @@ class WeaponArtTests(unittest.TestCase):
     def test_add_ons_and_drawn_bonuses_reach_any_seen_unit_and_exact_ones_own_units(self):
         theirs = [dict(e) for e in self.obs['known_nonowned_entities']]
         theirs[0].update(addon=2, morale=1 | 8)  # a propaganda Overlord in a horde
+        theirs[1:] = [dict(theirs[0], id=9001, addon=8, morale=0)]  # a terrorist's Combat Bike
         mine = [dict(e) for e in self.obs['own_entities']]
         mine[0].update(addon=1, morale=32, weapon_bonus=[1.25, 1.33, 1.5])
         plain, _ = self.trunk(self.config, self.obs)
         core, encoded = self.trunk(self.config, {**self.obs, 'own_entities': mine, 'known_nonowned_entities': theirs})
         art = encoded['weapon_art']
-        np.testing.assert_array_equal(art[encoded['ids'][theirs[0]['id']], 4:], [0, 1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0])
-        np.testing.assert_allclose(art[encoded['ids'][mine[0]['id']], 4:], [1, 0, 0, 0, 0, 0, 0, 0, 1, .25, .33, .5])
+        np.testing.assert_array_equal(art[encoded['ids'][theirs[0]['id']], 4:], [0, 1]+[0]*8+[1, 0, 0, 1, 0, 0, 0, 0, 0])
+        np.testing.assert_array_equal(np.flatnonzero(art[encoded['ids'][9001], 4:]), [7])
+        np.testing.assert_allclose(art[encoded['ids'][mine[0]['id']], 4:], [1]+[0]*14+[1, .25, .33, .5])
         self.assertFalse(np.array_equal(plain, core))
 
     def test_new_models_see_it_and_older_configs_keep_their_width(self):

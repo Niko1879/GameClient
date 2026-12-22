@@ -1,4 +1,4 @@
-"""China production scope preserves foreign observations/control and causal labels."""
+"""Every playable side's production is learned, captured producers' included; scripted sides' is not."""
 from collections import Counter
 import copy
 import json
@@ -12,7 +12,7 @@ from event_ingest import check_vocabulary
 from event_policy import default_config
 from event_dataset import EventDataset
 from event_store import feature_identity, write_shard
-from generals_identity import hierarchy_config, vanilla_china_production
+from generals_identity import hierarchy_config, every_production
 from generals_policy import NeuralPolicy, Unrepresentable
 from prepared_io import _write_json
 from replay_events import decisions, encoded_events
@@ -47,32 +47,67 @@ class ProductionScopeTests(unittest.TestCase):
         return dict(frame=frame,observation=copy.deepcopy(self.obs),actions=actions,unsupported=[],
             imitation_loss_mask=True,hold_ticks=6,terminal_sample=False)
 
-    def test_default_outputs_are_china_only_but_object_facts_are_complete(self):
-        self.assertEqual(self.config['production_scope'],'vanilla_china')
-        self.assertEqual(self.config['templates'],['ChinaPowerPlant','ChinaVehicleDozer'])
-        self.assertIn('GLATankScorpion',self.config['types'])
-        self.assertEqual(self.config['menus'],self.wide['menus'])
-        self.assertEqual(vanilla_china_production(self.wide),self.config)
-        wide = NeuralPolicy(self.wide,5)
-        encoded = wide.encoder.encode(self.obs,self.terrain,0)
-        for key in ('types','numeric','extra_numeric','queue_units','queue_upgrades','scalars','map_visibility','player_identity'):
-            np.testing.assert_array_equal(self.encoded[key],encoded[key])
-        self.assertNotEqual(feature_identity(self.policy),feature_identity(wide))
+    def test_outputs_cover_every_playable_side(self):
+        self.assertEqual(self.config['production_scope'],'every_faction')
+        self.assertEqual(self.config['templates'],['AmericaPowerPlant','ChinaPowerPlant','ChinaVehicleDozer','GLATankScorpion'])
+        self.assertEqual(every_production(self.wide),self.config)
+        for changes in (dict(production_scope='unsupported'),dict(base_faction='Boss')):
+            with self.assertRaises(ValueError): NeuralPolicy(dict(self.config,**changes))
 
-    def test_foreign_production_is_blocked_while_control_and_sale_remain_legal(self):
-        index = self.encoded['ids']
-        self.assertTrue(self.policy.actor_mask(self.encoded,'train')[index[20]])
-        self.assertFalse(self.policy.actor_mask(self.encoded,'train')[index[30]])
-        self.assertTrue(self.policy.actor_mask(self.encoded,'build')[index[10]])
-        self.assertFalse(self.policy.actor_mask(self.encoded,'build')[index[32]])
-        for action in (dict(kind='train',producer=30,template='GLATankScorpion'),
-                       dict(kind='build',builder=32,template='AmericaPowerPlant',position=[300,400,0])):
-            with self.assertRaises(Unrepresentable): self.policy.target(self.encoded,[action])
-        for action in (dict(kind='move',units=[31],position=[400,500,0]),
-                       dict(kind='attack',units=[31],target=99),
-                       dict(kind='stop',units=[31]),dict(kind='sell',units=[30]),
+    def captured(self):
+        """The observation with the captured producers' own menus available."""
+        obs=copy.deepcopy(self.obs)
+        for e in obs['own_entities']:
+            if e['id']==30: e['trainable_templates']=['GLATankScorpion']
+            if e['id']==32: e['buildable_templates']=['AmericaPowerPlant']
+        return obs
+
+    def test_captured_producers_offer_everything_they_can_make(self):
+        encoded=self.policy.encoder.encode(self.captured(),self.terrain,0)
+        train=dict(kind='train',producer=30,template='GLATankScorpion')
+        build=dict(kind='build',builder=32,template='AmericaPowerPlant',position=[300,400,0])
+        for action in (train,build,dict(kind='move',units=[31],position=[400,500,0]),
+                       dict(kind='attack',units=[31],target=99),dict(kind='sell',units=[30]),
                        dict(kind='rally',producer=30,position=[400,500,0])):
-            self.assertEqual(self.policy.target(self.encoded,[action])['kind'],action['kind'])
+            teacher=self.policy.target(encoded,[action])
+            self.assertEqual(teacher['kind'],action['kind'])
+            self.assertTrue(self.policy.live_mask(encoded)[self.policy.action_choice(teacher)])
+        # Nothing available now: masked, and the order is refused without ending the game.
+        with self.assertRaises(Unrepresentable): self.policy.target(self.encoded,[train])
+
+    def test_foreign_production_keeps_the_episode(self):
+        stop=[dict(kind='stop',units=[10])]
+        rows=[self.row(0,stop),self.row(30,[dict(kind='train',producer=30,template='GLATankScorpion')]),self.row(60,stop)]
+        rows[1]['observation']=self.captured()
+        game=dict(rows=rows,map=self.terrain,source_ticks_per_second=60,player=2,slot=0,replay_sha256=RECORDING)
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            result=write_shard(root/'shards/a.zip',[game],self.policy,dict(match_key='test:scope'))
+            episode,=result['index']['episodes']
+            self.assertEqual((episode['slot'],episode['faction'],episode['commands']),(0,'FactionChina',3))
+            _write_json(root/'dataset.json',dict(schema=1,kind='generals_event_dataset',config=self.config,
+                entries=[dict(result,path='shards/a.zip',match_key='test:scope',split='train')]))
+            loaded=[row for batch,_ in EventDataset(root/'dataset.json').batches('train',seed=3,epoch=0) for row in batch]
+            self.assertEqual(sorted(row['frame'] for row in loaded),[0,30,60])
+            teacher=next(row for row in loaded if row['frame']==30)
+            self.assertEqual(self.config['templates'][teacher['target']['template']],'GLATankScorpion')
+
+    def test_science_rows_train_the_selected_action_only(self):
+        from train_events import EventLearner
+        science=self.config['sciences'][0]
+        rows=[self.row(0,[dict(kind='stop',units=[10])]),self.row(30,[dict(kind='science',science=science)])]
+        rows[1]['observation']['player'].update(purchasable_sciences=[science],science_points=1)
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            result=write_shard(root/'shards/a.zip',[dict(rows=rows,map=self.terrain,source_ticks_per_second=60,player=2,
+                replay_sha256=RECORDING)],self.policy,dict(match_key='test:scope'))
+            _write_json(root/'dataset.json',dict(schema=1,kind='generals_event_dataset',config=self.config,
+                entries=[dict(result,path='shards/a.zip',match_key='test:scope',split='train')]))
+            loaded=[row for batch,_ in EventDataset(root/'dataset.json').batches('train',seed=3,epoch=0) for row in batch]
+        self.assertEqual({row['target']['kind'] for row in loaded},{'stop','science'})
+        for events in (loaded,[row for row in loaded if row['target']['kind']=='science']):
+            learner=EventLearner(self.policy,device='cpu',threads=1)
+            self.assertTrue(all(np.isfinite(value) for value in learner.batch(events,train=True).values()))
 
     def test_generals_production_is_learned_and_played_as_vanilla_twins(self):
         from generals_identity import production_twin
@@ -97,76 +132,6 @@ class ProductionScopeTests(unittest.TestCase):
         for row in rows: row['observation']=obs
         counts=Counter(); events=list(decisions(rows,self.config,counts))
         self.assertEqual([event['source']['frame'] for event in events],[0,30])
-        self.assertEqual(counts['truncated:production_scope'],0)
-
-    def test_chinese_producer_with_only_foreign_availability_is_not_selected(self):
-        obs=copy.deepcopy(self.obs)
-        obs['own_entities'][1]['trainable_templates']=['GLATankScorpion']
-        encoded=self.policy.encoder.encode(obs,self.terrain,0)
-        self.assertFalse(self.policy.actor_mask(encoded,'train').any())
-
-    def test_foreign_production_ends_episode(self):
-        stop=[dict(kind='stop',units=[10])]
-        train=[dict(kind='train',producer=20,template='ChinaVehicleDozer')]
-        for foreign in (dict(kind='train',producer=30,template='GLATankScorpion'),
-                        dict(kind='build',builder=32,template='AmericaPowerPlant',position=[300,400,0])):
-            rows=[self.row(0,stop),self.row(30,train),self.row(60,[foreign]),self.row(90,stop)]
-            counts=Counter(); events=list(decisions(rows,self.config,counts))
-            self.assertEqual([event['source']['frame'] for event in events],[0,30])
-            self.assertEqual(counts['excluded:production_scope'],1)
-            self.assertEqual(counts['truncated:production_scope'],1)
-            self.assertEqual(counts['production_scope_cutoff_frame'],60)
-            self.assertTrue(all(event['actions'] and event['actions'][0]['kind']!='sell' for event in events))
-
-    def test_cutoff_precedes_multi_action_and_unsupported_filters(self):
-        stop=dict(kind='stop',units=[10])
-        foreign=dict(kind='train',producer=30,template='GLATankScorpion')
-        for actions,unsupported in (([foreign],[]),([stop,foreign],[]),
-                                    ([foreign],[dict(name='unsupported')])):
-            row=self.row(10,actions); row['unsupported']=unsupported
-            counts=Counter()
-            events=list(decisions([self.row(0,[stop]),row,self.row(60,[stop])],self.config,counts))
-            self.assertEqual([event['source']['frame'] for event in events],[0])
-            self.assertEqual(counts['truncated:production_scope'],1)
-
-    def test_first_event_cutoff_does_not_consume_or_encode_the_suffix(self):
-        def rows():
-            yield self.row(0,[dict(kind='train',producer=30,template='GLATankScorpion')])
-            raise AssertionError('Consumed replay beyond its production cutoff')
-        counts=Counter()
-        self.assertEqual(list(encoded_events(self.policy,dict(rows=rows(),map=self.terrain,
-            source_ticks_per_second=60,player=2,replay_sha256=RECORDING),counts)),[])
-        self.assertEqual(counts['production_scope_cutoff_frame'],0)
-
-    def test_portable_shards_keep_scoped_targets_and_foreign_entities(self):
-        rows=[self.row(0,[dict(kind='stop',units=[10])]),
-              self.row(30,[dict(kind='train',producer=20,template='ChinaVehicleDozer')]),
-              self.row(60,[dict(kind='train',producer=30,template='GLATankScorpion')]),
-              self.row(90,[dict(kind='stop',units=[31])])]
-        game=dict(rows=rows,map=self.terrain,source_ticks_per_second=60,player=2,replay_sha256=RECORDING)
-        other=dict(rows=[self.row(0,[dict(kind='stop',units=[31])]),
-                         self.row(90,[dict(kind='stop',units=[31])])],
-                   map=self.terrain,source_ticks_per_second=60,player=3,replay_sha256=RECORDING)
-        with tempfile.TemporaryDirectory() as directory:
-            root=Path(directory)
-            result=write_shard(root/'shards/a.zip',[game,other],self.policy,dict(match_key='test:scope'))
-            self.assertEqual(result['index']['coverage']['excluded:production_scope:train'],1)
-            self.assertEqual(result['index']['coverage']['truncated:production_scope'],1)
-            self.assertNotIn('production_scope_cutoff_frame',result['index']['coverage'])
-            first,second=result['index']['episodes']
-            self.assertEqual(first['censored'],dict(reason='production_scope',frame=60))
-            self.assertNotIn('censored',second)
-            _write_json(root/'dataset.json',dict(schema=1,kind='generals_event_dataset',config=self.config,
-                entries=[dict(result,path='shards/a.zip',match_key='test:scope',split='train')]))
-            loaded=[row for batch,_ in EventDataset(root/'dataset.json').batches('train',seed=3,epoch=0) for row in batch]
-            self.assertEqual(sorted(row['frame'] for row in loaded if row['player']==2),[0,30])
-            self.assertEqual(sorted(row['frame'] for row in loaded if row['player']==3),[0,90])
-            teacher=next(row for row in loaded if row['frame']==30)
-            self.assertEqual(self.config['templates'][teacher['target']['template']],'ChinaVehicleDozer')
-            mask=teacher['encoded']['_training_legality']
-            self.assertFalse(mask['actor'][self.encoded['ids'][30]])
-            self.assertEqual(len(mask['template']),len(self.config['templates']))
-            self.assertIn(self.config['types'].index('GLATankScorpion'),teacher['encoded']['types'])
 
     def test_vocabulary_check_ignores_only_out_of_scope_production(self):
         check_vocabulary(self.config,self.wide)
@@ -175,25 +140,5 @@ class ProductionScopeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'ChinaMissingUnit'): check_vocabulary(self.config,observed)
         observed=copy.deepcopy(self.wide); observed['types'].append('UnknownEnemyUnit')
         with self.assertRaisesRegex(ValueError,'UnknownEnemyUnit'): check_vocabulary(self.config,observed)
-        for changes in (dict(production_scope='unsupported'),
-                        dict(templates=self.config['templates']+['GLATankScorpion'])):
-            with self.assertRaises(ValueError): NeuralPolicy(dict(self.config,**changes))
-
-    def test_cpu_training_uses_only_the_scoped_output_head(self):
-        from train_events import EventLearner
-        rows=[self.row(0,[dict(kind='stop',units=[10])]),
-              self.row(30,[dict(kind='train',producer=20,template='ChinaVehicleDozer')]),
-              self.row(60,[dict(kind='train',producer=30,template='GLATankScorpion')]),
-              self.row(90,[dict(kind='stop',units=[31])])]
-        events=list(encoded_events(self.policy,dict(rows=rows,map=self.terrain,
-            source_ticks_per_second=60,player=2,replay_sha256=RECORDING),Counter()))
-        learner=EventLearner(self.policy,device='cpu',threads=1)
-        result=learner.batch(events,train=True)
-        # The flat action holds one train and one build entry per scoped template (two here).
-        kinds=learner.model.reference.actions[:,0]
-        self.assertEqual([int((kinds==learner.model.reference.kinds.index(k)).sum()) for k in ('build','train')],[2,2])
-        self.assertEqual(learner.model.weights['action_w'].shape[1],len(kinds))
-        self.assertTrue(all(np.isfinite(value) for value in result.values()))
-        self.assertEqual([event['frame'] for event in events],[0,30])
 
 if __name__ == '__main__': unittest.main()

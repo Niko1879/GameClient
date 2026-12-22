@@ -26,20 +26,45 @@ def family_child(inbox,outbox):
     child.wait()
 
 
+def listing(first,second):
+    side=lambda name,rating:f'{name} p +1 Seasonal: 900 \u2192 901 +1 Overall: {rating} \u2192 {rating+1}'
+    return json.dumps(dict(factions=['China','GLA'],text='0 '+side('China',first)+' VS '+side('GLA',second)))
+
+
+STRONG=listing(1600,1300)
+
+
 class QueueTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
         self.path=self.root/'catalog.sqlite3';self.db=core.connect(self.path)
         self.db.execute('''CREATE TABLE replay(match_key TEXT PRIMARY KEY,raw_path TEXT,
-            raw_sha256 TEXT,raw_status TEXT)''')
+            raw_sha256 TEXT,raw_status TEXT,listing_json TEXT)''')
+        table=patch.object(core.export_players,'TABLE',self.root/'players.sqlite3');table.start();self.addCleanup(table.stop)
         self.identity=dict(pipeline='p',feature_key='f',engine_sha256='e')
 
     def tearDown(self):self.db.close();self.temp.cleanup()
 
-    def raw(self,key,sha,path='216B3EEA/match_100.rep'):
-        self.db.execute('INSERT INTO replay VALUES(?,?,?,?)',(key,path,sha,'downloaded'));self.db.commit()
+    def raw(self,key,sha,path='216B3EEA/match_100.rep',listing=STRONG):
+        self.db.execute('INSERT INTO replay VALUES(?,?,?,?,?)',(key,path,sha,'downloaded',listing));self.db.commit()
 
     def inventory(self,reserve=None):return core.inventory(self.db,self.identity,reserve or {'matches':[]})
+
+    def test_only_players_rated_1500_are_exported(self):
+        self.raw('pgo:100','a'*64);self.raw('pgo:101','b'*64,listing=listing(1499,1300))
+        self.raw('pgo:102','c'*64,listing=listing(1400,1500));self.raw('pgo:103','d'*64,listing=None)
+        self.inventory()
+        status=dict(self.db.execute('SELECT match_key,status FROM conversion_job').fetchall())
+        self.assertEqual(status,{'pgo:100':'pending','pgo:101':'excluded','pgo:102':'pending','pgo:103':'excluded'})
+        # Positions follow the lobby's occupied slots, whatever their numbers.
+        header=dict(players=[dict(slot=0),dict(slot=3)])
+        self.assertEqual([core.export_players.slots(k,header) for k in ('pgo:100','pgo:101','pgo:102')],[[0],[],[3]])
+        with self.assertRaises(ValueError):core.export_players.slots('pgo:999',header)
+
+    def test_estimated_ratings_get_an_allowance(self):
+        rated=lambda rating,estimated:core.export_players.qualifies(dict(rating=rating,estimated=estimated))
+        self.assertEqual([rated(1500,False),rated(1499,False),rated(1400,True),rated(1399,True),rated(None,True)],
+                         [True,False,True,False,False])
 
     def test_restart_recovers_only_unfinished_work_and_preserves_rejections(self):
         self.raw('pgo:100','a'*64);self.raw('pgo:101','b'*64)
