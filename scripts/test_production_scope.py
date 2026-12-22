@@ -109,6 +109,23 @@ class ProductionScopeTests(unittest.TestCase):
             learner=EventLearner(self.policy,device='cpu',threads=1)
             self.assertTrue(all(np.isfinite(value) for value in learner.batch(events,train=True).values()))
 
+    def test_entity_tracks_link_rows_by_first_sight(self):
+        base = copy.deepcopy(self.obs)
+        later = copy.deepcopy(base)
+        gone = later['own_entities'].pop()
+        later['known_nonowned_entities'].append(
+            {**later['known_nonowned_entities'][0], 'id': 3})  # a low engine ID, seen late
+        rows = [{**self.row(frame, [dict(kind='stop', units=[10])]), 'observation': obs}
+                for frame, obs in ((0, base), (30, later), (60, base))]
+        stored = list(encoded_events(self.policy, dict(rows=rows, map=self.terrain, source_ticks_per_second=60, player=2,
+                                                       replay_sha256=RECORDING), Counter()))
+        self.assertEqual(len(stored), 3)
+        linked = [dict(zip((e['id'] for e in row['encoded']['entities']), row['encoded']['entity_tracks'].tolist())) for row in stored]
+        self.assertEqual(linked[0], linked[2])
+        self.assertNotIn(gone['id'], linked[1])
+        self.assertEqual({k: v for k, v in linked[1].items() if k != 3}, {k: v for k, v in linked[0].items() if k != gone['id']})
+        self.assertEqual(linked[1][3], len(linked[0])+1)
+
     def test_generals_production_is_learned_and_played_as_vanilla_twins(self):
         from generals_identity import production_twin
         self.assertEqual(production_twin(self.config,'Nuke_ChinaVehicleDozer'),'ChinaVehicleDozer')

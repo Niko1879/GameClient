@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from itertools import chain
 
+import numpy as np
+
 from generals_policy import KINDS, Unrepresentable, initial_home
 
 
@@ -107,9 +109,15 @@ def encoded_events(policy, game, counts):
     if first is None:
         return
     validate = EventValidator(policy, game, counts, first['observation'])
+    tracks = {}
     for event in decisions(chain([first], iterator), policy.config, counts, validate=validate):
         row = event['prepared']
         target = row['target']
+        # Which entity of one row is which of another (22 Dec 2026), for a later memory: nothing else stored links them.
+        # Never a model input. Numbered by first sight in this player's episode: engine IDs would tell how much the
+        # enemy has built.
+        row['encoded']['entity_tracks'] = np.asarray(
+            [tracks.setdefault(e['id'], len(tracks)+1) for e in row['encoded']['entities']] or [0], dtype=np.int32)
         counts['decisions'] += 1
         counts['defers' if target['kind'] == 'wait' else 'commands'] += 1
         counts['retained_kind:'+target['kind']] += 1

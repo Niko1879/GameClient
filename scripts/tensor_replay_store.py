@@ -20,7 +20,7 @@ ARRAY_FIELDS = ('numeric', 'extra_numeric', 'production_ready', 'types', 'queue_
                 'task_numeric', 'task_relations', 'task_relation_valid', 'task_relation_features',
                 'entity_upgrades', 'entity_commands', 'entity_command_states', 'player_flags', 'purchasable_sciences',
                 'effect_numeric', 'effect_types', 'effect_powers', 'references', 'ground_key', 'weapon_art',
-                'battle_plans')
+                'battle_plans', 'entity_tracks')
 MASK_FIELDS = ('owners', 'visible', 'verb', 'action', 'actor', 'unit_masks', 'target',
                'template', 'command', 'slot', 'cell', 'offset')
 LIST_FIELDS = ('unit_choices', 'selected')
