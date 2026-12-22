@@ -2693,9 +2693,9 @@
       "AmericaJetAircraftCarrierRaptor"
     ]
   },
-  "engine_git_sha": "664b737afef3bd4b5e71f077e6729d361fe5592a",
+  "engine_git_sha": "f6a2b6c62e8d20054c4e26e9340b456590678bf3",
   "engine_git_dirty": true,
-  "engine_exe_crc": 1865158411,
+  "engine_exe_crc": 2853822963,
   "template_catalog": {
     "2117": "1500DollarCrate",
     "2116": "SupplyDropZoneCrate",
@@ -6216,47 +6216,50 @@
       }
     },
     "aliases": {
-      "Command_DetonateConvoyTruckNuke": "Command_BombTruckDetonateNow",
+      "Chem_Command_AmbushFromShortcut": "Chem_Command_Ambush",
+      "GC_Chem_Command_AmbushFromShortcut": "Chem_Command_Ambush",
       "AirF_Command_A10ThunderboltMissileStrikeFromShortcut": "AirF_Command_A10ThunderboltMissileStrike",
       "AirF_Command_DaisyCutterFromShortcut": "AirF_Command_DaisyCutter",
-      "Command_UpgradeGLAAPBullets": "Chem_Command_UpgradeGLAAPBullets",
       "Command_AmericaMissileDefenderLaserGuidedMissiles": "AirF_Command_AmericaMissileDefenderLaserGuidedMissiles",
-      "Command_AmbushFromShortcut": "Chem_Command_Ambush",
-      "AirF_Command_CarpetBombFromShortcut": "AirF_Command_CarpetBomb",
-      "GC_Chem_Command_AmbushFromShortcut": "Chem_Command_Ambush",
-      "Command_SelectBattleshipsFromShortcut": "Command_BattleshipFireViaSpecialPower",
-      "AirF_Command_SpectreGunshipFromShortcut": "AirF_Command_SpectreGunship",
-      "Command_UpgradeAmericaLaserMissiles": "AirF_Command_UpgradeAmericaLaserMissiles",
-      "Lazr_Command_ConstructAmericaVehicleBattleDrone": "Command_ConstructAmericaVehicleBattleDrone",
-      "Command_UpgradeChinaNationalism": "Boss_Command_UpgradeChinaNationalism",
-      "Command_GLAExplosiveWarhead": "Command_AmericaRangerSwitchToMachineGun",
-      "Chem_Command_AmbushFromShortcut": "Chem_Command_Ambush",
-      "GC_Chem_Command_Ambush": "Chem_Command_Ambush",
-      "Command_Ambush": "Chem_Command_Ambush",
-      "GC_Chem_Command_UpgradeGLAAnthraxGamma": "Chem_Command_UpgradeGLAAnthraxGamma",
-      "Command_A10ThunderboltMissileStrikeFromShortcut": "Command_A10ThunderboltMissileStrike",
-      "Command_AnthraxBombFromShortcut": "Command_AnthraxBomb",
-      "Command_ChinaTankECMDisableVehicle": "Command_AircraftCarrierFire",
-      "Infa_Command_ChinaInfantryHackerVehicleHack": "Command_ChinaInfantryBlackLotusVehicleHack",
-      "Command_ChinaNukeWarhead": "Command_AmericaRangerSwitchToMachineGun",
-      "Command_ParadropFromShortcut": "Command_Paradrop",
-      "Command_ArtilleryBarrageFromShortcut": "Command_ArtilleryBarrage",
-      "Command_CarpetBombFromShortcut": "Command_CarpetBomb",
-      "Command_DetonateFakeBuilding": "Command_BombTruckDetonateNow",
-      "Slth_Command_BattleBusBuildSlthTrap": "Command_BombTruckDetonateNow",
-      "Command_ColonelBurtonDetonateCharges": "Command_CIAAgentDetonateCharges",
-      "Command_ColonelBurtonRemoteDemoCharge": "Command_CIAAgentRemoteDemoCharge",
       "Command_CIAIntelligenceFromShortcut": "Command_CIAIntelligence",
       "Command_NapalmStrikeFromShortcut": "Command_NapalmStrike",
       "Command_ColonelBurtonTimedDemoCharge": "Command_CIAAgentTimedDemoCharge",
+      "GC_Chem_Command_Ambush": "Chem_Command_Ambush",
+      "Command_Ambush": "Chem_Command_Ambush",
+      "AirF_Command_CarpetBombFromShortcut": "AirF_Command_CarpetBomb",
+      "Command_DetonateFakeBuilding": "Command_BombTruckDetonateNow",
+      "Command_ParadropFromShortcut": "Command_Paradrop",
+      "Command_UpgradeGLAAPBullets": "Chem_Command_UpgradeGLAAPBullets",
+      "AirF_Command_SpectreGunshipFromShortcut": "AirF_Command_SpectreGunship",
+      "Infa_Command_UpgradeChinaRedguardCaptureBuilding": "Command_UpgradeAmericaRangerCaptureBuilding",
+      "Command_ScudStormFromShortcut": "Command_ScudStorm",
+      "Command_UpgradeAmericaLaserMissiles": "AirF_Command_UpgradeAmericaLaserMissiles",
+      "Command_DetonateConvoyTruckNuke": "Command_BombTruckDetonateNow",
+      "Command_UpgradeChinaNationalism": "Boss_Command_UpgradeChinaNationalism",
+      "Command_AmbushFromShortcut": "Chem_Command_Ambush",
+      "Command_ColonelBurtonDetonateCharges": "Command_CIAAgentDetonateCharges",
+      "Command_AnthraxBombFromShortcut": "Command_AnthraxBomb",
+      "GC_Chem_Command_UpgradeGLAAnthraxGamma": "Chem_Command_UpgradeGLAAnthraxGamma",
+      "Command_CarpetBombFromShortcut": "Command_CarpetBomb",
+      "Slth_Command_BattleBusBuildSlthTrap": "Command_BombTruckDetonateNow",
+      "Command_A10ThunderboltMissileStrikeFromShortcut": "Command_A10ThunderboltMissileStrike",
+      "Command_ChinaTankECMDisableVehicle": "Command_AircraftCarrierFire",
+      "Command_ChinaNukeWarhead": "Command_AmericaRangerSwitchToMachineGun",
+      "Command_GLAExplosiveWarhead": "Command_AmericaRangerSwitchToMachineGun",
+      "Command_ArtilleryBarrageFromShortcut": "Command_ArtilleryBarrage",
+      "Command_SelectBattleshipsFromShortcut": "Command_BattleshipFireViaSpecialPower",
+      "Command_ColonelBurtonRemoteDemoCharge": "Command_CIAAgentRemoteDemoCharge",
+      "SupW_Command_CruiseMissileFromShortcut": "SupW_Command_CruiseMissile",
       "Command_SpySatelliteScanFromShortcut": "Command_SpySatelliteScan",
       "Command_CashHackFromShortcut": "Command_CashHack",
       "Command_ChinaCarpetBombFromShortcut": "Command_ChinaCarpetBomb",
       "Command_GLAToxinTractorContaminateGround": "Command_ChinaDragonTankFireWall",
       "Command_EMPPulseFromShortcut": "Command_EMPPulse",
+      "Infa_Command_ChinaInfantryHackerVehicleHack": "Command_ChinaInfantryBlackLotusVehicleHack",
       "Command_EmptyCrawler": "Command_ChinookUnload",
       "Command_Evacuate": "Command_ChinookUnload",
       "Command_ClusterMinesFromShortcut": "Command_ClusterMines",
+      "Lazr_Command_ConstructAmericaVehicleBattleDrone": "Command_ConstructAmericaVehicleBattleDrone",
       "SupW_Command_ConstructAmericaVehicleBattleDrone": "Command_ConstructAmericaVehicleBattleDrone",
       "Lazr_Command_ConstructAmericaVehicleHellfireDrone": "Command_ConstructAmericaVehicleHellfireDrone",
       "SupW_Command_ConstructAmericaVehicleHellfireDrone": "Command_ConstructAmericaVehicleHellfireDrone",
@@ -6276,29 +6279,26 @@
       "Command_LeafletDropFromShortcut": "Command_LeafletDrop",
       "Command_NeutronMissileFromShortcut": "Command_NeutronMissile",
       "Nuke_Command_NeutronMissile": "Command_NeutronMissile",
-      "Early_Command_EmergencyRepairFromShortcut": "Early_Command_EmergencyRepair",
       "Command_RadarVanScanFromShortcut": "Command_RadarVanScan",
-      "Command_SpyDroneFromShortcut": "Command_SpyDrone",
-      "Command_ScudStormFromShortcut": "Command_ScudStorm",
       "Command_SneakAttackFromShortcut": "Command_SneakAttack",
       "Command_SpectreGunshipFromShortcut": "Command_SpectreGunship",
-      "Tank_Command_UpgradeChinaOverlordGattlingCannon": "Command_UpgradeChinaOverlordGattlingCannon",
+      "Command_SpyDroneFromShortcut": "Command_SpyDrone",
       "Infa_Command_ParadropFromShortcut": "Infa_Command_Paradrop",
-      "Early_Command_FrenzyFromShortcut": "Early_Command_Frenzy",
+      "Early_Command_EmergencyRepairFromShortcut": "Early_Command_EmergencyRepair",
       "Command_UpgradeChinaRedguardCaptureBuilding": "Command_UpgradeAmericaRangerCaptureBuilding",
-      "Early_Command_ChinaCarpetBombFromShortcut": "Early_Command_ChinaCarpetBomb",
       "Command_UpgradeGLARebelCaptureBuilding": "Command_UpgradeAmericaRangerCaptureBuilding",
-      "Infa_Command_UpgradeChinaRedguardCaptureBuilding": "Command_UpgradeAmericaRangerCaptureBuilding",
       "Infa_Command_UpgradeChinaAircraftArmor": "Command_UpgradeChinaAircraftArmor",
       "Tank_Command_UpgradeChinaNuclearTanks": "Command_UpgradeChinaNuclearTanks",
+      "Tank_Command_UpgradeChinaOverlordGattlingCannon": "Command_UpgradeChinaOverlordGattlingCannon",
       "Tank_Command_UpgradeChinaUraniumShells": "Command_UpgradeChinaUraniumShells",
+      "Early_Command_ChinaCarpetBombFromShortcut": "Early_Command_ChinaCarpetBomb",
       "SupW_Command_NeutronMissileFromShortcut": "SupW_Command_NeutronMissile",
+      "Early_Command_FrenzyFromShortcut": "Early_Command_Frenzy",
       "Early_Command_LeafletDropFromShortcut": "Early_Command_LeafletDrop",
       "Lazr_Command_FireLaserCannonFromShortcut": "Lazr_Command_FireLaserCannon",
       "Nuke_Command_ChinaCarpetBombFromShortcut": "Nuke_Command_ChinaCarpetBomb",
       "Nuke_Command_NukeDropFromShortcut": "Nuke_Command_NukeDrop",
       "Slth_Command_GPSScramblerFromShortcut": "Slth_Command_GPSScrambler",
-      "SupW_Command_CruiseMissileFromShortcut": "SupW_Command_CruiseMissile",
       "Tank_Command_TankParadropFromShortcut": "Tank_Command_TankParadrop"
     },
     "menus": {
@@ -6452,7 +6452,8 @@
       ],
       "Chem_GLAInfantryWorker": [
         "Command_UpgradeGLAWorkerFakeCommandSet",
-        "Command_DisarmMinesAtPosition"
+        "Command_DisarmMinesAtPosition",
+        "Command_UpgradeGLAWorkerRealCommandSet"
       ],
       "Chem_GLAInfantryRebel": [
         "Command_GLAInfantryRebelCaptureBuilding"
@@ -6546,7 +6547,8 @@
       ],
       "Slth_GLAInfantryWorker": [
         "Command_UpgradeGLAWorkerFakeCommandSet",
-        "Command_DisarmMinesAtPosition"
+        "Command_DisarmMinesAtPosition",
+        "Command_UpgradeGLAWorkerRealCommandSet"
       ],
       "Slth_GLAInfantryRebel": [
         "Command_GLAInfantryRebelCaptureBuilding"
@@ -6624,22 +6626,37 @@
         "Command_BecomeRealGLAArmsDealer"
       ],
       "Demo_GLAVehicleToxinTruck": [
-        "Command_ChinaDragonTankFireWall"
+        "Command_ChinaDragonTankFireWall",
+        "Demo_Command_TertiarySuicide"
       ],
       "Demo_GLAVehicleTechnicalChassisTwo": [
-        "Command_ChinookUnload"
+        "Command_ChinookUnload",
+        "Demo_Command_TertiarySuicide"
       ],
       "Demo_GLAVehicleTechnicalChassisThree": [
-        "Command_ChinookUnload"
+        "Command_ChinookUnload",
+        "Demo_Command_TertiarySuicide"
       ],
       "Demo_GLAVehicleTechnicalChassisOne": [
-        "Command_ChinookUnload"
+        "Command_ChinookUnload",
+        "Demo_Command_TertiarySuicide"
+      ],
+      "Demo_GLAVehicleScudLauncher": [
+        "Demo_Command_TertiarySuicide"
+      ],
+      "Demo_GLAVehicleRocketBuggy": [
+        "Demo_Command_TertiarySuicide"
       ],
       "Demo_GLAVehicleRadarVan": [
-        "Command_RadarVanScan"
+        "Command_RadarVanScan",
+        "Demo_Command_TertiarySuicide"
+      ],
+      "Demo_GLAVehicleQuadCannon": [
+        "Demo_Command_TertiarySuicide"
       ],
       "Demo_GLAVehicleCombatBike": [
-        "Command_ScuttleCombatBike"
+        "Command_ScuttleCombatBike",
+        "Demo_Command_TertiarySuicide"
       ],
       "Demo_GLAVehicleBombTruck": [
         "Command_DisguiseAsVehicle",
@@ -6647,29 +6664,50 @@
         "Command_UpgradeGLABombTruckHighExplosiveBomb"
       ],
       "Demo_GLAVehicleBattleBus": [
-        "Command_ChinookUnload"
+        "Command_ChinookUnload",
+        "Demo_Command_TertiarySuicide"
+      ],
+      "Demo_GLATankScorpion": [
+        "Demo_Command_TertiarySuicide"
+      ],
+      "Demo_GLATankMarauder": [
+        "Demo_Command_TertiarySuicide"
       ],
       "Demo_GLAInfantryWorker": [
         "Demo_Command_TertiarySuicide",
         "Command_UpgradeGLAWorkerFakeCommandSet",
-        "Command_DisarmMinesAtPosition"
+        "Command_DisarmMinesAtPosition",
+        "Command_UpgradeGLAWorkerRealCommandSet"
+      ],
+      "Demo_GLAInfantryTunnelDefender": [
+        "Demo_Command_TertiarySuicide"
       ],
       "Demo_GLAInfantryStingerSoldier": [
         "Command_GLAInfantryRebelCaptureBuilding",
-        "Command_GLAInfantryRebelBoobyTrapAttack"
+        "Command_GLAInfantryRebelBoobyTrapAttack",
+        "Demo_Command_TertiarySuicide"
       ],
       "Demo_GLAInfantryRebel": [
         "Command_GLAInfantryRebelCaptureBuilding",
-        "Command_GLAInfantryRebelBoobyTrapAttack"
+        "Command_GLAInfantryRebelBoobyTrapAttack",
+        "Demo_Command_TertiarySuicide"
       ],
       "Demo_GLAInfantryJarmenKell": [
         "Command_GLAInfantryJarmenKellSnipeVehicleAttack",
         "Demo_Command_KellTimedDemoCharge",
         "Demo_Command_KellRemoteDemoCharge",
-        "Demo_Command_KellDetonateCharges"
+        "Demo_Command_KellDetonateCharges",
+        "Demo_Command_TertiarySuicide"
+      ],
+      "Demo_GLAInfantryHijacker": [
+        "Demo_Command_TertiarySuicide"
       ],
       "Demo_GLATunnelNetwork": [
-        "Command_TunnelEvacuate"
+        "Command_TunnelEvacuate",
+        "Demo_Command_TertiarySuicide"
+      ],
+      "Demo_GLAStingerSite": [
+        "Demo_Command_TertiarySuicide"
       ],
       "Demo_GLASneakAttackTunnelNetwork": [
         "Command_ChinookUnload"
@@ -6766,7 +6804,8 @@
       ],
       "GLAInfantryWorker": [
         "Command_UpgradeGLAWorkerFakeCommandSet",
-        "Command_DisarmMinesAtPosition"
+        "Command_DisarmMinesAtPosition",
+        "Command_UpgradeGLAWorkerRealCommandSet"
       ],
       "GLAInfantryRebel": [
         "Command_GLAInfantryRebelCaptureBuilding",
@@ -6909,34 +6948,42 @@
       "Tank_ChinaWarFactory": [
         "Command_UpgradeChinaChainGuns",
         "Command_UpgradeChinaBlackNapalm",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Tank_ChinaSupplyCenter": [
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Tank_ChinaPropagandaCenter": [
         "Boss_Command_UpgradeChinaNationalism",
         "Tank_Command_UpgradeChinaAutoLoader",
         "Command_UpgradeChinaSubliminalMessaging",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Tank_ChinaPowerPlant": [
         "Command_Overcharge",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Tank_ChinaNuclearMissileLauncher": [
         "Command_NeutronMissile",
         "Command_UpgradeChinaUraniumShells",
         "Command_UpgradeChinaNuclearTanks",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Tank_ChinaInternetCenter": [
         "Command_ChinookUnload",
         "Command_UpgradeChinaSatelliteHackOne",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines",
+        "Command_UpgradeChinaSatelliteHackTwo"
       ],
       "Tank_ChinaGattlingCannon": [
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Tank_ChinaCommandCenter": [
         "Command_ChinaCarpetBomb",
@@ -6948,19 +6995,23 @@
         "Command_EMPPulse",
         "Command_UpgradeChinaRadar",
         "Command_Frenzy",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Tank_ChinaBunker": [
         "Command_ChinookUnload",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Tank_ChinaBarracks": [
         "Command_UpgradeAmericaRangerCaptureBuilding",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Tank_ChinaAirfield": [
         "Command_UpgradeChinaAircraftArmor",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Nuke_ChinaVehicleTroopCrawler": [
         "Command_ChinookUnload"
@@ -6986,7 +7037,8 @@
       "Nuke_ChinaTankOverlord": [
         "Command_UpgradeChinaOverlordBattleBunker",
         "Command_UpgradeChinaOverlordGattlingCannon",
-        "Command_UpgradeChinaOverlordPropagandaTower"
+        "Command_UpgradeChinaOverlordPropagandaTower",
+        "Command_ChinookUnload"
       ],
       "Nuke_ChinaTankECM": [
         "Command_AircraftCarrierFire"
@@ -7019,34 +7071,42 @@
       "Nuke_ChinaWarFactory": [
         "Command_UpgradeChinaChainGuns",
         "Command_UpgradeChinaBlackNapalm",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Nuke_ChinaSupplyCenter": [
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Nuke_ChinaPropagandaCenter": [
         "Boss_Command_UpgradeChinaNationalism",
         "Nuke_Command_UpgradeChinaIsotopeStability",
         "Command_UpgradeChinaSubliminalMessaging",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Nuke_ChinaPowerPlant": [
         "Command_Overcharge",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Nuke_ChinaNuclearMissileLauncher": [
         "Command_NeutronMissile",
         "Command_UpgradeChinaNeutronShells",
         "Command_UpgradeChinaTacticalNukeMig",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Nuke_ChinaInternetCenter": [
         "Command_ChinookUnload",
         "Command_UpgradeChinaSatelliteHackOne",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines",
+        "Command_UpgradeChinaSatelliteHackTwo"
       ],
       "Nuke_ChinaGattlingCannon": [
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Nuke_ChinaCommandCenter": [
         "Nuke_Command_ChinaCarpetBomb",
@@ -7058,19 +7118,23 @@
         "Command_EMPPulse",
         "Command_UpgradeChinaRadar",
         "Command_Frenzy",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Nuke_ChinaBunker": [
         "Command_ChinookUnload",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Nuke_ChinaBarracks": [
         "Command_UpgradeAmericaRangerCaptureBuilding",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Nuke_ChinaAirfield": [
         "Command_UpgradeChinaAircraftArmor",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Infa_ChinaVehicleTroopCrawler": [
         "Command_ChinookUnload"
@@ -7085,7 +7149,8 @@
       "Infa_ChinaVehicleHelix": [
         "Command_UpgradeChinaHelixNapalmBomb",
         "Infa_Command_UpgradeChinaHelixBattleBunker",
-        "Command_ChinookUnload"
+        "Command_ChinookUnload",
+        "Command_ChinaHelixDropNapalmBomb"
       ],
       "Infa_ChinaVehicleDozer": [
         "Command_DisarmMinesAtPosition"
@@ -7122,32 +7187,40 @@
       "Infa_ChinaWarFactory": [
         "Command_UpgradeChinaChainGuns",
         "Command_UpgradeChinaBlackNapalm",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Infa_ChinaSupplyCenter": [
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Infa_ChinaPropagandaCenter": [
         "Command_UpgradeChinaFanaticism",
         "Command_UpgradeChinaSubliminalMessaging",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Infa_ChinaPowerPlant": [
         "Command_Overcharge",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Infa_ChinaNuclearMissileLauncher": [
         "Command_NeutronMissile",
         "Command_UpgradeChinaNeutronShells",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Infa_ChinaInternetCenter": [
         "Command_ChinookUnload",
         "Command_UpgradeChinaSatelliteHackOne",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines",
+        "Command_UpgradeChinaSatelliteHackTwo"
       ],
       "Infa_ChinaGattlingCannon": [
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Infa_ChinaCommandCenter": [
         "Early_Command_ChinaCarpetBomb",
@@ -7158,7 +7231,10 @@
         "Command_EMPPulse",
         "Command_UpgradeChinaRadar",
         "Early_Command_Frenzy",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_ChinaCarpetBomb",
+        "Command_NapalmStrike",
+        "Command_UpgradeEMPMines"
       ],
       "Infa_ChinaBunker": [
         "Command_ChinookUnload",
@@ -7166,11 +7242,13 @@
       ],
       "Infa_ChinaBarracks": [
         "Command_UpgradeAmericaRangerCaptureBuilding",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Infa_ChinaAirfield": [
         "Command_UpgradeChinaAircraftArmor",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "ChinaVehicleTroopCrawlerEmpty": [
         "Command_ChinookUnload"
@@ -7199,7 +7277,8 @@
       "ChinaTankOverlord": [
         "Command_UpgradeChinaOverlordBattleBunker",
         "Command_UpgradeChinaOverlordGattlingCannon",
-        "Command_UpgradeChinaOverlordPropagandaTower"
+        "Command_UpgradeChinaOverlordPropagandaTower",
+        "Command_ChinookUnload"
       ],
       "ChinaTankECM": [
         "Command_AircraftCarrierFire"
@@ -7239,34 +7318,42 @@
       "ChinaWarFactory": [
         "Command_UpgradeChinaChainGuns",
         "Command_UpgradeChinaBlackNapalm",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "ChinaSupplyCenter": [
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "ChinaPropagandaCenter": [
         "Boss_Command_UpgradeChinaNationalism",
         "Command_UpgradeChinaSubliminalMessaging",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "ChinaPowerPlant": [
         "Command_Overcharge",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "ChinaNuclearMissileLauncher": [
         "Command_NeutronMissile",
         "Command_UpgradeChinaUraniumShells",
         "Command_UpgradeChinaNuclearTanks",
         "Command_UpgradeChinaNeutronShells",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "ChinaInternetCenter": [
         "Command_ChinookUnload",
         "Command_UpgradeChinaSatelliteHackOne",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines",
+        "Command_UpgradeChinaSatelliteHackTwo"
       ],
       "ChinaGattlingCannon": [
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "ChinaCommandCenter": [
         "Early_Command_ChinaCarpetBomb",
@@ -7278,19 +7365,23 @@
         "Command_EMPPulse",
         "Command_UpgradeChinaRadar",
         "Command_Frenzy",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "ChinaBunker": [
         "Command_ChinookUnload",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "ChinaBarracks": [
         "Command_UpgradeAmericaRangerCaptureBuilding",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "ChinaAirfield": [
         "Command_UpgradeChinaAircraftArmor",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Boss_VehicleTomahawk": [
         "Command_ConstructAmericaVehicleBattleDrone",
@@ -7316,7 +7407,8 @@
       "Boss_TankOverlord": [
         "Command_UpgradeChinaOverlordBattleBunker",
         "Command_UpgradeChinaOverlordGattlingCannon",
-        "Command_UpgradeChinaOverlordPropagandaTower"
+        "Command_UpgradeChinaOverlordPropagandaTower",
+        "Command_ChinookUnload"
       ],
       "Boss_TankDragon": [
         "Command_ChinaDragonTankFireWall"
@@ -7355,14 +7447,17 @@
       "Boss_WarFactory": [
         "Command_UpgradeChinaBlackNapalm",
         "Command_UpgradeChinaChainGuns",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Boss_TunnelNetwork": [
         "Command_TunnelEvacuate",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Boss_SupplyCenter": [
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Boss_ScudStorm": [
         "Command_ScudStorm",
@@ -7373,17 +7468,20 @@
       ],
       "Boss_PowerPlant": [
         "Command_UpgradeAmericaAdvancedControlRods",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Boss_PatriotBattery": [
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Boss_ParticleCannonUplink": [
         "Command_FireParticleUplinkCannon",
         "Command_UpgradeAmericaSentryDroneGun",
         "Command_UpgradeAmericaCompositeArmor",
         "Command_UpgradeAmericaAdvancedTraining",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Boss_NuclearMissileLauncher": [
         "Command_NeutronMissile",
@@ -7392,10 +7490,12 @@
         "Command_UpgradeChinaNuclearTanks",
         "Command_UpgradeChinaUraniumShells",
         "Command_UpgradeChinaNeutronShells",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Boss_GattlingCannon": [
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Boss_CommandCenter": [
         "Command_ArtilleryBarrage",
@@ -7405,21 +7505,25 @@
         "Command_SneakAttack",
         "Command_ChinaCarpetBomb",
         "Command_UpgradeChinaRadar",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Boss_Bunker": [
         "Command_ChinookUnload",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Boss_Barracks": [
         "Command_UpgradeAmericaRangerCaptureBuilding",
         "Command_UpgradeAmericaChemicalSuits",
         "Command_UpgradeAmericaRangerFlashBangGrenade",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "Boss_Airfield": [
         "Command_UpgradeChinaAircraftArmor",
-        "Command_UpgradeChinaMines"
+        "Command_UpgradeChinaMines",
+        "Command_UpgradeEMPMines"
       ],
       "SupW_AmericaVehicleTomahawk": [
         "Command_ConstructAmericaVehicleBattleDrone",
@@ -8015,7 +8119,8 @@
       ],
       "CINE_CheeringWorker": [
         "Command_UpgradeGLAWorkerFakeCommandSet",
-        "Command_DisarmMinesAtPosition"
+        "Command_DisarmMinesAtPosition",
+        "Command_UpgradeGLAWorkerRealCommandSet"
       ],
       "CINE_CheeringRebel02": [
         "Command_GLAInfantryRebelCaptureBuilding",
@@ -8045,7 +8150,8 @@
       "CINE_ChinaTankOverlord": [
         "Command_UpgradeChinaOverlordBattleBunker",
         "Command_UpgradeChinaOverlordGattlingCannon",
-        "Command_UpgradeChinaOverlordPropagandaTower"
+        "Command_UpgradeChinaOverlordPropagandaTower",
+        "Command_ChinookUnload"
       ],
       "CINE_ChinaTankDragon": [
         "Command_ChinaDragonTankFireWall"
@@ -8727,5 +8833,5 @@
     ]
   },
   "request_id": 0,
-  "engine_exe_sha256": "32cd199170cbddf822879e3ec0d097d7a955118c3f5964e707d4f6668318224b"
+  "engine_exe_sha256": "3dba9c7d370d00001e66e013bf5a59f8d934923c74a6d4c0ffa06bd678c378c9"
 }

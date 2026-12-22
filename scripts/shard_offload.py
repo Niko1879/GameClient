@@ -29,6 +29,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import traceback
 
 from engine_runtime import disable_power_throttling
 
@@ -202,7 +203,8 @@ class Offloader:
         sha, size, index = self.upload(group, part)
         self.record(group, sha, size)
         self.delete_local([s['name'] for s in group['shards']])
-        part.unlink(); index.unlink(); self.journal.unlink()
+        self.journal.unlink()  # first: without the part, a rerun could not finish this journal
+        part.unlink(); index.unlink()
         self.log(json.dumps(dict(part=group['part'], shards=len(group['shards']), mib=round(size/2**20, 1),
                                  raw_mib=round(sum(s['bytes'] for s in group['shards'])/2**20, 1),
                                  account_gb=round(self.used/1e9, 1) if self.used is not None else None,
@@ -241,8 +243,13 @@ def main():
     print(json.dumps(dict(start=utc_now(), remote=args.remote, feature_key=args.feature_key,
                           deleted_already_offloaded=offloader.cleanup())), flush=True)
     while True:
-        while offloader.step(flush=args.flush):
-            pass
+        try:
+            while offloader.step(flush=args.flush):
+                pass
+        except Exception:  # a lock or network failure: the journal lets the next pass finish the same part
+            if args.once or args.flush:
+                raise
+            print(json.dumps(dict(error=traceback.format_exc()[-1500:], utc=utc_now())), flush=True)
         if args.once or args.flush:
             return
         time.sleep(args.interval)
