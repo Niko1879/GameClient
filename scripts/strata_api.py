@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 KEY = ROOT/'.secrets/generals-online.key'
 API = 'https://strata.gamereplays.org/api/replays'
 LIST = ROOT/'replays/catalog/strata-list.jsonl'
-UA = 'GeneralsAIReplayCollector/1.0'
+UA = 'Mozilla/5.0'
 
 
 def request(params, attempts=5):

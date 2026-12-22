@@ -87,12 +87,29 @@ class PageCache:
         return data
 
 
-def china_rating(row):
-    """The highest pre-match Overall rating among the row's China sides, or None (unrated or unreadable)."""
+def best_rating(row):
+    """The higher pre-match Overall rating of the two players, or None (unrated or unreadable)."""
     from replay_cleaning import listing_ratings
     ratings = listing_ratings(row['text'], row['factions']) or []
-    values = [side.get('overall') for side, faction in zip(ratings, row['factions']) if faction in CHINA_SIDES]
-    return max((v for v in values if v is not None), default=None)
+    return max((side['overall'] for side in ratings if side.get('overall') is not None), default=None)
+
+
+def reopen(archive, floor):
+    """Match IDs an earlier run left out on ratings (China side only, until 22 Dec 2026) that reach this floor."""
+    rows = archive.db.execute("SELECT id, candidate FROM matches WHERE status='excluded' AND error LIKE '%rating%below%'")
+    return {m for m, candidate in rows if (best_rating(json.loads(candidate)) or 0) >= floor}
+
+
+class PlainClient(Client):
+    """The crawler's client with a generic User-Agent (its module is pinned while the converter runs)."""
+    def __init__(self, delay):
+        super().__init__(delay)
+        send = self.opener.open
+
+        def plain(request, *args, **kwargs):
+            request.add_header('User-Agent', 'Mozilla/5.0')
+            return send(request, *args, **kwargs)
+        self.opener.open = plain
 
 
 def check(args, client):
@@ -121,24 +138,24 @@ def main():
     parser.add_argument('--output', type=Path, help='Default replays/strata-1500 (china), replays/strata-usa-gla')
     parser.add_argument('--sides', choices=sorted(SIDE_SETS), default='china')
     parser.add_argument('--delay', type=float, default=2, help='Minimum seconds between requests (the crawler\'s)')
-    parser.add_argument('--min-china-rating', type=int,
-                        help='Download only when a China side\'s pre-match Overall rating reaches this (the API\'s '
+    parser.add_argument('--min-rating', type=int,
+                        help='Download only when either player\'s pre-match Overall rating reaches this (the API\'s '
                              'min_elo needs both players to reach it); others are recorded as excluded')
     parser.add_argument('--check', type=int, help='Only rebuild this many held matches\' rows and compare')
     args = parser.parse_args()
     from engine_runtime import disable_power_throttling
     disable_power_throttling()  # windowless background run: keep it off Windows EcoQoS
-    client = PageCache(Client(args.delay))
+    client = PageCache(PlainClient(args.delay))
     if args.check:
         return check(args, client)
-    if args.min_china_rating and args.sides != 'china':
-        parser.error('--min-china-rating is for --sides china')
     args.output = args.output or ROOT/('replays/strata-1500' if args.sides == 'china' else 'replays/strata-usa-gla')
     listing = {int(k): v for k, v in json.loads(Path(args.listing).read_text()).items()}
     with ArchiveLock(args.output):
         sides, skip_sides = SIDE_SETS[args.sides]
         archive = Archive(args.output, sides=sides, skip_sides=skip_sides)
         done = {m for (m,) in archive.db.execute("SELECT id FROM matches WHERE status IN ('downloaded','excluded','rejected')")}
+        if args.min_rating:
+            done -= reopen(archive, args.min_rating)
         counts = {}
         for number, (match_id, api_url) in enumerate(sorted(listing.items(), reverse=True), 1):
             if match_id in done:
@@ -149,13 +166,13 @@ def main():
                 if row is None:
                     raise ValueError('Match page does not read as a 1v1 with two players')
                 archive.discover(row)
-                best = china_rating(row) if args.min_china_rating else None
+                best = best_rating(row) if args.min_rating else None
                 if not archive.wanted(row['factions']):  # e.g. a China side in a USA/GLA run: final, not an error
                     archive.finish(match_id, 'excluded', error=f"Sides {row['factions']} outside --sides {args.sides}")
                     status = 'other sides'
-                elif args.min_china_rating and (best is None or best < args.min_china_rating):
+                elif args.min_rating and (best is None or best < args.min_rating):
                     # Recorded with its listing row (ratings kept for a lower floor later), never downloaded.
-                    archive.finish(match_id, 'excluded', error=f'China rating {best} below {args.min_china_rating}')
+                    archive.finish(match_id, 'excluded', error=f'Best rating {best} below {args.min_rating}')
                     status = 'below rating'
                 else:
                     status = archive.harvest(client, row)
