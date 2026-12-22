@@ -597,6 +597,7 @@ public:
 
 	//Checks any timers and clears disabled statii that have expired.
 	void checkDisabledStatus();
+	UnsignedInt getNextDisabledExpiry() const;	///< the earliest frame a current disable ends
 
 	//When an AIAttackState is over, it needs to clean up any weapons that might be in leech range mode
 	//or else those weapons will have unlimited range!

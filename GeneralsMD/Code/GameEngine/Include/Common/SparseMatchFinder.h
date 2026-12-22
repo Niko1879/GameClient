@@ -79,19 +79,9 @@ private:
 	{
 		bool operator()(const BITSET& a, const BITSET& b) const
 		{
-			int i;
-			if (a.size() < b.size()) {
-				return true;
-			}
-			for (i = 0; i < a.size(); ++i) {
-				bool aVal = a.test(i);
-				bool bVal = b.test(i);
-				if (aVal && bVal) continue;
-				if (!aVal && !bVal) continue;
-				if (!aVal) return true;
-				return false;
-			}
-			return false; // all bits match.
+			// Any fixed order will do: the map is only ever searched for an exact key. The flags are
+			// plain words with unused bits zero, so compare them whole rather than bit by bit.
+			return memcmp(&a, &b, sizeof(BITSET)) < 0;
 		}
 	};
 

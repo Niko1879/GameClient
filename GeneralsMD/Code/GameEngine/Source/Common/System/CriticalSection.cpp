@@ -32,6 +32,42 @@ CriticalSection *TheUnicodeStringCriticalSection = nullptr;
 CriticalSection *TheDmaCriticalSection = nullptr;
 CriticalSection *TheMemoryPoolCriticalSection = nullptr;
 
+// Out of line, so the inline assembly cannot change how callers' floating point code is compiled.
+void CriticalSection::acquire()
+{
+	const LONG self = (LONG)GetCurrentThreadId();
+	if (m_owner == self)
+	{
+		++m_depth;
+		return;
+	}
+	volatile LONG *owner = &m_owner;
+	for (Int tries = 0; ; ++tries)
+	{
+		LONG previous;
+		__asm
+		{
+			mov ecx, owner
+			mov edx, self
+			xor eax, eax
+			lock cmpxchg [ecx], edx
+			mov previous, eax
+		}
+		if (previous == 0)
+			break;
+		// Give the holder time to finish; after a while let a lower priority holder run too.
+		if (tries >= 64)
+			Sleep(tries < 256 ? 0 : 1);
+	}
+	m_depth = 1;
+}
+
+void CriticalSection::release()
+{
+	if (--m_depth == 0)
+		m_owner = 0;	// x86 stores are not reordered with earlier loads or stores
+}
+
 #ifdef PERF_TIMERS
 PerfGather TheCritSecPerfGather("CritSec");
 #endif

@@ -21,6 +21,11 @@ Bool TrainingExporterSetBaseFaction(const char *base);
 // names it). FALSE for an empty directory.
 Bool TrainingExporterSetGroundCache(const char *directory);
 Bool TrainingExporterIsEnabled();
+// -replayServer: export one replay per stdin line in this process, keeping the
+// loaded game data. Each line is a JSON object of strings: replay, output, logic.
+void TrainingExporterServerConfigure();
+Bool TrainingExporterServerEnabled();
+Int TrainingExporterServe();
 Bool TrainingExporterBegin(const AsciiString &replay);
 // Observation boundary: after the recorder update, before this tick's command batch.
 void TrainingExporterCapturePreCommands();

@@ -18,6 +18,7 @@
 #include "Common/PlayerTemplate.h"
 #include "Common/BuildAssistant.h"
 #include "Common/Recorder.h"
+#include "Common/ReplaySimulation.h"
 #include "Common/ThingTemplate.h"
 #include "Common/ThingFactory.h"
 #include "Common/Upgrade.h"
@@ -58,6 +59,7 @@
 #include "Common/AudioEventInfo.h"
 #include "Common/AudioEventRTS.h"
 #include "GameClient/InGameUI.h"
+#include "GameClient/MapUtil.h"
 #include "gitinfo.h"
 #include <float.h>
 #include <math.h>
@@ -275,7 +277,9 @@ struct RetainedTemplate {
 	const ThingTemplate *type;
 	bool entity, neutral;
 	int dock;
-	RetainedTemplate() : type(nullptr), entity(false), neutral(false), dock(-1) {}
+	bool crateKnown;
+	const CrateCollideModuleData *crate;
+	RetainedTemplate() : type(nullptr), entity(false), neutral(false), dock(-1), crateKnown(false), crate(nullptr) {}
 };
 std::vector<RetainedTemplate> retainedTemplates(4096);
 
@@ -290,6 +294,7 @@ bool retainedEntity(const Object *o)
 		known.entity = retainedEntityTemplate(type);
 		known.neutral = known.entity && retainedNeutralTemplate(type);
 		known.dock = -1;
+		known.crateKnown = false;
 	}
 	return known.entity && ((owner && owner->isPlayableSide()) || known.neutral);
 }
@@ -298,7 +303,7 @@ bool retainedEntity(const Object *o)
 // from creation, yet they are drawn and collected (GameClient 21 Dec 2026: crates must be seen, salvage crates by GLA
 // above all). The crate's collide data; null for anything else. Pickup crate modules sit only on crate objects
 // (a hijacker's or saboteur's CrateCollide is on a living unit and is not one of these).
-const CrateCollideModuleData *pickupCrate(const ThingTemplate *type)
+const CrateCollideModuleData *findPickupCrate(const ThingTemplate *type)
 {
 	static const char *const PICKUPS[] = {"SalvageCrateCollide", "MoneyCrateCollide", "VeterancyCrateCollide",
 		"UnitCrateCollide", "HealCrateCollide", "ShroudCrateCollide"};
@@ -308,6 +313,17 @@ const CrateCollideModuleData *pickupCrate(const ThingTemplate *type)
 			if (modules.getNthName(i).compare(PICKUPS[n]) == 0)
 				return static_cast<const CrateCollideModuleData *>(modules.getNthData(i));
 	return nullptr;
+}
+// Asked of every dead or crate-like object in every scan: remembered with the template's other static facts.
+const CrateCollideModuleData *pickupCrate(const ThingTemplate *type)
+{
+	RetainedTemplate &known = retainedTemplates[(reinterpret_cast<size_t>(type) >> 4) & 4095];
+	if (known.type != type) return findPickupCrate(type);
+	if (!known.crateKnown) {
+		known.crate = findPickupCrate(type);
+		known.crateKnown = true;
+	}
+	return known.crate;
 }
 
 // Alive for the observation: not dead, or a crate lying on the ground.
@@ -2276,6 +2292,77 @@ Bool TrainingExporterSetGroundCache(const char *directory)
 	return !groundCacheDirectory.empty();
 }
 Bool TrainingExporterIsEnabled() { return !outputDirectory.empty(); }
+
+static bool replayServer = false;
+void TrainingExporterServerConfigure() { replayServer = true; }
+Bool TrainingExporterServerEnabled() { return replayServer; }
+
+// A string value of a flat JSON object written by Python's json.dumps (ASCII, with \uXXXX escapes).
+static std::string jobString(const std::string &job, const char *key)
+{
+	const std::string quoted = std::string("\"") + key + "\"";
+	size_t at = job.find(quoted);
+	if (at != std::string::npos) at = job.find(':', at + quoted.size());
+	if (at != std::string::npos) at = job.find('"', at);
+	if (at == std::string::npos) throw std::runtime_error("Replay job lacks a value");
+	std::vector<WCHAR> wide;
+	for (++at; at < job.size() && job[at] != '"'; ++at) {
+		if (job[at] != '\\') { wide.push_back(static_cast<unsigned char>(job[at])); continue; }
+		const char c = ++at < job.size() ? job[at] : 0;
+		if (c == 'u' && at + 4 < job.size()) {
+			wide.push_back(static_cast<WCHAR>(strtoul(job.substr(at + 1, 4).c_str(), nullptr, 16)));
+			at += 4;
+		}
+		else if (c == '\\' || c == '"' || c == '/') wide.push_back(c);
+		else throw std::runtime_error("Unexpected escape in replay job");
+	}
+	if (at >= job.size()) throw std::runtime_error("Malformed replay job");
+	if (wide.empty()) return std::string();
+	// As a command line argument would arrive: in the process's ANSI code page.
+	std::vector<char> text(wide.size() * 4);
+	const int length = WideCharToMultiByte(CP_ACP, 0, &wide[0], static_cast<int>(wide.size()), &text[0],
+		static_cast<int>(text.size()), nullptr, nullptr);
+	if (length <= 0) throw std::runtime_error("Cannot convert replay job text");
+	return std::string(&text[0], length);
+}
+
+Int TrainingExporterServe()
+{
+	if (!TheGlobalData->m_headless) {
+		printf("-replayServer requires -headless.\n");
+		return 1;
+	}
+	char chunk[1024];
+	std::string job;
+	while (fgets(chunk, sizeof(chunk), stdin)) {
+		job += chunk;
+		if (job[job.size() - 1] != '\n') continue;
+		int exitCode = 1;
+		try {
+			outputDirectory = jobString(job, "output");
+			if (jobString(job, "logic") != "current") throw std::runtime_error("This engine plays current logic only");
+			// The controller swaps this replay's map into the private profile just before its job. The cache
+			// knows a map by name and size only, so forget custom maps and read the one that is there now.
+			for (MapCache::iterator it = TheMapCache->begin(); it != TheMapCache->end(); ) {
+				MapCache::iterator map = it++;
+				if (!map->second.m_isOfficial) TheMapCache->erase(map);
+			}
+			TheMapCache->updateCache();
+			const std::vector<AsciiString> replays(1, AsciiString(jobString(job, "replay").c_str()));
+			exitCode = ReplaySimulation::simulateReplays(replays, SIMULATE_REPLAYS_SEQUENTIAL);
+			// Release the finished game now: the controller prepares this export while we idle.
+			if (TheGameLogic->isInGame()) TheGameLogic->clearGameData();
+		} catch (const std::exception &e) {
+			printf("Replay server: %s\n", e.what());
+			fflush(stdout);
+			return 1;	// a malformed job is a controller bug
+		}
+		printf("GAIX {\"event\":\"replay_done\",\"exit_code\":%d}\n", exitCode);
+		fflush(stdout);
+		job.erase();
+	}
+	return 0;
+}
 
 void TrainingExporterBuildResult(const GameMessage *message, const Object *building)
 {

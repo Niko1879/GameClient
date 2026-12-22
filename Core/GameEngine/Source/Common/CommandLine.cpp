@@ -505,6 +505,17 @@ Int parseTrainingGroundCache(char *args[], int num)
 	}
 	return 2;
 }
+
+Int parseReplayServer(char *args[], int num)
+{
+	TrainingExporterServerConfigure();
+	TheWritableGlobalData->m_playIntro = FALSE;
+	TheWritableGlobalData->m_playSizzle = FALSE;
+	TheWritableGlobalData->m_shellMapOn = FALSE;
+	rts::ClientInstance::setMultiInstance(TRUE);
+	rts::ClientInstance::skipPrimaryInstance();
+	return 1;
+}
 #endif
 
 Int parseReplay(char *args[], int num)
@@ -1261,6 +1272,7 @@ static CommandLineParam paramsForStartup[] =
 	{ "-replay", parseReplay },
 #ifdef GENERALS_AI_TRAINING_EXPORT
 	{ "-exportTraining", parseExportTraining },
+	{ "-replayServer", parseReplayServer },
 	{ "-trainingInterval", parseTrainingInterval },
 	{ "-trainingFormat", parseTrainingFormat },
 	{ "-trainingPlacement", parseTrainingPlacement },

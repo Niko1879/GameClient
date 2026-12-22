@@ -14,6 +14,33 @@ namespace {
 const Tag TAG_NULL = 0, TAG_FALSE = 1, TAG_TRUE = 2, TAG_INT = 3, TAG_UINT = 4, TAG_REAL = 5,
 	TAG_STRING = 6, TAG_ARRAY = 7, TAG_OBJECT = 8;
 
+// zlib 1.1.4's crc32 reads a byte at a time. The same CRC, eight bytes at a time.
+unsigned crcTable[8][256];
+
+unsigned fastCrc32(unsigned crc, const unsigned char *bytes, size_t length)
+{
+	if (!crcTable[0][1]) {
+		unsigned n;
+		for (n = 0; n < 256; ++n) {
+			unsigned c = n;
+			for (int k = 0; k < 8; ++k) c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
+			crcTable[0][n] = c;
+		}
+		for (n = 0; n < 256; ++n)
+			for (int t = 1; t < 8; ++t)
+				crcTable[t][n] = (crcTable[t - 1][n] >> 8) ^ crcTable[0][crcTable[t - 1][n] & 255];
+	}
+	crc = ~crc;
+	for (; length >= 8; length -= 8, bytes += 8) {
+		const unsigned low = *reinterpret_cast<const unsigned *>(bytes) ^ crc;
+		const unsigned high = *reinterpret_cast<const unsigned *>(bytes + 4);
+		crc = crcTable[7][low & 255] ^ crcTable[6][(low >> 8) & 255] ^ crcTable[5][(low >> 16) & 255] ^ crcTable[4][low >> 24]
+			^ crcTable[3][high & 255] ^ crcTable[2][(high >> 8) & 255] ^ crcTable[1][(high >> 16) & 255] ^ crcTable[0][high >> 24];
+	}
+	for (; length; --length, ++bytes) crc = (crc >> 8) ^ crcTable[0][(crc ^ *bytes) & 255];
+	return ~crc;
+}
+
 Bits packed(unsigned high, unsigned low)
 {
 	return (static_cast<Bits>(high) << 32) | low;
@@ -243,11 +270,11 @@ void Writer::write(const std::string &envelope, const Buffer *observation)
 	const bool useCompression = !m_raw.empty() && size < m_raw.size();
 	const unsigned char *body = m_raw.empty() ? 0 : (useCompression ? &m_compressed[0] : &m_raw[0]);
 	const unsigned bodySize = useCompression ? static_cast<unsigned>(size) : static_cast<unsigned>(m_raw.size());
-	uLong crc = crc32(0L, reinterpret_cast<const Bytef *>(text.data()), static_cast<uInt>(text.size()));
-	if (!m_raw.empty()) crc = crc32(crc, &m_raw[0], static_cast<uInt>(m_raw.size()));
+	unsigned crc = fastCrc32(0, reinterpret_cast<const unsigned char *>(text.data()), text.size());
+	if (!m_raw.empty()) crc = fastCrc32(crc, &m_raw[0], m_raw.size());
 	if (fwrite("BLK1", 1, 4, m_file) != 4) throw std::runtime_error("Cannot write binary training export");
 	u32(static_cast<unsigned>(text.size())); u32(static_cast<unsigned>(count));
-	u32(static_cast<unsigned>(m_raw.size())); u32(bodySize); u32(static_cast<unsigned>(crc)); u32(useCompression ? 1 : 0);
+	u32(static_cast<unsigned>(m_raw.size())); u32(bodySize); u32(crc); u32(useCompression ? 1 : 0);
 	if (fwrite(text.data(), 1, text.size(), m_file) != text.size()
 		|| (bodySize && fwrite(body, 1, bodySize, m_file) != bodySize))
 		throw std::runtime_error("Cannot write binary training export");

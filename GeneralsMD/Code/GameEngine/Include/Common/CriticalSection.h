@@ -36,7 +36,13 @@ extern PerfGather TheCritSecPerfGather;
 
 class CriticalSection
 {
-	CRITICAL_SECTION m_windowsCriticalSection;
+	// A recursive lock taken with one interlocked instruction and released with a plain store.
+	// Every string copy and allocation takes one of these, almost always uncontended, and the
+	// Windows critical section cost several percent of a headless replay.
+	volatile LONG m_owner;	///< thread id of the holder, or 0
+	Int m_depth;
+	void acquire();
+	void release();
 
 	public:
 		CriticalSection()
@@ -44,7 +50,8 @@ class CriticalSection
 			#ifdef PERF_TIMERS
 			AutoPerfGather a(TheCritSecPerfGather);
 			#endif
-			InitializeCriticalSection( &m_windowsCriticalSection );
+			m_owner = 0;
+			m_depth = 0;
 		}
 
 		virtual ~CriticalSection()
@@ -52,7 +59,6 @@ class CriticalSection
 			#ifdef PERF_TIMERS
 			AutoPerfGather a(TheCritSecPerfGather);
 			#endif
-			DeleteCriticalSection( &m_windowsCriticalSection );
 		}
 
 	public:	// Use these when entering/exiting a critical section.
@@ -61,7 +67,7 @@ class CriticalSection
 			#ifdef PERF_TIMERS
 			AutoPerfGather a(TheCritSecPerfGather);
 			#endif
-			EnterCriticalSection( &m_windowsCriticalSection );
+			acquire();
 		}
 
 		void exit()
@@ -69,7 +75,7 @@ class CriticalSection
 			#ifdef PERF_TIMERS
 			AutoPerfGather a(TheCritSecPerfGather);
 			#endif
-			LeaveCriticalSection( &m_windowsCriticalSection );
+			release();
 		}
 };
 

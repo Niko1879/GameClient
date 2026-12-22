@@ -39,6 +39,10 @@
 #include "GameClient/AnimateWindowManager.h"
 #include "GameClient/ShellMenuScheme.h"
 #include "GameLogic/GameLogic.h"
+#if RTS_ZEROHOUR
+#define GENERALS_AI_TRAINING_EXPORT 1
+#include "Common/TrainingExporter.h"
+#endif
 #include "GameNetwork/GameSpyOverlay.h"
 #include "GameNetwork/GameSpy/PeerDefsImplementation.h"
 
@@ -483,6 +487,10 @@ void Shell::popImmediate()
 //-------------------------------------------------------------------------------------------------
 void Shell::showShell( Bool runInit )
 {
+#ifdef GENERALS_AI_TRAINING_EXPORT
+	if (TrainingExporterServerEnabled())
+		return;
+#endif
 	DEBUG_LOG(("Shell:showShell() - %s (%s)", TheGlobalData->m_initialFile.str(), (top())?top()->getFilename().str():"no top screen"));
 
 	if(!TheGlobalData->m_initialFile.isEmpty() || !TheGlobalData->m_simulateReplays.empty())
@@ -546,6 +554,10 @@ void Shell::showShell( Bool runInit )
 
 void Shell::showShellMap(Bool useShellMap )
 {
+#ifdef GENERALS_AI_TRAINING_EXPORT
+	if (TrainingExporterServerEnabled())
+		return;
+#endif
 	// we don't want any of this to show if we're loading straight into a file
 	if (TheGlobalData->m_initialFile.isNotEmpty() || !TheGameLogic || !TheGlobalData->m_simulateReplays.empty())
 		return;
