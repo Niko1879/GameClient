@@ -159,11 +159,13 @@ def selection(args):
         # Shards from the pinned engine and from the retail 1.04 engine (gamereplays.org archive,
         # scripts/retail_conversion.py; user decision 6 Nov 2026: one batch, rating-conditioned).
         # The Generals Online 062026 release plays on the pinned engine since the v6 re-pin.
+        # Generals Online's releases since 6 Dec 2026 each have their own engine (scripts/genonline_conversion.py).
+        from genonline_conversion import RELEASES
         from retail_conversion import RETAIL_ENGINE_SHA
-        engines=(digest(ENGINE),RETAIL_ENGINE_SHA)
+        engines=(digest(ENGINE),RETAIL_ENGINE_SHA,*(r['engine_sha256'] for r in RELEASES.values()))
         # fetchall first: the file checks below must not hold a read lock on the live catalogue
         # (journal_mode=delete, so a long read blocks the converter's commits).
-        for row in db.execute('SELECT * FROM prepared_shard WHERE available=1 AND feature_key=? AND engine_sha256 IN (?,?)',(key,*engines)).fetchall():
+        for row in db.execute('SELECT * FROM prepared_shard WHERE available=1 AND feature_key=? AND engine_sha256 IN ('+','.join('?' for _ in engines)+')',(key,*engines)).fetchall():
             path=Path(row['storage_path']);path=path if path.is_absolute() else ROOT/path
             if path.is_file() and path.parent.resolve()==DATA.resolve() and path.stat().st_size==row['bytes']:
                 candidates.append(dict(row))

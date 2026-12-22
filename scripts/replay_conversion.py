@@ -33,7 +33,11 @@ ACTIVE = ('running', 'exported', 'preparing')
 # Releases whose replays need a historical engine build (a revision adapter) this
 # pipeline lacks. They stay collected but are excluded from conversion, so they
 # are not recorded as replay failures. Remove an entry to queue them again.
+GENR12 = 'Parked for scripts/genonline_conversion.py: this Generals Online release plays only on its own engine'
 PARKED_RELEASES = {
+    'BA34EFFE': GENR12,  # client v2026.12.2 (6 Dec 2026)
+    '7165B2A5': GENR12,  # client v2026.12.3 (12 Dec 2026)
+    '366BD4F4': GENR12,  # client v2026.12.5 (16 Dec 2026)
 }
 # Releases recorded before a simulation fix play back with that release's logic
 # (engine -replayLogic, GeneralsMD/.../Common/ReplayLogic.h). Part of the pipeline identity.

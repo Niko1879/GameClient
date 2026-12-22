@@ -166,8 +166,10 @@ def parse_replay(data, allow_ai=False):
     """Parse the retail-compatible header using Recorder.cpp's field layout.
 
     allow_ai: accept skirmish AI slots (players with an 'ai' difficulty letter) in the 1v1."""
-    if not data.startswith(b"GENREP") or len(data) < 40:
-        raise ValueError("Download is not a GENREP replay")
+    # GENR12: Generals Online since 6 Dec 2026, with 12 lobby slots instead of 8.
+    slot_count = {b"GENREP": 8, b"GENR12": 12}.get(data[:6])
+    if slot_count is None or len(data) < 40:
+        raise ValueError("Download is not a GENREP or GENR12 replay")
     p = 6
 
     def unpack(fmt):
@@ -194,7 +196,7 @@ def parse_replay(data, allow_ai=False):
 
     start, end, frames = unpack("<iiI")
     desync, quit_early = unpack("<BB")
-    disconnections = list(unpack("<8B"))
+    disconnections = list(unpack("<%dB" % slot_count))
     name = string(True)
     system_time = list(unpack("<8H"))
     version, build_time = string(True), string(True)
@@ -202,7 +204,7 @@ def parse_replay(data, allow_ai=False):
     options = string()
     local_player = int(string())
     difficulty, game_mode, rank_points, max_fps = unpack("<4i")
-    if not -1 <= local_player < 8 or not exe_crc or not ini_crc:
+    if not -1 <= local_player < slot_count or not exe_crc or not ini_crc:
         raise ValueError("Invalid replay header fields")
     if len(data) < p + 13:
         raise ValueError("Replay has no command stream")
@@ -219,8 +221,8 @@ def parse_replay(data, allow_ai=False):
     human = re.compile(r"H(.*?),([0-9A-Fa-f]+),(\d+),([TF]{2}),(-?\d+),"
                        r"(-?\d+),(-?\d+),(-?\d+),(-?\d+):", re.S)
     while cursor < len(slots):
-        if slot >= 8:
-            raise ValueError("Replay has more than eight slots")
+        if slot >= slot_count:
+            raise ValueError("Replay has more than %d slots" % slot_count)
         if slots[cursor:cursor + 2] in ("X:", "O:"):
             cursor += 2
             slot += 1

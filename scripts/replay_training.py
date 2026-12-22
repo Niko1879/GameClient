@@ -361,9 +361,10 @@ def verified_crc_frame(native, header, log_text):
     never queued (Recorder.cpp CRCInfo::addCRC). The count includes the failed comparison,
     so frame (N-1)*interval is the last one confirmed. GameLogic::update computes the CRC
     and captures that frame's samples with no simulation between them.
+    GENR12 clients (twelve lobby slots) do queue it: their Nth comparison checks frame (N-1)*interval.
     """
     interval = int(header.get('crc_interval') or 0)
-    comparisons = native['crc_comparisons']
+    comparisons = native['crc_comparisons'] - (len(header.get('player_disconnections') or ()) == 12)
     # A CRC cannot be compared before its frame, so this catches a wrong interval.
     if interval <= 0 or comparisons*interval > native['final_frame'] or 'Training export failed' in log_text:
         return None

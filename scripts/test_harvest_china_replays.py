@@ -12,12 +12,12 @@ h = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(h)
 
 
-def replay(templates=(3, 4), crc=0x216B3EEA, desync=False):
+def replay(templates=(3, 4), crc=0x216B3EEA, desync=False, slot_count=8):
     wide = lambda text: text.encode("utf-16le") + b"\0\0"
-    slots = ":".join(f"HPlayer{i},0,0,TT,-1,{t},-1,-1,1" for i, t in enumerate(templates)) + ":" + "X:" * (8 - len(templates))
+    slots = ":".join(f"HPlayer{i},0,0,TT,-1,{t},-1,-1,1" for i, t in enumerate(templates)) + ":" + "X:" * (slot_count - len(templates))
     options = f"M=00userdata/maps/test;MC=12345678;MS=123;SC=10000;C=100;S={slots};"
-    return (b"GENREP" + struct.pack("<iiI", 1, 2, 1000)
-            + bytes([desync, 0]) + bytes(8) + wide("Last Replay") + bytes(16)
+    return ((b"GENREP" if slot_count == 8 else b"GENR12") + struct.pack("<iiI", 1, 2, 1000)
+            + bytes([desync, 0]) + bytes(slot_count) + wide("Last Replay") + bytes(16)
             + wide("Version 1.04") + wide("Oct 2 2026")
             + struct.pack("<III", 65540, crc, 0x81FB5632) + options.encode() + b"\0"
             + b"0\0" + struct.pack("<4i", 1, 5, 0, 0) + bytes(13))
@@ -37,6 +37,15 @@ class FakeClient:
 
 
 class HarvestTests(unittest.TestCase):
+    def test_twelve_slot_replays_parse_like_eight_slot_ones(self):
+        old, new = h.parse_replay(replay()), h.parse_replay(replay(slot_count=12))
+        self.assertEqual(new["player_disconnections"], [0]*12)
+        self.assertEqual(new["commands_offset"], old["commands_offset"]+4+len("X:"*4))
+        for field in ("players", "map_crc", "exe_crc", "ini_crc", "frames"):
+            self.assertEqual(new[field], old[field])
+        with self.assertRaises(ValueError):  # twelve slots under the eight-slot magic
+            h.parse_replay(b"GENREP"+replay(slot_count=12)[6:])
+
     def candidate(self, factions=None):
         return {"match_id": 42, "url": h.BASE + "/zh/match/42",
                 "replay_url": "https://matchdata.playgenerals.online/replays/match_42.rep",

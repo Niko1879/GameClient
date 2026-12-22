@@ -318,6 +318,10 @@ class TrainingAuditTests(unittest.TestCase):
         self.assertIsNone(verified_crc_frame(dict(native, crc_comparisons=36), header, ''))
         # A comparison later than its playback, no interval or a broken capture proves nothing.
         self.assertIsNone(verified_crc_frame(dict(native, crc_comparisons=74), header, ''))
+        # GENR12 also compares frame 0's CRC, so the same count confirms one interval less.
+        twelve = dict(header, player_disconnections=[0]*12)
+        self.assertEqual(verified_crc_frame(dict(native, crc_comparisons=74), twelve, ''), 7200)
+        self.assertEqual(verified_crc_frame(native, twelve, ''), 7100)
         self.assertIsNone(verified_crc_frame(native, dict(crc_interval=None), ''))
         self.assertIsNone(verified_crc_frame(native, header, 'Training export failed: x\n'))
 

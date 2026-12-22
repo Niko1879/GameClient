@@ -15,6 +15,8 @@ def message_names():
     text = header.read_text()
     section = text.split('MSG_BEGIN_NETWORK_MESSAGES = 1000,', 1)[1].split('MSG_END_NETWORK_MESSAGES', 1)[0]
     section = re.sub(r'/\*.*?\*/|//[^\n]*', '', section, flags=re.S)
+    # Not the debug messages after it: GENR12 clients number their map ping there (it is no command, so stays unnamed).
+    section = section.split('MSG_BEGIN_DEBUG_NETWORK_MESSAGES', 1)[0]
     names = {1000: 'MSG_BEGIN_NETWORK_MESSAGES'}
     for index, name in enumerate(re.findall(r'\bMSG_[A-Z0-9_]+\b', section), 1001):
         names[index] = name
