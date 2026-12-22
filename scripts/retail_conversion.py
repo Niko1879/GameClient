@@ -72,7 +72,8 @@ MAPS = RETAIL/'maps'
 DEPLOYMENT_CATALOG = rc.ROOT/'replay-runtime/action-catalog.json'
 REPORT = rc.ROOT/'replays/gamereplays-conversion.csv'
 RETAIL_INI = 'FEAAE3F3'
-SETTINGS = dict(timeout_seconds=2400, audit_level='integrity', reserve_ram_mib=1024, reuse_engine=False)
+SETTINGS = dict(timeout_seconds=2400, audit_level='integrity', reserve_ram_mib=1024, reuse_engine=True,
+                engine_games=100)
 
 
 def map_crc(path):
@@ -282,8 +283,8 @@ def reopen_if_mapped(db, pipeline, sha, header):
         rc.update(db, pipeline, sha, status='pending', stage='queued', message=None)
 
 
-# A side converter: its engine's folder is staged per worker and every replay runs in a fresh
-# engine process.
+# A side converter: its engine's folder is staged per worker, and one engine process plays up to
+# engine_games replays (-replayServer; a fresh process costs ~1.6 s of CPU).
 RETAIL_SIDE = dict(backend=RETAIL_BACKEND, settings=SETTINGS, work='retail-workers')
 
 
@@ -302,7 +303,7 @@ def worker_main(slot, inbox, outbox, identity, side):
     directory = rc.WORK/side['work']/str(slot)
     directory.mkdir(parents=True, exist_ok=True)
     runtime, profile = directory/'runtime', directory/'profile'
-    session = EngineSession()  # never started: side exports run one process per replay
+    session = EngineSession(side['settings']['engine_games'])
     try:
         rc.source_guard(identity)
         if not runtime.exists():
@@ -328,6 +329,8 @@ def worker_main(slot, inbox, outbox, identity, side):
     except BaseException as error:
         emit(event='fatal', message=repr(error))
         raise
+    finally:
+        session.close()
 
 
 def run(identity, workers, limit=0, side=RETAIL_SIDE):

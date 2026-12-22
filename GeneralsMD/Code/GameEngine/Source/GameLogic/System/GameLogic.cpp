@@ -2758,7 +2758,7 @@ void GameLogic::processDestroyList()
 		{
 			// have to re-get idx each time since each call to erase might change others.
 			Int idx = m_sleepyIndexBySlot[sleepyUpdatesForThisObject[numSUO]->friend_getSleepySlot()];
-			DEBUG_ASSERTCRASH(m_sleepyHeap[idx].module == sleepyUpdatesForThisObject[numSUO], ("Hmm, expected update mismatch here"));
+			DEBUG_ASSERTCRASH(m_sleepyModuleBySlot[m_sleepySlotAt[idx]] == sleepyUpdatesForThisObject[numSUO], ("Hmm, expected update mismatch here"));
 			eraseSleepyUpdate(idx);
 			DEBUG_ASSERTCRASH(sleepyUpdatesForThisObject[numSUO]->friend_getSleepySlot() == -1, ("Hmm, expected index to be -1 here"));
 		}
@@ -3081,7 +3081,7 @@ inline void GameLogic::validateSleepyUpdate() const
 #define SLEEPY_DEBUG
 #endif
 #ifdef SLEEPY_DEBUG
-	int sz = m_sleepyHeap.size();
+	int sz = m_sleepyPriority.size();
 	if (sz == 0)
 		return;
 
@@ -3089,29 +3089,29 @@ inline void GameLogic::validateSleepyUpdate() const
 	//DEBUG_LOG(("\n"));
 	//for (i = 0; i < sz; ++i)
 	//{
-	//	DEBUG_LOG(("u %04d: %08lx %08lx",i,m_sleepyHeap[i].module,m_sleepyHeap[i].module->friend_getNextCallFrame()));
+	//	DEBUG_LOG(("u %04d: %08lx %08lx",i,m_sleepyModuleBySlot[m_sleepySlotAt[i]],m_sleepyModuleBySlot[m_sleepySlotAt[i]]->friend_getNextCallFrame()));
 	//}
 	for (i = 0; i < sz; ++i)
 	{
-		DEBUG_ASSERTCRASH(m_sleepyIndexBySlot[m_sleepyHeap[i].slot] == i && m_sleepyHeap[i].module->friend_getSleepySlot() == m_sleepyHeap[i].slot, ("sleepy index mismatch at %d", i));
-		UnsignedInt pri = m_sleepyHeap[i].module->friend_getPriority();
-		DEBUG_ASSERTCRASH(m_sleepyHeap[i].priority == pri, ("cached sleepy priority mismatch at %d", i));
+		DEBUG_ASSERTCRASH(m_sleepyIndexBySlot[m_sleepySlotAt[i]] == i && m_sleepyModuleBySlot[m_sleepySlotAt[i]]->friend_getSleepySlot() == m_sleepySlotAt[i], ("sleepy index mismatch at %d", i));
+		UnsignedInt pri = m_sleepyModuleBySlot[m_sleepySlotAt[i]]->friend_getPriority();
+		DEBUG_ASSERTCRASH(m_sleepyPriority[i] == pri, ("cached sleepy priority mismatch at %d", i));
 		if (i > 0)
 		{
 			Int i0 = (i + 1) / 2 - 1;
-			UnsignedInt pri0 = m_sleepyHeap[i0].module->friend_getPriority();
+			UnsignedInt pri0 = m_sleepyModuleBySlot[m_sleepySlotAt[i0]]->friend_getPriority();
 			DEBUG_ASSERTCRASH(pri >= pri0, ("sleepyUpdates are munged (0)"));
 		}
 		Int i1 = 2 * (i + 1) - 1;
 		Int i2 = 2 * (i + 1);
 		if (i1 < sz)
 		{
-			UnsignedInt pri1 = m_sleepyHeap[i1].module->friend_getPriority();
+			UnsignedInt pri1 = m_sleepyModuleBySlot[m_sleepySlotAt[i1]]->friend_getPriority();
 			DEBUG_ASSERTCRASH(pri <= pri1, ("sleepyUpdates are munged (1)"));
 		}
 		if (i2 < sz)
 		{
-			UnsignedInt pri2 = m_sleepyHeap[i2].module->friend_getPriority();
+			UnsignedInt pri2 = m_sleepyModuleBySlot[m_sleepySlotAt[i2]]->friend_getPriority();
 			DEBUG_ASSERTCRASH(pri <= pri2, ("sleepyUpdates are munged (2)"));
 		}
 	}
@@ -3123,34 +3123,39 @@ void GameLogic::eraseSleepyUpdate(Int i)
 {
 	USE_PERF_TIMER(SleepyMaintenance)
 
-		DEBUG_ASSERTCRASH(i >= 0 && i < m_sleepyHeap.size(), ("bad sleepy idx"));
+		DEBUG_ASSERTCRASH(i >= 0 && i < m_sleepyPriority.size(), ("bad sleepy idx"));
 
 	// swap with the final item, toss the final item, then rebalance
-	m_sleepyHeap[i].module->friend_setSleepySlot(-1);
-	m_sleepyFreeSlots.push_back(m_sleepyHeap[i].slot);
+	m_sleepyModuleBySlot[m_sleepySlotAt[i]]->friend_setSleepySlot(-1);
+	m_sleepyFreeSlots.push_back(m_sleepySlotAt[i]);
 
-	Int last = m_sleepyHeap.size() - 1;
+	Int last = m_sleepyPriority.size() - 1;
 	if (i < last)
 	{
-		m_sleepyHeap[i] = m_sleepyHeap[last];
-		m_sleepyIndexBySlot[m_sleepyHeap[i].slot] = i;
-		m_sleepyHeap.pop_back();
+		m_sleepyPriority[i] = m_sleepyPriority[last];
+		m_sleepySlotAt[i] = m_sleepySlotAt[last];
+		m_sleepyIndexBySlot[m_sleepySlotAt[i]] = i;
+		m_sleepyPriority.pop_back();
+		m_sleepySlotAt.pop_back();
 		rebalanceSleepyUpdate(i);
 	}
 	else
 	{
-		m_sleepyHeap.pop_back();
+		m_sleepyPriority.pop_back();
+		m_sleepySlotAt.pop_back();
 	}
 }
 
 // ------------------------------------------------------------------------------------------------
 void GameLogic::clearSleepyUpdates()
 {
-	for (std::vector<SleepyEntry>::iterator it = m_sleepyHeap.begin(); it != m_sleepyHeap.end(); ++it)
+	for (size_t i = 0; i < m_sleepySlotAt.size(); ++i)
 	{
-		it->module->friend_setSleepySlot(-1);
+		m_sleepyModuleBySlot[m_sleepySlotAt[i]]->friend_setSleepySlot(-1);
 	}
-	m_sleepyHeap.clear();
+	m_sleepyPriority.clear();
+	m_sleepySlotAt.clear();
+	m_sleepyModuleBySlot.clear();
 	m_sleepyIndexBySlot.clear();
 	m_sleepyFreeSlots.clear();
 }
@@ -3163,16 +3168,18 @@ void GameLogic::appendSleepyUpdate(UpdateModulePtr u)
 	{
 		slot = m_sleepyIndexBySlot.size();
 		m_sleepyIndexBySlot.push_back(0);
+		m_sleepyModuleBySlot.push_back(u);
 	}
 	else
 	{
 		slot = m_sleepyFreeSlots.back();
 		m_sleepyFreeSlots.pop_back();
 	}
-	m_sleepyIndexBySlot[slot] = m_sleepyHeap.size();
+	m_sleepyIndexBySlot[slot] = m_sleepyPriority.size();
 	u->friend_setSleepySlot(slot);
-	const SleepyEntry entry = {u->friend_getPriority(), slot, u};
-	m_sleepyHeap.push_back(entry);
+	m_sleepyModuleBySlot[slot] = u;
+	m_sleepyPriority.push_back(u->friend_getPriority());
+	m_sleepySlotAt.push_back(slot);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -3180,16 +3187,17 @@ Int GameLogic::rebalanceParentSleepyUpdate(Int i)
 {
 	USE_PERF_TIMER(SleepyMaintenance)
 
-		DEBUG_ASSERTCRASH(i >= 0 && i < m_sleepyHeap.size(), ("bad sleepy idx"));
+		DEBUG_ASSERTCRASH(i >= 0 && i < m_sleepyPriority.size(), ("bad sleepy idx"));
 
 	Int parent = ((i + 1) >> 1) - 1;
 	// remember: lower ordinal value means higher priority.
-	while (parent >= 0 && m_sleepyHeap[parent].priority > m_sleepyHeap[i].priority)
+	while (parent >= 0 && m_sleepyPriority[parent] > m_sleepyPriority[i])
 	{
-		std::swap(m_sleepyHeap[i], m_sleepyHeap[parent]);
+		std::swap(m_sleepyPriority[i], m_sleepyPriority[parent]);
+		std::swap(m_sleepySlotAt[i], m_sleepySlotAt[parent]);
 
-		m_sleepyIndexBySlot[m_sleepyHeap[i].slot] = i;
-		m_sleepyIndexBySlot[m_sleepyHeap[parent].slot] = parent;
+		m_sleepyIndexBySlot[m_sleepySlotAt[i]] = i;
+		m_sleepyIndexBySlot[m_sleepySlotAt[parent]] = parent;
 
 		i = parent;
 		parent = ((parent + 1) >> 1) - 1;
@@ -3203,44 +3211,48 @@ Int GameLogic::rebalanceChildSleepyUpdate(Int i)
 {
 	USE_PERF_TIMER(SleepyMaintenance)
 
-		DEBUG_ASSERTCRASH(i >= 0 && i < m_sleepyHeap.size(), ("bad sleepy idx"));
+		DEBUG_ASSERTCRASH(i >= 0 && i < m_sleepyPriority.size(), ("bad sleepy idx"));
 
 	// this function gets the brunt of the work (we frequently
-	// balance down, not up), so it reads only contiguous tables, with no pointer
-	// to a cold module per comparison or swap. It moves the item down through a hole
+	// balance down, not up), so choosing the path reads only the packed priorities, which
+	// stay in the L1 cache, and no cold module. It moves the item down through a hole
 	// instead of swapping, which ends in the same layout. The layout must not change:
 	// it decides the update order of equal priorities, which the replay CRC depends on.
 
 	// our children are i*2 and i*2+1
-	const Int sz = m_sleepyHeap.size();
+	const Int sz = m_sleepyPriority.size();
 	Int child = ((i) << 1) + 1;
 	if (child >= sz)
 		return i;
 
-	SleepyEntry* heap = &m_sleepyHeap[0];
+	UnsignedInt* priority = &m_sleepyPriority[0];
+	Int* slotAt = &m_sleepySlotAt[0];
 	Int* indexBySlot = &m_sleepyIndexBySlot[0];
-	const SleepyEntry moving = heap[i];
+	const UnsignedInt movingPriority = priority[i];
+	const Int movingSlot = slotAt[i];
 
 	// remember: lower ordinal value means higher priority.
 	while (child < sz)
 	{
 		// choose the higher-priority of the two children; we must be higher-pri than that.
 		if (child < sz - 1)
-			child += heap[child].priority > heap[child + 1].priority ? 1 : 0;
+			child += priority[child] > priority[child + 1] ? 1 : 0;
 
 		// if we're higher-pri than our children, we're done.
-		if (moving.priority <= heap[child].priority)
+		if (movingPriority <= priority[child])
 			break;
 
-		heap[i] = heap[child];
-		indexBySlot[heap[i].slot] = i;
+		priority[i] = priority[child];
+		slotAt[i] = slotAt[child];
+		indexBySlot[slotAt[i]] = i;
 
 		i = child;
 		child = ((i) << 1) + 1;
 	}
 
-	heap[i] = moving;
-	indexBySlot[moving.slot] = i;
+	priority[i] = movingPriority;
+	slotAt[i] = movingSlot;
+	indexBySlot[movingSlot] = i;
 
 	return i;
 }
@@ -3259,7 +3271,7 @@ void GameLogic::remakeSleepyUpdate()
 {
 	USE_PERF_TIMER(SleepyMaintenance)
 
-		Int parent = m_sleepyHeap.size() / 2;
+		Int parent = m_sleepyPriority.size() / 2;
 	while (true)
 	{
 		rebalanceChildSleepyUpdate(parent);
@@ -3280,7 +3292,7 @@ void GameLogic::pushSleepyUpdate(UpdateModulePtr u)
 
 	appendSleepyUpdate(u);
 
-	rebalanceParentSleepyUpdate(m_sleepyHeap.size() - 1);
+	rebalanceParentSleepyUpdate(m_sleepyPriority.size() - 1);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -3288,7 +3300,7 @@ UpdateModulePtr GameLogic::peekSleepyUpdate() const
 {
 	USE_PERF_TIMER(SleepyMaintenance)
 
-		UpdateModulePtr u = m_sleepyHeap.front().module;
+		UpdateModulePtr u = m_sleepyModuleBySlot[m_sleepySlotAt.front()];
 	return u;
 }
 
@@ -3297,25 +3309,28 @@ void GameLogic::popSleepyUpdate()
 {
 	USE_PERF_TIMER(SleepyMaintenance)
 
-		Int sz = m_sleepyHeap.size();
+		Int sz = m_sleepyPriority.size();
 	if (sz == 0)
 	{
 		DEBUG_CRASH(("should not happen"));
 		return;
 	}
 
-	m_sleepyHeap[0].module->friend_setSleepySlot(-1);
-	m_sleepyFreeSlots.push_back(m_sleepyHeap[0].slot);
+	m_sleepyModuleBySlot[m_sleepySlotAt[0]]->friend_setSleepySlot(-1);
+	m_sleepyFreeSlots.push_back(m_sleepySlotAt[0]);
 	if (sz > 1)
 	{
-		m_sleepyHeap[0] = m_sleepyHeap[sz - 1];
-		m_sleepyIndexBySlot[m_sleepyHeap[0].slot] = 0;
-		m_sleepyHeap.pop_back();
+		m_sleepyPriority[0] = m_sleepyPriority[sz - 1];
+		m_sleepySlotAt[0] = m_sleepySlotAt[sz - 1];
+		m_sleepyIndexBySlot[m_sleepySlotAt[0]] = 0;
+		m_sleepyPriority.pop_back();
+		m_sleepySlotAt.pop_back();
 		rebalanceChildSleepyUpdate(0);
 	}
 	else
 	{
-		m_sleepyHeap.pop_back();
+		m_sleepyPriority.pop_back();
+		m_sleepySlotAt.pop_back();
 	}
 }
 
@@ -3352,13 +3367,13 @@ void GameLogic::friend_awakenUpdateModule(Object* obj, UpdateModulePtr u, Unsign
 	Int idx = slot < 0 ? -1 : m_sleepyIndexBySlot[slot];
 	if (obj->isInList(&m_objList))
 	{
-		if (idx < 0 || idx >= m_sleepyHeap.size())
+		if (idx < 0 || idx >= m_sleepyPriority.size())
 		{
 			RELEASE_CRASH("fatal error! sleepy update module illegal index.");
 			return;
 		}
 
-		if (m_sleepyHeap[idx].module != u)
+		if (m_sleepyModuleBySlot[m_sleepySlotAt[idx]] != u)
 		{
 			RELEASE_CRASH("fatal error! sleepy update module index mismatch.");
 			return;
@@ -3366,7 +3381,7 @@ void GameLogic::friend_awakenUpdateModule(Object* obj, UpdateModulePtr u, Unsign
 
 		// update the value.
 		u->friend_setNextCallFrame(whenToWakeUp);
-		m_sleepyHeap[idx].priority = u->friend_getPriority();
+		m_sleepyPriority[idx] = u->friend_getPriority();
 
 		// rebalance.
 		rebalanceSleepyUpdate(idx);
@@ -4089,7 +4104,7 @@ void GameLogic::update()
 #endif
 
 	{
-		while (!m_sleepyHeap.empty())
+		while (!m_sleepyPriority.empty())
 		{
 			UpdateModulePtr u = peekSleepyUpdate();
 
@@ -4101,7 +4116,7 @@ void GameLogic::update()
 
 			// we're done, everyone else is sleeping.
 			// break from the loop BEFORE we pop this item off.
-			if ((m_sleepyHeap[0].priority >> 2) > now)
+			if ((m_sleepyPriority[0] >> 2) > now)
 			{
 				break;
 			}
@@ -4137,7 +4152,7 @@ void GameLogic::update()
 			u->friend_setNextCallFrame(now + sleepLen);
 			// a module registered during update() can sit above u, so u need not be at index 0 here.
 			if (u->friend_getSleepySlot() >= 0)
-				m_sleepyHeap[m_sleepyIndexBySlot[u->friend_getSleepySlot()]].priority = u->friend_getPriority();
+				m_sleepyPriority[m_sleepyIndexBySlot[u->friend_getSleepySlot()]] = u->friend_getPriority();
 			rebalanceSleepyUpdate(0);
 		}
 	}

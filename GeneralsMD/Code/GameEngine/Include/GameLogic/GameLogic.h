@@ -118,7 +118,7 @@ public:
 	void preUpdate();
 
 #if defined(RTS_DEBUG)
-	Int getNumberSleepyUpdates() const { return m_sleepyHeap.size(); } //For profiling, so not in Release.
+	Int getNumberSleepyUpdates() const { return m_sleepyPriority.size(); } //For profiling, so not in Release.
 #endif
 	void processCommandList(CommandList* list);		///< process the command list
 
@@ -443,15 +443,11 @@ private:
 	// never modify it directly; please use the proper access methods.
 	// (for an excellent discussion of priority queues, please see:
 	// http://dogma.net/markn/articles/pq_stl/priority.htm)
-	// Rebalancing touches only these contiguous tables, never the modules themselves:
-	// each entry's friend_getPriority() and index slot, and each slot's heap index.
-	struct SleepyEntry
-	{
-		UnsignedInt priority;
-		Int slot;
-		UpdateModulePtr module;
-	};
-	std::vector<SleepyEntry> m_sleepyHeap;
+	// Rebalancing touches only these packed tables, never the modules themselves. By heap
+	// position: each entry's friend_getPriority() and its slot. By slot: heap position and module.
+	std::vector<UnsignedInt> m_sleepyPriority;
+	std::vector<Int> m_sleepySlotAt;
+	std::vector<UpdateModulePtr> m_sleepyModuleBySlot;
 	std::vector<Int> m_sleepyIndexBySlot;
 	std::vector<Int> m_sleepyFreeSlots;
 

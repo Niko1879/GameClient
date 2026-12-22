@@ -546,7 +546,8 @@ bool retainedNeutralTemplate(const ThingTemplate *t)
 }
 
 // Templates are static during a game, and each sample scans every object at least twice.
-struct RetainedTemplate { const ThingTemplate *type = nullptr; bool entity = false, neutral = false; int dock = -1; };
+struct RetainedTemplate { const ThingTemplate *type = nullptr; bool entity = false, neutral = false; int dock = -1;
+    bool crateKnown = false; const CrateCollideModuleData *crate = nullptr; };
 std::vector<RetainedTemplate> retainedTemplates = std::vector<RetainedTemplate>(4096);
 
 bool retainedEntity(const Object *o)
@@ -560,6 +561,7 @@ bool retainedEntity(const Object *o)
         known.entity = retainedEntityTemplate(type);
         known.neutral = known.entity && retainedNeutralTemplate(type);
         known.dock = -1;
+        known.crateKnown = false;
     }
     return known.entity && ((owner && owner->isPlayableSide()) || known.neutral);
 }
@@ -568,7 +570,7 @@ bool retainedEntity(const Object *o)
 // from creation, yet they are drawn and collected (user, 21 Dec 2026: crates must be seen, salvage crates by GLA
 // above all). The crate's collide data; null for anything else. Pickup crate modules sit only on crate objects
 // (a hijacker's or saboteur's CrateCollide is on a living unit and is not one of these).
-const CrateCollideModuleData *pickupCrate(const ThingTemplate *type)
+const CrateCollideModuleData *findPickupCrate(const ThingTemplate *type)
 {
     static const char *const PICKUPS[] = {"SalvageCrateCollide", "MoneyCrateCollide", "VeterancyCrateCollide",
         "UnitCrateCollide", "HealCrateCollide", "ShroudCrateCollide"};
@@ -578,6 +580,17 @@ const CrateCollideModuleData *pickupCrate(const ThingTemplate *type)
             if (modules.getNthName(i).compare(name) == 0)
                 return static_cast<const CrateCollideModuleData *>(modules.getNthData(i));
     return nullptr;
+}
+// Asked of every dead or crate-like object in every scan: remembered with the template's other static facts.
+const CrateCollideModuleData *pickupCrate(const ThingTemplate *type)
+{
+    RetainedTemplate &known = retainedTemplates[(reinterpret_cast<size_t>(type) >> 4) & 4095];
+    if (known.type != type) return findPickupCrate(type);
+    if (!known.crateKnown) {
+        known.crate = findPickupCrate(type);
+        known.crateKnown = true;
+    }
+    return known.crate;
 }
 
 // Alive for the observation: not dead, or a crate lying on the ground.
