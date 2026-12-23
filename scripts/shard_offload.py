@@ -49,7 +49,8 @@ class Remote:
         self.path, self.rclone, self.bwlimit = path.rstrip('/'), str(rclone), bwlimit
 
     def run(self, *args):
-        process = subprocess.Popen([self.rclone, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        process = subprocess.Popen([self.rclone, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         disable_power_throttling(int(process._handle))
         out, err = process.communicate()
         if process.returncode:

@@ -7,6 +7,8 @@ Replays compress to ~28%, so ~25 GB of loose files is ~7 GB in the cloud.
   python -B scripts/replay_backup.py --remote r2:training-data/replay-backup [--bwlimit "00:30,2M 08:00,1M"]
   python -B scripts/replay_backup.py --remote r2:training-data/replay-backup --status
 
+The scheduled task GeneralsAI-Cloud-Backup runs it every 6 hours with --folder for the notes and settings and --log.
+
 Each part is a zstd tar with paths relative to the folder holding GameClient (GameClient/replays/..., replays/...),
 so a restore is: rclone copy <remote> somewhere, then extract every parts/*.tar.zst in name order into that folder.
 index/<part>.json lists each file with size, mtime and SHA-256. A file is backed up when an uploaded index has its
@@ -64,6 +66,30 @@ def files():
     for path in BASE.glob('*.zip'):  # the players' replay packs
         found[path.name] = (path.stat().st_size, path.stat().st_mtime_ns)
     return found
+
+
+def drop_damaged(folder):
+    """A crash can leave a just-written index zeroed. Without it its part is unusable here: the cloud's copy of the
+    index comes back with the sync, and files whose part was never uploaded are packed again."""
+    for index in folder.glob('*.json'):
+        try:
+            json.loads(index.read_text(encoding='utf-8'))['files']
+        except (ValueError, KeyError):
+            index.unlink(); index.with_suffix('.tar.zst').unlink(missing_ok=True)
+            print(json.dumps(dict(dropped_damaged_index=index.name)), flush=True)
+
+
+def copy_folder(remote, name, folder):
+    """Small folders (notes, settings), as they are. Replaced versions move to <name>-history/<time>, so a file a
+    crash zeroed here can never destroy the good copy."""
+    if not Path(folder).is_dir():
+        raise RuntimeError(f'Not a folder: {folder}')
+    bucket = remote.path.rsplit('/', 1)[0]
+    stamp = time.strftime('%Y%m%d-%H%M%S', time.gmtime())
+    remote.run('copy', str(folder), f'{bucket}/{name}', '--max-depth', '1',
+               '--backup-dir', f'{bucket}/{name}-history/{stamp}')
+    remote.run('check', str(folder), f'{bucket}/{name}', '--one-way', '--max-depth', '1')
+    print(json.dumps(dict(folder=name, utc=utc_now())), flush=True)
 
 
 def held(folder):
@@ -146,11 +172,20 @@ def main():
     parser.add_argument('--bwlimit')
     parser.add_argument('--pack-only', action='store_true', help='Prepare the parts without uploading')
     parser.add_argument('--status', action='store_true', help='What the cloud holds and what is missing')
+    parser.add_argument('--folder', action='append', default=[], metavar='NAME=PATH',
+                        help='Also copy this small folder (its own files only) to NAME beside the remote; repeatable')
+    parser.add_argument('--log', type=Path, help='Append output here (for the scheduled task, which has no console)')
     args = parser.parse_args()
+    if args.log:
+        sys.stdout = sys.stderr = open(args.log, 'a', encoding='utf-8', buffering=1)
     disable_power_throttling(); below_normal_priority()
     remote = Remote(args.remote, RCLONE, args.bwlimit)
     done, staged = STAGE/'index', STAGE/'staged'
     done.mkdir(parents=True, exist_ok=True); staged.mkdir(exist_ok=True)
+    drop_damaged(done); drop_damaged(staged)
+    if not (args.pack_only or args.status):  # first: small, and the replays may take a while
+        for item in args.folder:
+            copy_folder(remote, *item.split('=', 1))
     if not args.pack_only:  # the cloud's own indexes decide what is backed up
         try:
             remote.run('sync', remote.path+'/index', str(done))
