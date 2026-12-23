@@ -164,8 +164,8 @@ def model_widths(config, widths=None):
     from event_store import model_only
     if widths is None:
         return {}
-    from cloud_bundle import WIDTHS
-    chosen = WIDTHS[widths] if widths in WIDTHS else json.loads(widths)
+    from cloud_bundle import SIZES
+    chosen = SIZES[widths] if widths in SIZES else json.loads(widths)
     if not isinstance(chosen, dict) or not model_only(chosen):
         raise ValueError('Widths must be model-only settings')
     return chosen

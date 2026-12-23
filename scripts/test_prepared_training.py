@@ -255,6 +255,44 @@ class ValidationRoundTests(unittest.TestCase):
         self.assertEqual([h['epoch_fraction'] for h in report['history']],[1.0]*5)
 
 
+class AllFactionSelectionTests(unittest.TestCase):
+    """The all-faction export (22 Dec 2026): ratings by lobby slot, offloaded shards, one base faction's players."""
+    def test_ratings_follow_the_lobby_slot_not_the_engine_index(self):
+        from event_dataset import player_rating_inputs
+        from generals_policy import rating_inputs
+        high,low=dict(rating=1800,estimated=False),dict(rating=1300,estimated=False)
+        # An empty lobby slot: slots 1 and 3 play as engine players 2 and 3.
+        ratings={'3':high,'5':low}
+        self.assertEqual(runner.episode_ratings([dict(player=2,slot=1),dict(player=3,slot=3)],ratings),{'2':high,'3':low})
+        # Only slot 3's player is exported, as engine player 3: '3' in the source is the OTHER player.
+        one=runner.episode_ratings([dict(player=3,slot=3)],ratings)
+        self.assertEqual(one,{'3':low,'other:3':high})
+        np.testing.assert_array_equal(player_rating_inputs(one)['3'],rating_inputs(low,high))
+        self.assertEqual(runner.episode_ratings([dict(player=2,slot=0)],{}),{})
+        with self.assertRaises(ValueError):runner.episode_ratings([dict(player=2,slot=None)],ratings)
+
+    def test_offloaded_shards_are_candidates_unless_still_here(self):
+        import sqlite3
+        db=sqlite3.connect(':memory:');db.row_factory=sqlite3.Row
+        self.assertEqual(runner.offloaded_candidates(db,'k',('e',),set()),[])
+        db.execute('CREATE TABLE prepared_shard (archive_sha256 TEXT,match_key TEXT,feature_key TEXT,engine_sha256 TEXT,available INTEGER)')
+        db.execute('CREATE TABLE offloaded_shard (archive_sha256 TEXT,remote TEXT,part TEXT,name TEXT)')
+        db.executemany('INSERT INTO prepared_shard VALUES (?,?,?,?,?)',[('a','m1','k','e',0),('b','m2','k','e',1),('c','m3','old','e',0),('d','m4','k','other',0),('f','m5','k','e',1)])
+        db.executemany('INSERT INTO offloaded_shard VALUES (?,?,?,?)',[(s,'r2:bucket/shards','p.tar.zst',s+'.zip') for s in 'abcd'])
+        found=runner.offloaded_candidates(db,'k',('e',),{'b'})
+        self.assertEqual([(r['match_key'],r['offloaded']) for r in found],[('m1','r2:bucket/shards/p.tar.zst')])
+
+    def test_one_base_faction_keeps_only_its_players(self):
+        def entry(key,split,*factions):
+            return dict(match_key=key,split=split,index=dict(episodes=[dict(player=2+i,faction=f) for i,f in enumerate(factions)]))
+        doc=dict(entries=[entry('a','train','FactionChina','FactionGLA'),entry('b','train','FactionAmerica'),
+                          entry('c','validation','FactionChinaTankGeneral','FactionChinaNukeGeneral')])
+        report=runner.keep_base(doc,'China')
+        self.assertEqual([(e['match_key'],e.get('excluded_players')) for e in doc['entries']],[('a',['3']),('c',None)])
+        self.assertEqual((report['games_removed'],report['players_skipped']),(1,1))
+        with self.assertRaises(ValueError):runner.keep_base(doc,'USA')
+
+
 class SplitTests(unittest.TestCase):
     def rows(self,n):
         return [dict(match_key=f'pgo:{i}',replay_sha256=f'{i:064x}',archive_sha256=f'{i+100:064x}',split='validation') for i in range(n)]

@@ -98,7 +98,7 @@ class LearnerBenchTests(unittest.TestCase):
         self.assertEqual(learner_bench.model_widths(config), {})
         self.assertEqual(learner_bench.model_widths(config, '{"map_hidden": 64}'), {'map_hidden': 64})
         import cloud_bundle
-        self.assertEqual(learner_bench.model_widths(config, 'default'), cloud_bundle.WIDTHS['default'])
+        self.assertEqual(learner_bench.model_widths(config, 'large'), cloud_bundle.SIZES['large'])
         for bad in ('{"map_side": 32}', '{"widths": {"core": 512}}'):
             with self.assertRaises(ValueError):
                 learner_bench.model_widths(config, bad)

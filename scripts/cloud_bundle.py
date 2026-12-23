@@ -10,7 +10,7 @@ Gameplay checks stay local: the native engine is Windows-only.
 
   python -B scripts/cloud_bundle.py --output D:/bundles/v7-all --validation 1000
   python -B scripts/cloud_bundle.py --output ... --training 15000 --validation 1000
-  python -B scripts/cloud_bundle.py --output ... --widths '{"map_hidden": 64}'  # a model-only setting
+  python -B scripts/cloud_bundle.py --output ... --size large   # or medium (SIZES); required
 
 bundle.json records the learner's parameter count, which changes as inputs and
 heads are added; the preset names deliberately carry no size.
@@ -54,7 +54,9 @@ cd code && TEST_TORCH_DEVICE=cuda CUBLAS_WORKSPACE_CONFIG=:4096:8 ../.venv/bin/p
   test_event_policy test_event_training_batches test_scheduled_capture test_policy \\
   test_unit_tasks test_command_actions test_build_placement test_resume_construction \\
   test_event_dataset test_compiled_learner test_enemy_and_clock test_prepared_training test_learner_bench \\
-  test_distributed_training test_staged_updates test_alphagenerals test_noop_snapshots test_network_alphastar
+  test_distributed_training test_staged_updates test_alphagenerals test_noop_snapshots test_network_alphastar \\
+  test_relative_positions test_construction_bearings test_weapon_art test_plain_scalars test_apm_input \\
+  test_order_cleaning test_training_config test_sighting_retirement
 """
 
 TRAIN = """#!/usr/bin/env bash
@@ -112,6 +114,9 @@ EXTRA=()
 if [ "$COMPILE" = 1 ]; then EXTRA+=(--compile); fi
 if [ "$LR_SCHEDULE" = step ]; then EXTRA+=(--lr-step-decisions "$LR_STEP_DECISIONS"); fi
 DATASET=${DATASET:-data/dataset.json}  # Or a thinned manifest next to it, e.g. data/dataset-r25.json.
+if ! .venv/bin/python -B code/order_cleaning.py annotated "$DATASET"; then
+  .venv/bin/python -B code/order_cleaning.py annotate "$DATASET" --workers "$(nproc)"
+fi
 exec .venv/bin/python -B code/train_events.py train --dataset "$DATASET" --output run \\
   --device cuda --epochs "$EPOCHS" --early-stopping-patience "$PATIENCE" --validations-per-epoch "$VALIDATIONS" \\
   --min-delta 0.005 --seed TRAIN_SEED --threads 1 \\
@@ -123,10 +128,10 @@ exec .venv/bin/python -B code/train_events.py train --dataset "$DATASET" --outpu
   --max-gpu-mib $(( GPU_MIB * 9 / 10 )) --stop-file run/stop "$@"
 """
 
-# Model-only config overrides (event_store.model_only): the feature key and shards are unchanged.
-# 'default' is AlphaGenerals' fixed widths (generals_policy.WIDTHS, 47.3M parameters; notes/plan.md §6),
-# which cannot change without changing the feature key. Others are JSON, e.g. '{"map_hidden": 64}'.
-WIDTHS = {'default': {}}
+# The network of a run: model-only settings (event_store.model_only), so the feature key and shards are unchanged.
+# There is no default: without 'network' the config silently means the old 47M LSTM network (found 23 Dec 2026).
+_DEEP = {'network': 'deep', 'effects': 'map', 'head_hidden': 512, 'entity_width': 512, 'entity_heads': 4, 'entity_head_width': 64}
+SIZES = {'medium': {**_DEEP, 'core_width': 1024}, 'large': {**_DEEP, 'core_width': 1536}}
 
 
 def check_shards(entries, source, report=None):
@@ -134,6 +139,9 @@ def check_shards(entries, source, report=None):
     from prepared_io import _digest
     total = 0
     for ordinal, entry in enumerate(entries, 1):
+        if 'offloaded' in entry:  # Hashed before its upload (shard_offload.py); cloud_storage.py pull hashes it again.
+            total += entry['bytes']
+            continue
         path = Path(source)/entry['path']
         if not path.is_file() or _digest(path) != entry['archive_sha256']:
             raise ValueError('Shard missing or changed in '+str(source)+': '+entry['path'])
@@ -154,15 +162,17 @@ def main():
     import run_prepared_training as selection_options
     selection_options.add_archive_arguments(parser)
     parser.add_argument('--train-seed', type=int, default=123, help='Learner seed baked into train.sh (initialisation, shuffling)')
-    parser.add_argument('--widths', default='default',
-                        help="Learner size: 'default' or a JSON object of model-only settings")
+    parser.add_argument('--size', required=True,
+                        help="The network: 'medium', 'large' (SIZES) or a JSON object of model-only settings naming a network")
     args = parser.parse_args()
     from engine_runtime import disable_power_throttling
     disable_power_throttling()
     from event_store import DATA_CONFIG, model_only
-    widths = WIDTHS[args.widths] if args.widths in WIDTHS else json.loads(args.widths)
+    widths = SIZES[args.size] if args.size in SIZES else json.loads(args.size)
     if not isinstance(widths, dict) or not model_only(widths):
-        raise ValueError('Widths must be model-only settings, none of: '+', '.join(sorted(DATA_CONFIG)))
+        raise ValueError('The size must be model-only settings, none of: '+', '.join(sorted(DATA_CONFIG)))
+    if 'network' not in widths:
+        raise ValueError("Name the network ('deep'): without it the old LSTM network is built")
     import run_prepared_training as experiment
     from event_dataset import EventDataset
     output = Path(args.output).resolve()
@@ -187,7 +197,8 @@ def main():
     EventDataset(output/'data/dataset.json')  # The manifest's own checks.
     shard_bytes = check_shards(doc['entries'], experiment.DATA, lambda item: print(json.dumps(item), flush=True))
     import order_cleaning
-    if order_cleaning.enabled(doc['config']):  # chunk sizes for the lanes: annotated once, here
+    # Chunk sizes for the lanes, annotated once: here, or by train.sh on the instance when shards are only in storage.
+    if order_cleaning.enabled(doc['config']) and not any('offloaded' in e for e in doc['entries']):
         order_cleaning.annotate(output/'data/dataset.json', 8, str(experiment.DATA))
     for script in sorted((ROOT/'scripts').glob('*.py')):
         shutil.copy2(script, output/'code'/script.name)

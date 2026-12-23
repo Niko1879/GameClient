@@ -389,7 +389,12 @@ if __name__ == '__main__':
     a.add_argument('manifest')
     a.add_argument('--workers', type=int, default=8)
     a.add_argument('--shards', help="Shard folder when it is not the manifest's own (default: next to it)")
+    c = sub.add_parser('annotated', help='Exit 0 when the manifest needs no annotation, 3 when it does')
+    c.add_argument('manifest')
     args = parser.parse_args()
+    if args.command == 'annotated':
+        document = json.loads(Path(args.manifest).read_text())
+        raise SystemExit(3 if enabled(document['config']) and document.get('order_cleaning') != VERSION else 0)
     from engine_runtime import disable_power_throttling
     disable_power_throttling()
     annotate(args.manifest, args.workers, args.shards)

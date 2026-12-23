@@ -379,10 +379,10 @@ def head_counts(plan):
 
 
 def acting_general(row):
-    """The acting player's general ('vanilla', 'tank', 'nuke', ...), for reporting only (train_events by_general)."""
-    from generals_identity import GENERALS
+    """The acting player's side ('China vanilla', 'USA laser', ...), for reporting only (train_events by_general)."""
+    from generals_identity import BASE_FACTIONS, GENERALS
     identity = row.get('encoded', {}).get('player_identity')
-    return GENERALS[identity[1]] if identity is not None else '<unknown>'
+    return BASE_FACTIONS[identity[0]]+' '+GENERALS[identity[1]] if identity is not None else '<unknown>'
 
 
 # A delay shorter than one canonical tick (same-tick orders) counts as one tick: the rate stays finite.

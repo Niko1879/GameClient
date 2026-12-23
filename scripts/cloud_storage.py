@@ -105,7 +105,9 @@ def pack(args):
     output.mkdir(parents=True, exist_ok=True)
     manifest, *_ = parts(bundle, 1)
     doc = json.loads((bundle/'data/dataset.json').read_text(encoding='utf-8'))
-    wanted = {e['path'] for e in doc['entries']}
+    wanted = {e['path'] for e in doc['entries'] if 'offloaded' not in e}
+    # Shards the offloader already stored stay in its parts: listed by their full rclone path.
+    stored = sorted({e['offloaded'] for e in doc['entries'] if 'offloaded' in e})
     layout_path = output/'shards.json'
     if layout_path.exists():
         # Parts from pack-shards, possibly already uploaded and deleted here: they must hold every shard the
@@ -120,7 +122,7 @@ def pack(args):
         write_parts(source, layout, output, args.workers)
     if not (output/'bundle.tar.zst').exists():
         tar(bundle, manifest, output/'bundle.tar.zst', args.workers)
-    names = ['bundle.tar.zst', *layout]
+    names = ['bundle.tar.zst', *layout, *stored]
     (output/'parts.txt').write_text(''.join(name+'\n' for name in names), encoding='utf-8', newline='\n')
 
 
@@ -148,8 +150,11 @@ def pull(args):
     tars = [name for name in names if name.endswith('.tar.zst')]
     expected = subprocess.run([str(args.rclone), 'cat', args.source.rstrip('/')+'/parts.txt'], capture_output=True,
                               text=True, check=True).stdout.split()
-    if sorted(tars) != sorted(expected):
-        raise SystemExit(f'{args.source} lacks parts: {sorted(set(expected)-set(tars))}')
+    stored = [name for name in expected if ':' in name]  # shard_offload.py's parts, in their own folder
+    if sorted(tars) != sorted(set(expected)-set(stored)):
+        raise SystemExit(f'{args.source} lacks parts: {sorted(set(expected)-set(stored)-set(tars))}')
+    if any(name.partition(':')[0] != remote_name for name in stored):
+        raise SystemExit('Every part must be on the remote '+remote_name)
     remote = shlex.quote(args.remote)
     url = f'https://downloads.rclone.org/{RCLONE_VERSION}/rclone-{RCLONE_VERSION}-linux-amd64.zip'
     install = (f'set -euo pipefail; mkdir -p .rclone && chmod 700 .rclone; '
@@ -166,10 +171,11 @@ def pull(args):
     source = shlex.quote(args.source.rstrip('/'))
     def fetch(name):
         target = '.' if name == 'bundle.tar.zst' else 'data'
-        done = shlex.quote(f'.pull-done/{name}')
-        return (f'[ -e {done} ] || {{ "$HOME/.rclone/rclone" --config "$HOME/.rclone/rclone.conf" cat {source}/{shlex.quote(name)} '
+        done = shlex.quote('.pull-done/'+name.rpartition('/')[2])
+        origin = shlex.quote(name) if ':' in name else f'{source}/{shlex.quote(name)}'
+        return (f'[ -e {done} ] || {{ "$HOME/.rclone/rclone" --config "$HOME/.rclone/rclone.conf" cat {origin} '
                 f'| zstd -dc | tar --no-same-owner -xf - -C {target} && touch {done}; }}')
-    rest = ' '.join(shlex.quote(fetch(name)) for name in sorted(tars) if name != 'bundle.tar.zst')
+    rest = ' '.join(shlex.quote(fetch(name)) for name in sorted(tars)+stored if name != 'bundle.tar.zst')
     script = (f'set -euo pipefail; mkdir -p {remote}/data {remote}/.pull-done; cd {remote}; {fetch("bundle.tar.zst")}; '
               f'printf "%s\\0" {rest} | xargs -0 -P {args.streams} -I{{}} bash -o pipefail -c {{}}; '
               f'chmod +x *.sh; echo "parts done: $(ls .pull-done | wc -l)"')

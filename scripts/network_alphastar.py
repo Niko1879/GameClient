@@ -58,14 +58,15 @@ def variant_widths(config):
     if config.get('network') != DEEP:
         return WIDTHS
     # Model-only entries (unlike 'widths', which is in the feature key): 'core_width' sizes the deep core, the others
-    # the entity encoder (user, 23 Dec 2026). The pools' summary to the core grows with attention_heads x _head_width.
+    # the entity encoder (user, 23 Dec 2026). The pools' summary to the core grows with entity_heads x entity_head_width.
+    # (Not 'attention_heads': checkpoints up to v16 carry an unused entry of that name.)
     result = {'core': config.get('core_width', DEEP_CORE)}
     if 'entity_width' in config:
         result.update(entity=config['entity_width'], ffn=ENTITY_FFN*config['entity_width'])
-    if 'attention_heads' in config:
-        result['heads'] = config['attention_heads']
-    if 'attention_head_width' in config:
-        result['head_width'] = config['attention_head_width']
+    if 'entity_heads' in config:
+        result['heads'] = config['entity_heads']
+    if 'entity_head_width' in config:
+        result['head_width'] = config['entity_head_width']
     return result
 ACTION_BLOCKS, ACTION_WIDTH = 16, 256
 SKIP = 32

@@ -246,11 +246,20 @@ class DeepNetworkTests(PacedNetworkTests):
         from generals_policy import WIDTHS, widths
         plain = widths({'network': 'deep'})
         self.assertEqual({k: v for k, v in plain.items() if k != 'core'}, {k: v for k, v in WIDTHS.items() if k != 'core'})
-        sizes = {'entity_width': 512, 'attention_heads': 4, 'attention_head_width': 64}
+        sizes = {'entity_width': 512, 'entity_heads': 4, 'entity_head_width': 64}
         large = widths({'network': 'deep', **sizes})
         self.assertEqual([large[k] for k in ('entity', 'ffn', 'heads', 'head_width')], [512, 2048, 4, 64])
         self.assertEqual({k for k in plain if plain[k] != large[k]}, {'entity', 'ffn', 'heads', 'head_width'})
         self.assertTrue(model_only({**sizes, 'core_width': 1536}))
+        self.assertEqual(widths({'network': 'deep', 'attention_heads': 8}), plain)  # an old checkpoint's unused entry
+
+    def test_bundle_sizes_are_the_deep_network(self):
+        from cloud_bundle import SIZES
+        from generals_policy import widths
+        for name, core in (('medium', 1024), ('large', 1536)):
+            chosen = widths(SIZES[name])
+            self.assertEqual((SIZES[name]['network'], SIZES[name]['effects'], SIZES[name]['head_hidden']), ('deep', 'map', 512))
+            self.assertEqual([chosen[k] for k in ('core', 'entity', 'ffn', 'heads', 'head_width')], [core, 512, 2048, 4, 64])
 
 
 class DeepHeadHiddenTests(DeepNetworkTests):

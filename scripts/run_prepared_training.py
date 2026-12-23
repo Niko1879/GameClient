@@ -169,6 +169,7 @@ def selection(args):
             path=Path(row['storage_path']);path=path if path.is_absolute() else ROOT/path
             if path.is_file() and path.parent.resolve()==DATA.resolve() and path.stat().st_size==row['bytes']:
                 candidates.append(dict(row))
+        candidates+=offloaded_candidates(db,key,engines,{r['archive_sha256'] for r in candidates})
         cleaning=None
         if getattr(args,'cleaning',True):
             # Raw-replay data cleaning (scripts/replay_cleaning.py): thresholds are
@@ -189,22 +190,6 @@ def selection(args):
             listed=dict(source=str(args.matches),sha256=digest(Path(args.matches)),listed=len(keys),
                         candidates_before=before,candidates_after=len(candidates),
                         matches_found=len({r['match_key'] for r in candidates}))
-        rung=None
-        if getattr(args,'min_rating',None) is not None:
-            from replay_cleaning import china_match_ratings
-            best=china_match_ratings()
-            before=len(candidates)
-            candidates=[r for r in candidates if best.get(r['match_key']) is not None and best[r['match_key']]>=args.min_rating]
-            rung=dict(min_rating=args.min_rating,rule='highest China rating, estimates count',
-                      candidates_before=before,candidates_after=len(candidates))
-        vanilla=None
-        if getattr(args,'vanilla_from',None):
-            from replay_cleaning import vanilla_china_matches
-            allowed={e['match_key'] for e in load(args.vanilla_from)['entries']}
-            with_vanilla=vanilla_china_matches()
-            before=len(candidates)
-            candidates=[r for r in candidates if r['match_key'] not in with_vanilla or r['match_key'] in allowed]
-            vanilla=dict(source=args.vanilla_from,candidates_before=before,candidates_after=len(candidates))
         reused=None
         if args.validation_from:
             reused={e['match_key'] for e in load(args.validation_from)['entries'] if e['split']=='validation'}
@@ -218,56 +203,57 @@ def selection(args):
         selected+=[dict(r,split='train') for r in forced
                    if r['match_key'] not in protected and r['replay_sha256'] not in protected_shas
                    and r['match_key'] not in taken and r['replay_sha256'] not in taken]
-        doc=document(db,selected,policy,model)
-        if getattr(args,'player_floor',None) is not None:
-            # User, 30 Nov 2026: no China player under the floor is trained on or validated, in any match; in a mirror
-            # only the players at or above it count. Ratings from every source (match_ratings, the selection's own
-            # rules); a special folder's expert on their own recordings stays whatever their rating (user, 23 Nov).
-            # Only China players are exported, so every episode here is a China player.
-            from match_ratings import player_ratings
-            _,experts=player_ratings()
-            floor=dict(player_floor=args.player_floor,excluded_players=0,unrated_kept=0,matches_all_below=[])
-            for e in doc['entries']:
-                players=[str(ep['player']) for ep in e['index']['episodes']]
-                low=[p for p in players if (r:=e['ratings'].get(p)) is not None and r['rating'] is not None
-                     and r['rating']<args.player_floor and (e['match_key'],p) not in experts]
-                floor['unrated_kept']+=sum(e['ratings'].get(p) is None or e['ratings'][p]['rating'] is None for p in players)
-                if len(low)==len(players):floor['matches_all_below'].append(e['match_key']);continue
-                if low:e['excluded_players']=low;floor['excluded_players']+=len(low)
-            # Every episode below the floor is the known header-slot vs engine-player mismatch (ratings join the wrong
-            # player): kept, as the --min-rating rule does; more than 1% would mean the two rules drifted apart.
-            if len(floor['matches_all_below'])>0.01*len(doc['entries']):
-                raise ValueError(f"{len(floor['matches_all_below'])} matches have every exported player below --player-floor")
-            doc['player_floor']=floor
-        if rung:
-            # The bundle's own per-shard rule (subset_manifest.match_rating) must agree with the cut.
-            # A shard's player indices are the engine's; the ratings are keyed by the replay header's slot order.
-            # They differ when the lobby had an empty slot between players (0.4% of the top 10% on 12 Nov), so
-            # such a shard joins no rating, or the opponent's (pgo:3488269: China in header slot 2, shard player 3
-            # = the GLA player's slot). Either way it is kept (the cut was met by the header rule) and counted;
-            # more than 1% disagreeing would mean the two rules have drifted apart, not the known mismatch.
-            from subset_manifest import match_rating
-            below=sorted(e['match_key'] for e in doc['entries'] if (r:=match_rating(e)) is not None and r<args.min_rating)
-            if len(below)>0.01*len(doc['entries']):raise ValueError(f'{len(below)} selected matches fall below --min-rating by the shard rule (e.g. {below[0]})')
-            rung['shards_without_joined_rating']=sum(match_rating(e) is None for e in doc['entries'])
-            rung['shards_joined_below_cut']=below
-            # Per player (user, 17 Nov 2026: the top 20% of PLAYERS): in China-vs-China matches the weaker China player
-            # can be below the floor; their episodes are skipped (event_dataset.chunks). A match whose every episode
-            # would go is the known slot/player-index mismatch above (the header rule met the cut), so it is kept.
-            excluded=mismatched=0
-            for e in doc['entries']:
-                players=[str(ep['player']) for ep in e['index']['episodes']]
-                low=[p for p in players if (r:=e.get('ratings',{}).get(p)) is not None and (r['rating'] if isinstance(r,dict) else r)<args.min_rating]
-                if len(low)==len(players):mismatched+=1;continue
-                if low:e['excluded_players']=low;excluded+=len(low)
-            rung.update(players_below_floor_excluded=excluded,matches_kept_as_index_mismatch=mismatched)
+        doc=document(db,selected,policy,model,getattr(args,'base_faction',None))
+        base=getattr(args,'base_faction',None)
+        if base is not None:doc['base_faction']=keep_base(doc,base)
         held=collections.Counter('/'.join(strata[r['match_key']]) for r in selected if r['split']=='validation')
         doc['selection']=dict(seed=args.seed,training=args.training,validation=args.validation,
-            split_policy='fresh_whole_match_and_raw_hash',feature_key=key,cleaning=cleaning,archive=archive,rung=rung,vanilla_from=vanilla,matches=listed,
+            split_policy='fresh_whole_match_and_raw_hash',feature_key=key,cleaning=cleaning,archive=archive,matches=listed,
+            base_faction=base,offloaded=sum('offloaded' in e for e in doc['entries']),
             validation_strata=dict(length_minutes=LENGTH_BANDS,mean_rating=RATING_BANDS,floor=VALIDATION_FLOOR,
                                    reused=bool(reused),counts=dict(sorted(held.items()))))
         return doc,key
     finally:db.close()
+
+
+def offloaded_candidates(db,key,engines,local):
+    """Shards already in object storage (shard_offload.py hashed them before upload, then deleted them here), as
+    candidates naming their part; `local`: archive hashes still on disk."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='offloaded_shard'").fetchone():return []
+    rows=db.execute('SELECT p.*,o.remote,o.part FROM offloaded_shard o JOIN prepared_shard p ON p.archive_sha256=o.archive_sha256 '
+                    'WHERE p.feature_key=? AND p.engine_sha256 IN ('+','.join('?' for _ in engines)+')',(key,*engines)).fetchall()
+    found=[]
+    for row in rows:
+        row=dict(row);remote,part=row.pop('remote'),row.pop('part')
+        if row['archive_sha256'] not in local:found.append(dict(row,offloaded=remote+'/'+part))
+    return found
+
+
+def episode_ratings(episodes,ratings):
+    """match_ratings' ratings of one game (keyed lobby slot + 2) keyed by the shard's engine player indices, which
+    differ when the lobby had an empty slot (~3% of games). The player whose episode is not exported keeps a key of
+    its own: it is the opponent's rating (event_dataset.player_rating_inputs)."""
+    result,rest={},dict(ratings)
+    for episode in episodes:
+        if episode.get('slot') is None:raise ValueError('Episode without a lobby slot: shard older than the all-faction export')
+        rating=rest.pop(str(episode['slot']+2),None)
+        if rating is not None:result[str(episode['player'])]=rating
+    result.update({'other:'+key:rating for key,rating in rest.items()})
+    return result
+
+
+def keep_base(doc,base):
+    """Keep one base faction's players (a fine-tune): the others' episodes are skipped, games without any go."""
+    from generals_identity import base_players
+    names,kept,skipped=set(base_players(base)),[],0
+    for entry in doc['entries']:
+        others=[str(ep['player']) for ep in entry['index']['episodes'] if ep['faction'] not in names]
+        if len(others)==len(entry['index']['episodes']):continue
+        if others:entry['excluded_players']=others;skipped+=len(others)
+        kept.append(entry)
+    removed=len(doc['entries'])-len(kept);doc['entries']=kept
+    if not {'train','validation'}<={e['split'] for e in kept}:raise ValueError('No '+base+' games in one of the splits')
+    return dict(base=base,games=len(kept),games_removed=removed,players_skipped=skipped)
 
 
 # Archive replays (scripts/retail_conversion.py): the user's curated gamereplays.org batch
@@ -312,7 +298,7 @@ def archive_selection(db,candidates,args):
                             curated_holdout=holdout,main_from=main_from)
 
 
-def document(db,selected,policy,model):
+def document(db,selected,policy,model,base=None):
     """Dataset document for selected prepared_shard rows (each with its 'split'); primary-key reads only."""
     from replay_catalog import document_bytes
     from enemy_side import match_factions
@@ -335,16 +321,19 @@ def document(db,selected,policy,model):
         # Both players' identities; event_dataset.read gives each row the one that is not its own.
         factions=match_factions(entry['index']['source']['original_replay'])
         entry['faction_identities']=[list(model.encoder.identity.player_identity(f)) for f in factions] if factions else None
-        entry['ratings']=ratings.get(row['match_key'],{})
+        entry['ratings']=episode_ratings(entry['index']['episodes'],ratings.get(row['match_key'],{}))
+        if 'offloaded' in row:entry['offloaded']=row['offloaded']
         entries.append(entry)
     from event_policy import training_config
-    return dict(schema=1,kind='generals_event_dataset',complete=True,config=training_config(policy),deployment=deployment,
+    return dict(schema=1,kind='generals_event_dataset',complete=True,config=training_config(policy,base),deployment=deployment,
         capability_catalog_sha256=next(iter(profile_cache.values()))['capability_catalog_sha256'],entries=entries)
 
 
 def freeze(args):
     from event_dataset import EventDataset
     doc,key=selection(args);entries=doc['entries']
+    remote=sum('offloaded' in e for e in entries)
+    if remote:raise ValueError(f'{remote} selected shards are only in object storage: build a cloud bundle, or fetch them first')
     save(MANIFEST,doc)
     dataset=EventDataset(MANIFEST)
     for ordinal,entry in enumerate(dataset.entries,1):
@@ -534,12 +523,8 @@ def add_archive_arguments(parser):
         help="all: one pool; main: no archive replays; curated: every curated match in training, the rest from the main store")
     parser.add_argument('--curated-holdout',type=int,default=0,help='Curated matches left out of training (fixed, seed-independent)')
     parser.add_argument('--main-from',help="Draw main-store matches only from this dataset manifest's matches")
-    parser.add_argument('--min-rating',type=float,help='Rating ladder rung: only matches whose highest China rating '
-        '(estimates count) is at least this, for training and validation. Shares of ALL replays (12 Nov): top 10%% = 1574, top 20%% = 1356')
-    parser.add_argument('--vanilla-from',help="Matches with a vanilla China player only from this dataset manifest's matches "
-        "(Tank/Nuke-only matches unrestricted): a faction-mix arm then gains no vanilla games its baseline lacked")
-    parser.add_argument('--player-floor',type=float,help='Skip the episodes of China players rated below this in '
-        'every selected match, training and validation (match_ratings; special experts exempt)')
+    parser.add_argument('--base-faction',choices=('China','USA','GLA'),help="Only this base faction's players (its vanilla "
+        'side and three generals), for a fine-tune; default: every exported player of all twelve')
     parser.add_argument('--matches',help="Only these matches: a JSON list of match keys, or a top_matches.py ranking "
         "({'matches': [{'match_key': ...}, ...]})")
 

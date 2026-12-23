@@ -35,6 +35,8 @@ def shard_source(bundle):
     source = Path(json.loads((bundle/'bundle.json').read_text(encoding='utf-8'))['shard_source'])
     doc = json.loads((bundle/'data/dataset.json').read_text(encoding='utf-8'))
     for entry in doc['entries']:
+        if 'offloaded' in entry:
+            continue
         path = source/entry['path']
         if not path.is_file():
             raise SystemExit(f"Shard missing from {source}: {entry['path']}")
@@ -141,6 +143,8 @@ def main():
     disable_power_throttling()
     bundle = Path(args.bundle).resolve()
     source = shard_source(bundle)
+    if any('offloaded' in e for e in json.loads((bundle/'data/dataset.json').read_text(encoding='utf-8'))['entries']):
+        raise SystemExit('Some shards are only in object storage: use cloud_storage.py pack and pull')
     ssh = ['ssh', '-i', str(Path(args.identity).expanduser()), '-p', str(args.port),
            '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'Compression=no',
            '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=6', args.host]

@@ -108,8 +108,8 @@ def training_config(policy, base=None):
 
 
 # Model settings default_config leaves out because absence means something; a listing must name them.
-OPTIONAL_SETTINGS = ('network', 'effects', 'core_width', 'entity_width', 'attention_heads',
-                     'attention_head_width', 'head_hidden', 'argument_loss_weights', 'order_cleaning')
+OPTIONAL_SETTINGS = ('network', 'effects', 'core_width', 'entity_width', 'entity_heads',
+                     'entity_head_width', 'head_hidden', 'argument_loss_weights', 'order_cleaning')
 
 
 def check_settings(config):

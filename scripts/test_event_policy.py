@@ -415,13 +415,12 @@ class EventTests(unittest.TestCase):
             # --validate-only scores the --init weights once, with no update; by_general splits the score.
             held = self.shard_dataset(root/'held', validation=True)
             scored = train(SimpleNamespace(**{**settings, 'dataset': str(held.path), 'init': base['checkpoint'], 'validate_only': True,
-                                              'select_on': 'vanilla'}, output=str(root/'scored')))
+                                              'select_on': 'all'}, output=str(root/'scored')))
             self.assertEqual((scored['status'], scored['optimizer_updates'], len(scored['history'])), ('validated', 0, 1))
             validation = scored['history'][0]['validation']
             self.assertGreater(validation['decisions'], 0)
             self.assertEqual(sum(g['decisions'] for g in validation['by_general'].values()), validation['decisions'])
-            self.assertEqual(list(validation['by_general']), ['vanilla'])
-            self.assertAlmostEqual(scored['history'][0]['selection_score'], validation['by_general']['vanilla']['mean_nll'])
+            self.assertEqual(list(validation['by_general']), ['China vanilla'])
             with self.assertRaises(ValueError):
                 train(SimpleNamespace(**{**settings, 'dataset': str(held.path), 'validate_only': True}, output=str(root/'noinit')))
             # Resuming a fine-tune needs the same --init.

@@ -46,10 +46,8 @@ WEIGHT_DECAY = .1
 
 
 # Validation scores that early stopping, LR decay and best.npz can follow: every
-# decision, only decisions by players rated 1400+ (by_rating bands), or only
-# vanilla-general players' decisions (by_general; three-faction China pilot, 14 Nov
-# 2026: the vanilla perspective is what a vanilla-only baseline is compared on).
-SELECT_ON = {'all': None, '1400+': ('by_rating', ('1400-1700', '1700+')), 'vanilla': ('by_general', ('vanilla',))}
+# decision, or only decisions by players rated 1400+ (by_rating bands).
+SELECT_ON = {'all': None, '1400+': ('by_rating', ('1400-1700', '1700+'))}
 
 
 class RowWeights:
@@ -1584,8 +1582,7 @@ def main():
     run.add_argument('--advantages', help='RL: per-row loss weights (RowWeights), e.g. self-play advantages with a '
                                           'human-data anchor weight')
     run.add_argument('--select-on', choices=tuple(SELECT_ON), default='all',
-                     help='Validation score for early stopping, LR decay and best.npz: all decisions, players rated 1400+, '
-                          'or vanilla-general players only')
+                     help='Validation score for early stopping, LR decay and best.npz: all decisions, or players rated 1400+ only')
     run.add_argument('--validate-only', action='store_true',
                      help='Score the --init checkpoint on the validation split (report.json history[0]) without training')
     run.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')

@@ -213,11 +213,11 @@ def make_parser():
     parser.add_argument('--opponent', help='Opponent checkpoint for policy games; defaults to the same checkpoint')
     parser.add_argument('--bot-faction', default='random', help='random or an engine faction name')
     parser.add_argument('--learning-side', type=int, choices=(0, 1), default=0)
-    from generals_identity import CHINA_PLAYER_FACTIONS as chinas
-    parser.add_argument('--faction', choices=chinas, default='FactionChina',
-                        help='China general of the checkpoint side')
-    parser.add_argument('--opponent-policy-faction', choices=chinas, default='FactionChina',
-                        help='China general of the --opponent side in policy games')
+    from generals_identity import PLAYER_FACTIONS
+    parser.add_argument('--faction', choices=tuple(PLAYER_FACTIONS), default='FactionChina',
+                        help='Faction of the checkpoint side')
+    parser.add_argument('--opponent-policy-faction', choices=tuple(PLAYER_FACTIONS), default='FactionChina',
+                        help='Faction of the --opponent side in policy games')
     parser.add_argument('--seed', type=int, default=123)
     parser.add_argument('--mod-ini-crc', type=int, help='Expect this live INI CRC instead of the deployment one: a '
                         'declared INI mod (play_vs_hard_ai --mod); the engine itself must still match')

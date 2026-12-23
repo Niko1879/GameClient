@@ -95,6 +95,27 @@ class CleaningTest(unittest.TestCase):
         game['starting_cash'] = 10000
         self.assertEqual(game_flags(game, OPTS, ladder), [])
 
+    def test_games_without_a_china_player_are_checked_too(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import replay_cleaning
+        def game(key, orders):
+            players = [{'slot': i, 'player_index': i+2, 'faction': f, 'rating': {'overall': 1600}, 'orders': n,
+                        'self_destruct': None, 'opening_queue': None, 'queues': []}
+                       for i, (f, n) in enumerate(zip(('USA Laser', 'GLA'), orders))]
+            return {'match_key': key, 'rate': 60, 'frames': 20*3600, 'last_command_frame': 0, 'players': players,
+                    'map': 'maps/tournament desert', 'map_crc': 'FFFFFFFF', 'starting_cash': 10000, 'ini_crc': 'x'}
+        with tempfile.TemporaryDirectory() as temporary, patch('replay_cleaning.map_slots.load', return_value=None), \
+                patch('replay_cleaning.ranked_map_crcs', return_value=set()), \
+                patch('replay_cleaning.tracked_templates', return_value=NAMES):
+            path = Path(temporary)/'metrics.jsonl'
+            path.write_text('\n'.join(json.dumps(g) for g in (game('good', (500, 600)), game('afk', (500, 3)))), encoding='utf-8')
+            dropped, scanned, _ = replay_cleaning.selection_filter(path)
+        self.assertEqual(scanned, {'good', 'afk'})
+        self.assertEqual(set(dropped), {'afk'})
+
     def test_only_verified_two_slot_maps_are_kept(self):
         # User decision, 10 Nov 2026: a competitive 1v1 is played on a 2-slot map.
         import replay_cleaning
