@@ -49,12 +49,24 @@ PILOT_BLOCKS = 6
 EFFECTS_MAP = 'map'
 # The 70M's core width (its 'hidden'); the heads read it as AlphaGenerals' heads read the LSTM output.
 WIDTHS = {'core': 3840}
+# The entity feed-forward layers' width over entity_width, as generals_policy.WIDTHS (1,024 over 256).
+ENTITY_FFN = 4
 
 
 def variant_widths(config):
     """Widths a comparison network sets over generals_policy.WIDTHS: the wide core, or the deep network's narrow one."""
-    # Config 'core_width' (model-only, unlike 'widths', which is in the feature key) sizes the deep core.
-    return {'core': config.get('core_width', DEEP_CORE)} if config.get('network') == DEEP else WIDTHS
+    if config.get('network') != DEEP:
+        return WIDTHS
+    # Model-only entries (unlike 'widths', which is in the feature key): 'core_width' sizes the deep core, the others
+    # the entity encoder (user, 23 Dec 2026). The pools' summary to the core grows with attention_heads x _head_width.
+    result = {'core': config.get('core_width', DEEP_CORE)}
+    if 'entity_width' in config:
+        result.update(entity=config['entity_width'], ffn=ENTITY_FFN*config['entity_width'])
+    if 'attention_heads' in config:
+        result['heads'] = config['attention_heads']
+    if 'attention_head_width' in config:
+        result['head_width'] = config['attention_head_width']
+    return result
 ACTION_BLOCKS, ACTION_WIDTH = 16, 256
 SKIP = 32
 # Pace: the hidden width of its own small network.

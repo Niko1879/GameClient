@@ -241,6 +241,17 @@ class DeepNetworkTests(PacedNetworkTests):
         self.assertEqual(widths({'network': 'deep', 'core_width': 1024})['core'], 1024)
         self.assertEqual(widths({'network': 'paced'})['core'], 3840)
 
+    def test_entity_encoder_sizes_are_model_only(self):
+        from event_store import model_only
+        from generals_policy import WIDTHS, widths
+        plain = widths({'network': 'deep'})
+        self.assertEqual({k: v for k, v in plain.items() if k != 'core'}, {k: v for k, v in WIDTHS.items() if k != 'core'})
+        sizes = {'entity_width': 512, 'attention_heads': 4, 'attention_head_width': 64}
+        large = widths({'network': 'deep', **sizes})
+        self.assertEqual([large[k] for k in ('entity', 'ffn', 'heads', 'head_width')], [512, 2048, 4, 64])
+        self.assertEqual({k for k in plain if plain[k] != large[k]}, {'entity', 'ffn', 'heads', 'head_width'})
+        self.assertTrue(model_only({**sizes, 'core_width': 1536}))
+
 
 class DeepHeadHiddenTests(DeepNetworkTests):
     """head_hidden (user, 30 Nov): one ReLU layer in each action head; every deep test applies."""
