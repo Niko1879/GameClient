@@ -8,6 +8,7 @@ games below 1 GiB.
 
   python -B scripts/play_head_to_head.py --a A.npz --b B.npz --output DIR
       [--a-rating 2000 --b-rating 1730 --rating-view mirror]
+  An older champion as B, on its own code (foreign_player.py): --b-code replay-runtime/players/78449ead5/scripts
 """
 import argparse
 import gzip
@@ -121,17 +122,18 @@ def start_inference_servers(args, output, frozen):
 
 
 def start_inference_server(args, output, checkpoints, index):
-    """One inference_server.py for these checkpoints: (process, log, address)."""
+    """One inference_server.py for these checkpoints: (process, log, address). B's is its own code's (--b-code)."""
+    scripts = Path(args.b_code).resolve() if index == 'b' and args.b_code else ROOT/'scripts'
     ready = output/f'inference-ready-{index}.json'
     ready.unlink(missing_ok=True)
     # The GPU needs the ROCm torch build; the CPU server uses this interpreter.
     python = ROOT/'.venv-torch-rocm/Scripts/python.exe' if args.inference_device == 'cuda' else Path(sys.executable)
     log = (output/'logs'/f'inference-server-{index}.log').open('w', encoding='utf-8')
-    command = [str(python), '-B', str(ROOT/'scripts/inference_server.py'), '--device', args.inference_device,
+    command = [str(python), '-B', str(scripts/'inference_server.py'), '--device', args.inference_device,
                '--ready', str(ready)]
     for checkpoint in checkpoints:
         command += ['--checkpoint', str(checkpoint)]
-    process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+    process = subprocess.Popen(command, cwd=scripts.parent, stdout=log, stderr=subprocess.STDOUT,
                                creationflags=subprocess.CREATE_NO_WINDOW)
     disable_power_throttling(int(process._handle))
     deadline = time.monotonic()+300
@@ -150,6 +152,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--a', required=True)
     parser.add_argument('--b', required=True)
+    parser.add_argument('--b-code', metavar='DIR', help="B plays on this older checkout's scripts folder (foreign_player.py)")
     parser.add_argument('--output', required=True)
     parser.add_argument('--seeds', type=int, default=5, help='Seeds per map; each seed is played from both sides')
     parser.add_argument('--parallel', type=int, default=4)
@@ -213,6 +216,7 @@ def main():
             shutil.copy2(getattr(args, key), frozen[key])
     meta = dict(a=str(Path(args.a).resolve()), b=str(Path(args.b).resolve()),
                 a_sha256=cycle.digest(frozen['a']), b_sha256=cycle.digest(frozen['b']),
+                **({'b_code': str(Path(args.b_code).resolve())} if args.b_code else {}),
                 engine=str(engine_path), engine_sha256=cycle.digest(engine_path), minutes=args.minutes,
                 **({'maps': list(args.maps)} if tuple(args.maps) != DEFAULT_MAPS else {}),
                 **({'factions': dict(a=args.a_faction, b=args.b_faction)}
@@ -227,7 +231,7 @@ def main():
                 **({'pace_bias': dict(a=args.a_pace_bias, b=args.b_pace_bias)}
                    if args.a_pace_bias or args.b_pace_bias else {}))
     previous = cycle.load(output/'meta.json')
-    if previous and (any(previous.get(k) != meta.get(k) for k in ('a_sha256', 'b_sha256', 'engine_sha256', 'minutes', 'maps', 'apm', 'look_ms', 'constant_pace', 'pace_bias'))
+    if previous and (any(previous.get(k) != meta.get(k) for k in ('a_sha256', 'b_sha256', 'b_code', 'engine_sha256', 'minutes', 'maps', 'apm', 'look_ms', 'constant_pace', 'pace_bias'))
                      or previous.get('ratings', dict(a=None, b=None, view='true')) != meta['ratings']):
         raise SystemExit('Output directory holds a different matchup; use a new --output')
     cycle.save(output/'meta.json', meta)
@@ -295,6 +299,8 @@ def main():
                            '--max-frames', frames, '--ticks', '6', '--output', str(folder),
                            '--rating-view', args.rating_view,
                            '--faction', args.a_faction, '--opponent-policy-faction', args.b_faction]
+                if args.b_code:
+                    command += ['--opponent-code', str(Path(args.b_code).resolve())]
                 if args.a_rating is not None:
                     command += ['--rating', str(args.a_rating)]
                 if args.b_rating is not None:
