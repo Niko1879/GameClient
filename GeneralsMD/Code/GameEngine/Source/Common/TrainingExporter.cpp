@@ -2427,7 +2427,9 @@ Bool TrainingCanAttack(Object *object)
             if (contain->isPassengerAllowedToFire(passenger->getID()) && TrainingCanAttack(passenger))
                 return TRUE;
     }
-    SpawnBehaviorInterface *spawn = object->getSpawnBehaviorInterface();
+    // Only where the spawns are the weapon (Stinger Site), as ActionManager attacks: a Supply Stash's one free worker
+    // counts as able to attack, with its mine-clearing tool, and made the stash an attacker that ignored its orders.
+    SpawnBehaviorInterface *spawn = object->isKindOf(KINDOF_SPAWNS_ARE_THE_WEAPONS) ? object->getSpawnBehaviorInterface() : nullptr;
     return spawn && spawn->canAnySlavesAttack();
 }
 
