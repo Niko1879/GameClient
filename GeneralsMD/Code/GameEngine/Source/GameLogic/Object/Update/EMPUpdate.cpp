@@ -325,6 +325,13 @@ void EMPUpdate::doDisableAttack()
 
 						ParticleSystem *sys = TheParticleSystemManager->createParticleSystem(tmp);
 
+#if defined(GENERALS_ONLINE) && defined(GENERALS_ONLINE_HIGH_FPS_SERVER)
+						// Every client that draws effects spends this logic random value, so headless play must too: without
+						// it, headless playback left the recorded game at its first EMPed vehicle (24 Dec 2026).
+						Int initialDelay = 0;
+						if (!replayLogic062026()) // spent above there
+							initialDelay = GameLogicRandomValue(1, 100);
+#endif
 						if (sys)
 						{
 							Coord3D offs = {0,0,0};
@@ -347,7 +354,7 @@ void EMPUpdate::doDisableAttack()
 							sys->setPosition( &offs );
 							#if defined(GENERALS_ONLINE) && defined(GENERALS_ONLINE_HIGH_FPS_SERVER)
 							sys->setSystemLifetime(MAX(0, (data->m_disabledDuration/ GENERALS_ONLINE_HIGH_FPS_FRAME_MULTIPLIER) - 240));
-							sys->setInitialDelay(GameLogicRandomValue(1, 100) / GENERALS_ONLINE_HIGH_FPS_FRAME_MULTIPLIER);
+							sys->setInitialDelay(initialDelay / GENERALS_ONLINE_HIGH_FPS_FRAME_MULTIPLIER);
 							#else
 							sys->setSystemLifetime(MAX(0, data->m_disabledDuration - 30));
 							sys->setInitialDelay(GameClientRandomValue(1, 100));

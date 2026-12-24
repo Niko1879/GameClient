@@ -855,7 +855,7 @@ public:
 	// Must not overload init to keep loading the particle system templates,
 	// which are unfortunately needed to preserve the correct logic crc.
 #else
-	// Loads the templates only for replays whose logic still spent random values on them (ParticleSys.cpp).
+	// Loads the templates only: game logic asks for them, but no system is ever created (ParticleSys.cpp).
 	virtual void init() override;
 	virtual void reset() override {}
 #endif

@@ -2995,16 +2995,15 @@ void ParticleSystemManager::init()
 }
 
 // ------------------------------------------------------------------------------------------------
-/** Headless playback skips the templates, except for replays of releases whose logic spent random
-	values on effects only when their particle template existed, as on the recording client
-	(9a402fbe2 decoupled that; Common/ReplayLogic.h). */
+/** Headless play creates no particle systems, but game logic asks whether an effect's template exists: a
+	Spectre gunship without its strafe template never walks its fire to the target or fires its howitzer,
+	and EMP sparks and the 062026 logic spend random values (24 Dec 2026). */
 // ------------------------------------------------------------------------------------------------
 #if !RETAIL_COMPATIBLE_CRC
 void ParticleSystemManagerDummy::init()
 {
 #if !RTS_GENERALS
-	if (replayLogic062026())
-		ParticleSystemManager::init();
+	ParticleSystemManager::init();
 #endif
 }
 #endif
