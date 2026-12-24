@@ -62,6 +62,8 @@ cd code && TEST_TORCH_DEVICE=cuda CUBLAS_WORKSPACE_CONFIG=:4096:8 ../.venv/bin/p
 
 TRAIN = """#!/usr/bin/env bash
 # AlphaGenerals with SCC's supervised recipe (notes/plan.md §3), with cloud resource limits.
+# Several runs can share this folder's data: give each its own RUN (output folder) and DATASET (subset_manifest.py writes
+# manifests of another size or of one faction beside data/dataset.json, keeping its annotation).
 # Extra arguments are appended, e.g. --resume run/latest.npz; for a second pass --init <first run's best.npz>
 # --seed 124 with LR=0.0005 (the same seed would deal the games in the first pass's order); or for the winners' fine-tune
 # --init <stage-2 best.npz> with LR=0.00001 LR_SCHEDULE=constant on its own bundle.
@@ -127,8 +129,9 @@ fi
 # Rating input ON (user, 15/17 Nov 2026: it helped the top-20% run). It is no config key (that would change
 # the feature key), so the run directory carries the RATING_INPUT marker play_head_to_head checks.
 export GENERALS_RATING_INPUT=${GENERALS_RATING_INPUT:-1}
-mkdir -p run
-if [ "$GENERALS_RATING_INPUT" = 1 ]; then touch run/RATING_INPUT; fi
+RUN=${RUN:-run}
+mkdir -p "$RUN"
+if [ "$GENERALS_RATING_INPUT" = 1 ]; then touch "$RUN/RATING_INPUT"; fi
 EXTRA=()
 if [ "$COMPILE" = 1 ]; then EXTRA+=(--compile); fi
 if [ "$LR_SCHEDULE" = step ]; then EXTRA+=(--lr-step-decisions "$LR_STEP_DECISIONS"); fi
@@ -136,7 +139,7 @@ DATASET=${DATASET:-data/dataset.json}  # Or a thinned manifest next to it, e.g. 
 if ! .venv/bin/python -B code/order_cleaning.py annotated "$DATASET"; then
   .venv/bin/python -B code/order_cleaning.py annotate "$DATASET" --workers "$(( $(nproc) < 48 ? $(nproc) : 48 ))"
 fi
-exec .venv/bin/python -B code/train_events.py train --dataset "$DATASET" --output run \\
+exec .venv/bin/python -B code/train_events.py train --dataset "$DATASET" --output "$RUN" \\
   --device cuda --epochs "$EPOCHS" --early-stopping-patience "$PATIENCE" --validations-per-epoch "$VALIDATIONS" \\
   --min-delta "$MIN_DELTA" --seed TRAIN_SEED --threads 1 \\
   --world-size "$WORLD" --lanes "$LANES" --unroll "$UNROLL" --part-lanes "$PART_LANES" --cache-mib "$CACHE_MIB" \\
@@ -144,7 +147,7 @@ exec .venv/bin/python -B code/train_events.py train --dataset "$DATASET" --outpu
   --lr "$LR" --lr-warmup-updates "$WARMUP" --lr-schedule "$LR_SCHEDULE" --precision "$PRECISION" "${EXTRA[@]}" \\
   --reader-processes "$READERS" --prefetch-batches 2 \\
   --min-free-ram-mib 4096 --max-private-mib 1048576 --min-free-disk-gib 10 \\
-  --max-gpu-mib $(( GPU_MIB * 9 / 10 )) --stop-file run/stop "$@"
+  --max-gpu-mib $(( GPU_MIB * 9 / 10 )) --stop-file "$RUN/stop" "$@"
 """
 
 # The network of a run: model-only settings (event_store.model_only), so the feature key and shards are unchanged.
