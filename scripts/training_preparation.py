@@ -6,6 +6,8 @@ learner's stager maps 'float' to its own precision.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import functools
 import os
 
 import numpy as np
@@ -85,27 +87,37 @@ def visibility_counts(visibility, side):
     divide by MAP_POOL**2 (map_planes' shares) on the device: as floats these were a sixth of a prepared update."""
     coarse = side//MAP_POOL
     grid = visibility.reshape(len(visibility), side, side)
-    counts = np.zeros((len(visibility), 3, coarse, coarse), dtype=np.uint8)
+    counts = np.empty((len(visibility), 3, coarse, coarse), dtype=np.uint8)
     for category in range(3):
-        present = (grid == category).astype(np.uint8)
-        for y in range(MAP_POOL):
-            for x in range(MAP_POOL):  # Strided sums: far cheaper than a sum over two block axes.
-                counts[:, category] += present[:, y::MAP_POOL, x::MAP_POOL]
+        present = (grid == category).view(np.uint8)
+        # Whole rows first, then every MAP_POOL-th column: far cheaper than a sum over two block axes.
+        rows = functools.reduce(np.add, (present[:, y::MAP_POOL] for y in range(MAP_POOL)))
+        counts[:, category] = functools.reduce(np.add, (rows[:, :, x::MAP_POOL] for x in range(MAP_POOL)))
     return counts.reshape(len(visibility), 3, coarse*coarse)
 
 
-_POOLED_TERRAIN = {}
+# Players' games kept: more than a reader's lanes play at once, or an inference server's games.
+STATIC_PLANES = 256
+_STATIC_PLANES = OrderedDict()
 
 
-def pooled_terrain(terrain, side):
-    """pool_grid of a map_static, kept per array: the inference server sees each game's terrain array on every look.
-    The cache holds the array itself, so its id cannot be reused while cached."""
-    hit = _POOLED_TERRAIN.get(id(terrain))
+def static_planes(spec, row, side):
+    """(key, planes): a row's static map planes on the network's grid, kept for the games in play.
+
+    The key holds values and the address of the stored map, which the row itself keeps alive. The address of a derived
+    array would not do: once a cache drops it, another game's array can take it over within the same batch (found
+    24 Dec 2026: 2% of the rows of 64-game parts got another game's terrain; relative positions only, never trained on)."""
+    from relative_positions import relative, relative_static, static_key
+    terrain, placed = row['map_static'], relative(spec.config)
+    key = (id(terrain), side, np.dtype(spec.float_dtype).str, *(static_key(row) if placed else ()))
+    hit = _STATIC_PLANES.get(key)
     if hit is None or hit[0] is not terrain:
-        if len(_POOLED_TERRAIN) >= 64:
-            _POOLED_TERRAIN.clear()
-        hit = _POOLED_TERRAIN[id(terrain)] = (terrain, pool_grid(np.asarray(terrain).T, side).T)
-    return hit[1]
+        full = relative_static(row) if placed else np.asarray(terrain)
+        hit = _STATIC_PLANES[key] = (terrain, pool_grid(full.T, side).T.astype(spec.float_dtype))
+        if len(_STATIC_PLANES) > STATIC_PLANES:
+            _STATIC_PLANES.popitem(last=False)
+    _STATIC_PLANES.move_to_end(key)
+    return key, hit[1]
 
 
 def encode_values(spec, encoded):
@@ -141,7 +153,7 @@ def encode_values(spec, encoded):
     valid, real, own, visible = [np.zeros((batch, count), dtype=bool) for _ in range(4)]
     # Relative positions (relative_positions, model-only): the replaced inputs, per row; the rows keep absolute
     # positions for scattering and effect painting below.
-    from relative_positions import idle_builder_plane, relative, relative_static, relative_view
+    from relative_positions import idle_builder_plane, relative, relative_view
     views = [relative_view(spec.config, row) for row in encoded] if relative(spec.config) else None
     for index, row in enumerate(encoded):
         length = len(row['numeric'])
@@ -160,11 +172,11 @@ def encode_values(spec, encoded):
         entities = row['entity_count'] if 'entity_count' in row else len(row['entities'])
         real[index, :entities] = True
         channels[index, :entities] = count_channels(row['numeric'], entities)
-        terrain = row['map_static'] if views is None else relative_static(row)
-        if id(terrain) not in static_ids:
-            static_ids[id(terrain)] = len(statics)
-            statics.append(pooled_terrain(terrain, side))
-        static_index[index] = static_ids[id(terrain)]
+        game, planes = static_planes(spec, row, side)
+        if game not in static_ids:
+            static_ids[game] = len(statics)
+            statics.append(planes)
+        static_index[index] = static_ids[game]
         own[index, :length] = row['own']
         cached = row.get('_training_legality')
         if cached is not None and cached['key'] == spec.legality_key:

@@ -6,12 +6,13 @@ from pathlib import Path
 import tempfile
 import unittest
 import zipfile
+import zlib
 
 import numpy as np
 
 import order_cleaning
-from event_dataset import (EventDataset, RETAIL_TICKS, chunk_rows, descriptor_of, repair_under_attack, shared_member,
-                           training_entry)
+from event_dataset import (EventDataset, RETAIL_TICKS, chunk_rows, descriptor_of, member_table, read_columns, read_member,
+                           repair_under_attack, shared_member, training_entry)
 from generals_policy import ENTITY_FEATURES, HEALTH_COLUMN, OWN_COLUMN, UNDER_ATTACK_COLUMN
 from prepared_io import _json_bytes
 from tensor_replay_store import TensorRows, decode_columns
@@ -41,16 +42,38 @@ def compare_dataset(test, dataset):
     """Decode every stored chunk both ways; returns the number of rows compared."""
     compared = 0
     for entry in dataset.entries:
-        with zipfile.ZipFile(dataset.shard_path(entry)) as archive:
+        path = dataset.shard_path(entry)
+        places = member_table(path)
+        with zipfile.ZipFile(path) as archive:
+            for member in archive.namelist():
+                test.assertEqual(read_member(path, places[member]), archive.read(member))
             for episode in entry['episodes']:
                 columns, meta = decode_columns(archive.read(shared_member(episode)))
                 common = {**{key: column.at(0) for key, column in columns.items()}, **meta[0]}
                 for number in range(len(episode['rows'])):
-                    columns, metadata = decode_columns(archive.read(descriptor_of(episode, number)['member']))
-                    expected = list(TensorRows(columns, metadata, common, dataset.key))
-                    assert_identical(test, chunk_rows(columns, metadata, common, dataset.key), expected)
+                    raw = archive.read(descriptor_of(episode, number)['member'])
+                    expected = list(TensorRows(*decode_columns(raw), common, dataset.key))
+                    assert_identical(test, chunk_rows(*read_columns(raw), common, dataset.key), expected)
                     compared += len(expected)
     return compared
+
+
+class MemberTests(unittest.TestCase):
+    def test_a_damaged_member_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'shard.zip'
+            for method in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED):
+                with zipfile.ZipFile(path, 'w', method) as archive:
+                    archive.writestr('a', b'first'*50)
+                    archive.writestr('b', b'second'*50)
+                places = member_table(path)
+                self.assertEqual(read_member(path, places['b']), b'second'*50)
+                raw = bytearray(path.read_bytes())
+                raw[places['b'][0]+30+1+5] ^= 0xff  # a byte of b's data: after the 30-byte header and its name
+                path.write_bytes(raw)
+                self.assertEqual(read_member(path, places['a']), b'first'*50)
+                with self.assertRaises((ValueError, zlib.error)):
+                    read_member(path, places['b'])
 
 
 class RetailUnderAttackTests(unittest.TestCase):

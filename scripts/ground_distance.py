@@ -52,7 +52,8 @@ _TABLES = {}
 
 
 def table(key):
-    """(table (side*side, side*side) uint16 memmap, world units per step, side) for a row's key; cached per process."""
+    """(table (side*side, side*side) uint16, memory-mapped, world units per step, side) for a row's key; cached per
+    process. Shortest paths over an undirected grid, so a table is symmetric: a cell's row is also its column."""
     text = key_text(key)
     if text is None:
         raise ValueError('Row has no ground-distance table (exported without -trainingGroundCache)')
@@ -69,7 +70,9 @@ def table(key):
         cells = side*side
         if path.stat().st_size != HEADER+cells*cells*2:
             raise ValueError(f'{path} is truncated')
-        hit = _TABLES[text] = (np.memmap(path, dtype='<u2', mode='r', offset=HEADER, shape=(cells, cells)), float(step), side)
+        # A plain array over the mapping: indexing a memmap itself costs more than most reads of it.
+        steps = np.asarray(np.memmap(path, dtype='<u2', mode='r', offset=HEADER, shape=(cells, cells)))
+        hit = _TABLES[text] = (steps, float(step), side)
     return hit
 
 

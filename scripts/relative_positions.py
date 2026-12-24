@@ -27,6 +27,8 @@ planes' ground distances are divided by MAP_DISTANCE_SCALE as well.
 """
 from __future__ import annotations
 
+import functools
+
 import numpy as np
 
 import ground_distance
@@ -95,11 +97,21 @@ def _row_references(encoded):
     return np.asarray(refs, dtype=np.float64)
 
 
+@functools.lru_cache(maxsize=8)
+def _per_step(step):
+    """(distance, attention bucket) of every step count a table can hold, at step world units each."""
+    steps = np.arange(ground_distance.UNREACHABLE+1)
+    distance, bucket = steps*step/RELATIVE_SCALE, np.searchsorted(DISTANCE_EDGES, steps*step, side='right').astype(np.uint8)
+    distance[ground_distance.UNREACHABLE], bucket[ground_distance.UNREACHABLE] = GROUND_FAR, GROUND_BUCKETS-1
+    return distance, bucket
+
+
 class _Ground:
     """A row's ground distances: canonical coarse cells in, world units / RELATIVE_SCALE out (GROUND_FAR: no path)."""
     def __init__(self, encoded):
         from generals_policy import MAP_POOL
-        self.table, self.step, self.side = ground_distance.table(encoded.get('ground_key', np.zeros(ground_distance.KEY_BYTES)))
+        self.table, step, self.side = ground_distance.table(encoded.get('ground_key', np.zeros(ground_distance.KEY_BYTES)))
+        self.distance, self.bucket = _per_step(step)
         self.rotated = bool(encoded['rotated'])
         # The table is on the network's map grid: the stored grid pooled MAP_POOL-fold.
         if self.side*MAP_POOL != int(round(len(encoded['map_static'])**.5)):
@@ -111,18 +123,20 @@ class _Ground:
     def cells(self, xy):
         return ground_distance.coarse_cells(xy, self.side)
 
-    def scale(self, steps):
-        steps = np.asarray(steps)
-        return np.where(steps == ground_distance.UNREACHABLE, GROUND_FAR, steps*self.step/RELATIVE_SCALE)
+    def between(self, cells, cell):
+        """The distance from each canonical cell to one, read from the one's row (tables are symmetric): a column's
+        entries lie 8 KB apart."""
+        return self.distance[self.table[int(self.native(cell))][self.native(cells)]]
 
-    def between(self, a, b):
-        """Elementwise distance between canonical cells a and b."""
-        return self.scale(self.table[self.native(a), self.native(b)])
+    def plane(self, sources):
+        """Every canonical cell's distance to the nearest of some canonical cells, in canonical cell order."""
+        steps = self.table[self.native(sources)].min(axis=0)
+        return self.distance[steps[::-1] if self.rotated else steps]
 
-    def plane(self, source):
-        """Every canonical cell's distance from one canonical cell, in canonical cell order: a map plane's values."""
-        row = np.asarray(self.table[int(self.native([source])[0])])
-        return self.scale(row[::-1] if self.rotated else row)/MAP_DISTANCE_SCALE
+    def buckets(self, cells):
+        """The attention bucket of every pair of canonical cells."""
+        native = self.native(cells)
+        return self.bucket[self.table[native[:, None], native]]
 
 
 def _entity_cells(encoded, count, side):
@@ -150,7 +164,7 @@ def position_features(xy, cells, refs, span, ground):
     """(n, POSITION_FEATURES): the relative block that replaces the position bits."""
     xy = np.asarray(xy, dtype=np.float64)
     known = refs[4]
-    own_cell, enemy_cell = ground.cells(refs[None, :2]), ground.cells(refs[None, 2:4])
+    own_cell, enemy_cell = ground.cells(refs[:4].reshape(2, 2))
     own = np.concatenate([_offset(xy, refs[:2], span), ground.between(cells, own_cell)[:, None]], axis=1)
     enemy = np.concatenate([_offset(xy, refs[2:4], span), ground.between(cells, enemy_cell)[:, None]], axis=1)*known
     edge = (np.minimum(xy, 1-xy).clip(0)*span).min(axis=1, keepdims=True)/RELATIVE_SCALE
@@ -200,24 +214,19 @@ def relative_view(config, encoded):
             'task_relation_features': relations, 'effect_numeric': effects, 'position': position}
 
 
-_STATICS = {}
+def static_key(encoded):
+    """The values relative_static reads besides the stored map: one key per game and player."""
+    return (_row_references(encoded).tobytes(), np.asarray(encoded['span'], dtype=np.float64).tobytes(),
+            np.asarray(encoded.get('ground_key', ()), dtype=np.uint8).tobytes(), bool(encoded['rotated']))
 
 
 def relative_static(encoded):
     """map_static with x, y replaced by each cell's offset from the own start, and appended the enemy start's offset
     and known flag and the ground distances to both starts: (cells, STATIC_MAP_CHANNELS+RELATIVE_STATIC_CHANNELS).
-    Cached per (array, references, table, orientation)."""
-    static, refs = encoded['map_static'], _row_references(encoded)
-    span = np.asarray(encoded['span'], dtype=np.float64)
-    key = (id(static), tuple(refs.tolist()), tuple(span.tolist()),
-           ground_distance.key_text(encoded.get('ground_key', np.zeros(ground_distance.KEY_BYTES))), bool(encoded['rotated']))
-    hit = _STATICS.get(key)
-    if hit is not None and hit[0] is static:
-        return hit[1]
-    if len(_STATICS) >= 64:
-        _STATICS.clear()
+    The same for every row of a player's game: training_preparation.static_planes keeps it."""
+    refs, span = _row_references(encoded), np.asarray(encoded['span'], dtype=np.float64)
     ground = _Ground(encoded)
-    base = np.asarray(static, dtype=np.float64)
+    base = np.asarray(encoded['map_static'], dtype=np.float64)
     side = int(round(len(base)**.5))
     centres = (np.stack(np.meshgrid(np.arange(side), np.arange(side)), axis=-1).reshape(-1, 2)+.5)/side
     out = np.concatenate([base, np.zeros((len(base), RELATIVE_STATIC_CHANNELS))], axis=1)
@@ -226,9 +235,8 @@ def relative_static(encoded):
     out[:, -3] = refs[4]
     # The coarse table spread over the stored grid: each stored cell takes its coarse cell's distance.
     coarse = ground.cells(centres)
-    out[:, -2] = ground.plane(int(ground.cells(refs[None, :2])[0]))[coarse]
-    out[:, -1] = ground.plane(int(ground.cells(refs[None, 2:4])[0]))[coarse]*refs[4]
-    _STATICS[key] = (static, out)
+    out[:, -2] = ground.plane(ground.cells(refs[None, :2]))[coarse]/MAP_DISTANCE_SCALE
+    out[:, -1] = ground.plane(ground.cells(refs[None, 2:4]))[coarse]/MAP_DISTANCE_SCALE*refs[4]
     return out
 
 
@@ -252,20 +260,20 @@ def idle_builder_plane(config, encoded, side):
     everywhere without one."""
     from unit_tasks import TASKS
     count = _count(encoded)
-    plane = np.full(side*side, GROUND_FAR/MAP_DISTANCE_SCALE)
-    if not count:
-        return plane
     builders = np.asarray(encoded['own'], dtype=bool)[:count] & builder_types(config)[np.asarray(encoded['types'])[:count]]
     task = np.asarray(encoded['task_numeric'])
     idle = builders & (task[:count, TASKS.index('idle')] > .5)
     if not idle.any():
-        return plane
+        return np.full(side*side, GROUND_FAR/MAP_DISTANCE_SCALE)
     ground = _Ground(encoded)
     if side != ground.side:
         raise ValueError('Idle-builder plane is on the ground-distance grid')
-    for cell in np.unique(_entity_cells(encoded, count, side)[idle]):
-        plane = np.minimum(plane, ground.plane(int(cell)))
-    return plane
+    return np.minimum(ground.plane(_entity_cells(encoded, count, side)[idle]), GROUND_FAR)/MAP_DISTANCE_SCALE
+
+
+# The straight-line bucket of every whole distance up to the last edge. The edges are whole numbers, so a distance has
+# the bucket of its whole part: a lookup, several times faster than searching the edges for every pair.
+LINE_BUCKET = np.searchsorted(DISTANCE_EDGES, np.arange(int(DISTANCE_EDGES[-1])+1), side='right').astype(np.uint8)
 
 
 def pair_buckets(encoded, width=None):
@@ -279,13 +287,9 @@ def pair_buckets(encoded, width=None):
     if not count:
         return ground_buckets, line_buckets
     ground = _Ground(encoded)
-    native = ground.native(_entity_cells(encoded, count, ground.side))
-    steps = np.asarray(ground.table[np.ix_(native, native)])
-    world = steps*ground.step
-    bucket = np.searchsorted(DISTANCE_EDGES, world, side='right')
-    bucket[steps == ground_distance.UNREACHABLE] = GROUND_BUCKETS-1
-    ground_buckets[:count, :count] = bucket
-    xy = np.asarray(encoded['numeric'], dtype=np.float64)[:count, :2]*np.asarray(encoded['span'], dtype=np.float64)
-    line = np.sqrt(((xy[:, None]-xy[None])**2).sum(axis=-1))
-    line_buckets[:count, :count] = np.searchsorted(DISTANCE_EDGES, line, side='right')
+    ground_buckets[:count, :count] = ground.buckets(_entity_cells(encoded, count, ground.side))
+    x, y = np.asarray(encoded['numeric'], dtype=np.float64)[:count, :2].T*np.asarray(encoded['span'], dtype=np.float64)[:, None]
+    dx, dy = x[:, None]-x, y[:, None]-y
+    line = np.sqrt(dx*dx+dy*dy)
+    line_buckets[:count, :count] = LINE_BUCKET[np.minimum(line, DISTANCE_EDGES[-1]).astype(np.int64)]
     return ground_buckets, line_buckets

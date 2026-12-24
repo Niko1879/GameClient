@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import unittest
+import unittest.mock
 
 import numpy as np
 import torch
@@ -152,7 +153,7 @@ class ViewTests(unittest.TestCase):
         home = int(ground.cells(refs[None, :2])[0])
         self.assertEqual(static[:, -2].min(), 0)  # zero at the own start's cell
         # The map planes' distances are on their own, smaller scale; an entity's are not.
-        self.assertAlmostEqual(static[0, -2]*MAP_DISTANCE_SCALE, ground.between([0], [home])[0])
+        self.assertAlmostEqual(static[0, -2]*MAP_DISTANCE_SCALE, ground.between([0], home)[0])
         np.testing.assert_array_equal(static[:, [0, 1, 2, 5, 6]], self.encoded['map_static'][:, [0, 1, 2, 5, 6]])
         planes = map_planes(self.encoded, MAP_POOL, self.policy.config)
         self.assertEqual(planes.shape[0], MAP_CHANNELS+RELATIVE_MAP_CHANNELS)
@@ -188,13 +189,40 @@ class ViewTests(unittest.TestCase):
         self.assertGreater(ground[0, far], 0)
         self.assertFalse(ground[count:].any() or line[:, count:].any())
 
+    def test_line_buckets_are_the_edges_search_at_and_around_every_edge(self):
+        near = np.concatenate([DISTANCE_EDGES+d for d in (-1, -1e-9, 0, 1e-9, .5)]+[[0, .3, 9000, 1e6]])
+        points = np.stack([near, np.zeros(len(near))], axis=1)
+        e = dict(self.encoded, entity_count=len(near), numeric=points, span=np.ones(2), cells=np.zeros(len(near), dtype=int))
+        _, line = pair_buckets(e)
+        distance = np.abs(near[:, None]-near)
+        np.testing.assert_array_equal(line, np.searchsorted(DISTANCE_EDGES, distance, side='right'))
+
+    def test_every_row_of_a_large_batch_gets_its_own_games_terrain(self):
+        # Two rows each of more games than the caches ever held, interleaved: terrain was looked up by the address of a
+        # derived array, which another game's array took over once a cache dropped it (24 Dec 2026).
+        from generals_policy import pool_grid
+        import training_preparation
+        games = [dict(self.encoded, references=np.asarray([.1+.002*g, .2, .9-.002*g, .8, 1.])) for g in range(150)]
+        spec = training_preparation.PreparationSpec(self.policy.config, 'key', reference=self.policy)
+        for kept in (training_preparation.STATIC_PLANES, 7):
+            with unittest.mock.patch.object(training_preparation, 'STATIC_PLANES', kept):
+                rows = games+games
+                values, _ = training_preparation.encode_values(spec, rows)
+            planes, index = values['map_statics'][0], values['map_static_index'][0]
+            self.assertEqual(len(planes), len(games))
+            for row, place in zip(rows, index):
+                static = relative_static(row)
+                expected = pool_grid(static.T, int(round(len(static)**.5))).T.astype(np.float32)
+                np.testing.assert_array_equal(planes[place], expected)
+
     def test_a_wall_makes_ground_far_and_its_own_bucket(self):
         from test_fixtures import ground_table
         e = dict(self.encoded, ground_key=np.frombuffer(bytes.fromhex(ground_table('00000000000000f2', walled=True)['key']),
                                                         dtype=np.uint8).copy())
         ground = _Ground(e)
-        self.assertEqual(ground.between([0], [15])[0], GROUND_FAR)  # the last column is cut off
-        self.assertLess(ground.between([0], [14])[0], GROUND_FAR)
+        self.assertEqual(ground.between([0], 15)[0], GROUND_FAR)  # the last column is cut off
+        self.assertLess(ground.between([0], 14)[0], GROUND_FAR)
+        np.testing.assert_array_equal(ground.plane([14, 15]) == GROUND_FAR, False)  # the nearer of the two
         e['numeric'] = e['numeric'].copy()
         e['cells'] = np.asarray(e['cells']).copy()
         e['cells'][1] = 31  # stored 32-grid cell (31, 0): coarse (15, 0), behind the wall
@@ -204,16 +232,17 @@ class ViewTests(unittest.TestCase):
     def test_rotated_rows_read_the_table_in_native_order(self):
         from ground_distance import write_table
         from test_fixtures import GROUND_CACHE
-        steps = np.tile(np.arange(256), (256, 1))  # distance = the target's native cell
+        steps = np.abs(np.arange(256)[:, None]-np.arange(256))  # distance: how far apart the native cells' numbers are
         key = '00000000000000f3'
         import os
         if not os.path.exists(os.path.join(GROUND_CACHE, key+'.gd')):
             write_table(GROUND_CACHE, key, steps)
         e = dict(self.encoded, ground_key=np.frombuffer(bytes.fromhex(key), dtype=np.uint8).copy(), rotated=True)
         ground = _Ground(e)
-        plane = ground.plane(0)
-        # Canonical cell c is native 255-c when rotated.
-        np.testing.assert_allclose(plane*MAP_DISTANCE_SCALE*RELATIVE_SCALE/2, 255-np.arange(256))
+        # Canonical cell c is native 255-c when rotated, and distances between cells stay what they are.
+        np.testing.assert_allclose(ground.plane([3])*RELATIVE_SCALE/2, np.abs(np.arange(256)-3))
+        np.testing.assert_allclose(ground.between(np.arange(256), 3)*RELATIVE_SCALE/2, np.abs(np.arange(256)-3))
+        np.testing.assert_array_equal(ground.buckets(np.arange(256))[3], np.searchsorted(DISTANCE_EDGES, np.abs(np.arange(256)-3)*2, 'right'))
 
     def test_rows_without_references_are_refused(self):
         plain = {k: v for k, v in self.encoded.items() if k != 'references'}

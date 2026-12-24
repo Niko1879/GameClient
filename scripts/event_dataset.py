@@ -7,10 +7,14 @@ the corpus.
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
+import functools
 import hashlib
 import json
+import math
 from pathlib import Path
+import struct
 import zipfile
+import zlib
 
 import numpy as np
 
@@ -18,18 +22,18 @@ import order_cleaning
 from event_store import SCHEMA
 from generals_policy import (ARCHITECTURE, HEALTH_COLUMN, OWN_COLUMN, UNDER_ATTACK_COLUMN, UNDER_ATTACK_TICKS, UNRATED,
                              apm_inputs, paced_network, rating_inputs)
-from prepared_io import COMMON_FIELDS, _digest, _json_bytes
-from tensor_replay_store import ARRAY_FIELDS, LIST_FIELDS, MASK_FIELDS, decode_columns
+from prepared_io import COMMON_FIELDS, _digest, _dtype, _json_bytes
+from tensor_replay_store import ARRAY_FIELDS, LIST_FIELDS, MASK_FIELDS, VERSION, decode_columns
 
 
 class _Views:
-    """A decoded column's ragged index as Python lists: one conversion per chunk."""
+    """A stored column (tensor_replay_store.Column), its ragged index as Python lists: one conversion per chunk."""
     __slots__ = ('data', 'ids', 'offsets', 'shapes', 'orders')
 
-    def __init__(self, column):
-        self.data, self.ids, self.offsets = column.data, column.ids.tolist(), column.offsets.tolist()
-        self.shapes = [tuple(shape) for shape in column.shapes.tolist()]
-        self.orders = ['F' if order else 'C' for order in column.orders.tolist()]
+    def __init__(self, data, ids, offsets, shapes, orders):
+        self.data, self.ids, self.offsets = data, ids.tolist(), offsets.tolist()
+        self.shapes = [tuple(shape) for shape in shapes.tolist()]
+        self.orders = ['F' if order else 'C' for order in orders.tolist()]
 
     def at(self, row):
         index = self.ids[row]
@@ -38,19 +42,69 @@ class _Views:
         return self.data[self.offsets[index]:self.offsets[index+1]].reshape(self.shapes[index], order=self.orders[index])
 
 
-def chunk_rows(columns, metadata, common, key):
-    """Every row of a decoded chunk, equal to tensor_replay_store.TensorRows' views.
+_stored_dtype = functools.lru_cache(maxsize=None)(_dtype)
+
+
+def read_columns(raw):
+    """({name: _Views}, row metadata) of a stored member: tensor_replay_store.decode_columns without its checks of every
+    column's ragged index, 0.7 ms a chunk instead of 4.5 (24 Dec 2026). An archive's hash is checked before its first
+    chunk is used, and the annotation pass runs the full decoder once on every chunk (EventDataset._read)."""
+    length, = struct.unpack_from('<Q', raw)
+    header = json.loads(raw[8:8+length])
+    if header['version'] != VERSION:
+        raise ValueError('Unsupported training column version')
+    base = 8+length
+
+    def array(part):
+        dtype, shape, offset, size, packed = part
+        if packed:
+            values = np.unpackbits(np.frombuffer(raw, np.uint8, size, base+offset), count=math.prod(shape),
+                                   bitorder='little').view(bool)
+            values.flags.writeable = False  # As every other column: rows share these arrays.
+        else:
+            dtype = _stored_dtype(dtype)
+            values = np.frombuffer(raw, dtype, size//dtype.itemsize, base+offset)
+        return values.reshape(shape)
+    return {name: _Views(*(array(parts[field]) for field in _Views.__slots__))
+            for name, parts in header['columns'].items()}, header['rows']
+
+
+def member_table(path):
+    """{member: (offset, stored bytes, method, CRC)} of a zip archive."""
+    with zipfile.ZipFile(path) as archive:
+        return {item.filename: (item.header_offset, item.compress_size, item.compress_type, item.CRC)
+                for item in archive.infolist()}
+
+
+def read_member(path, place):
+    """A member's bytes from its member_table entry, so a reader parses an archive's directory once a game instead of
+    once a chunk."""
+    offset, size, method, crc = place
+    with open(path, 'rb') as stream:
+        stream.seek(offset)
+        stream.seek(offset+30+sum(struct.unpack('<HH', stream.read(30)[26:])))  # The local header's name and extra field.
+        data = stream.read(size)
+    if method == zipfile.ZIP_DEFLATED:
+        data = zlib.decompress(data, -zlib.MAX_WBITS)
+    elif method != zipfile.ZIP_STORED:
+        raise ValueError('Unsupported event shard compression')
+    if zlib.crc32(data) != crc:
+        raise ValueError('Damaged event shard member')
+    return data
+
+
+def chunk_rows(views, metadata, common, key):
+    """Every row of a chunk (read_columns), equal to tensor_replay_store.TensorRows' views.
 
     TensorRows is a feature source (editing it changes the feature key), so the
     training reader builds the same rows here in one pass over the chunk.
     test_event_dataset pins the two to identical rows on stored shards.
     """
-    views = {name: _Views(column) for name, column in columns.items()}
     encoded_fields = [(name, views['e/'+name]) for name in ARRAY_FIELDS if 'e/'+name in views]
     mask_fields = [(name, views['l/'+name]) for name in MASK_FIELDS if 'l/'+name in views]
     list_fields = [(name, views['l/'+name]) for name in LIST_FIELDS if 'l/'+name in views]
     variants = {}
-    for name in columns:
+    for name in views:
         if '|' in name:
             variants.setdefault(name.partition('|')[0], []).append(views[name])
     result = []
@@ -225,6 +279,11 @@ def training_entry(entry):
             'legality_key': index['legality_key'], 'episodes': episodes}
 
 
+def _stamp(path):
+    info = path.stat()
+    return info.st_size, info.st_mtime_ns
+
+
 def shared_member(episode):
     return f"shared/{int(episode['shared']):04d}.bin"
 
@@ -334,32 +393,36 @@ class EventDataset:
         """(rows, bytes of the chunk's stored arrays)."""
         source, shared, descriptor = reference
         entry, episode = self.entries[source], self.episode(source, shared)
-        path = self.shard_path(entry)
-        stamp = path.stat().st_size, path.stat().st_mtime_ns
         if source not in self.verified:
+            path = self.shard_path(entry)
+            stamp = _stamp(path)
             if _digest(path) != entry['archive_sha256']:
                 raise ValueError('Event shard integrity mismatch')
-            self.verified[source] = stamp
-        elif self.verified[source] != stamp:
+            self.verified[source] = path, stamp
+        path, stamp = self.verified[source]
+        if _stamp(path) != stamp:
             raise ValueError('Event shard changed while training')
 
         # The archive's hash covers every member; reading one checks its own CRC as well.
-        with zipfile.ZipFile(path) as archive:
-            identity = source, shared
-            if identity not in self.shared:
-                columns, meta = decode_columns(archive.read(shared_member(episode)))
-                common = {name: column.at(0) for name, column in columns.items()}
-                common.update(meta[0])
-                self.shared[identity] = common
-                # Immutable map working sets, one per game a sequence lane may be reading.
-                while len(self.shared) > SHARED_GAMES:
-                    self.shared.popitem(last=False)
-            self.shared.move_to_end(identity)
-            stored = archive.read(descriptor['member'])
-        columns, metadata = decode_columns(stored)
+        identity = source, shared
+        if identity not in self.shared:
+            places = member_table(path)
+            columns, meta = read_columns(read_member(path, places[shared_member(episode)]))
+            common = {name: column.at(0) for name, column in columns.items()}
+            common.update(meta[0])
+            self.shared[identity] = common, places
+            # Immutable map working sets, one per game a sequence lane may be reading.
+            while len(self.shared) > SHARED_GAMES:
+                self.shared.popitem(last=False)
+        self.shared.move_to_end(identity)
+        common, places = self.shared[identity]
+        stored = read_member(path, places[descriptor['member']])
+        if self.annotating:
+            decode_columns(stored)  # Checks every column, once per chunk of the dataset.
+        columns, metadata = read_columns(stored)
         if len(metadata) != descriptor['rows']:
             raise ValueError('Event column row count mismatch')
-        rows = chunk_rows(columns, metadata, self.shared[identity], self.key)
+        rows = chunk_rows(columns, metadata, common, self.key)
         repair_under_attack(rows)
         end_frame = max((row['frame'] for row in rows), default=None)  # the chunk's span, before no-op thinning
         kept = self.kept_rows(reference)
