@@ -57,7 +57,7 @@ cd code && TEST_TORCH_DEVICE=cuda CUBLAS_WORKSPACE_CONFIG=:4096:8 ../.venv/bin/p
   test_event_dataset test_compiled_learner test_enemy_and_clock test_prepared_training test_learner_bench \\
   test_distributed_training test_staged_updates test_alphagenerals test_noop_snapshots test_network_alphastar \\
   test_relative_positions test_construction_bearings test_weapon_art test_plain_scalars test_apm_input \\
-  test_order_cleaning test_training_config test_sighting_retirement
+  test_order_cleaning test_training_config test_sighting_retirement test_production_scope test_phase_metrics
 """
 
 TRAIN = """#!/usr/bin/env bash

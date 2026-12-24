@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import re
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -36,6 +37,21 @@ class LearnerBenchTests(unittest.TestCase):
                         widths=None, profile=0, lanes=2, unroll=2, part_lanes=1,
                         pair_budget=8_000_000, cache_mib=64, prefetch=0, readers=1, seed=3)
         return SimpleNamespace(**{**settings, **changes})
+
+    def test_it_times_what_train_sh_runs(self):
+        from cloud_bundle import TRAIN
+        script = dict(re.findall(r'^([A-Z_]+)=\$\{\1:-([^}]*)\}', TRAIN, re.M))
+        script.update(re.findall(r'--(pair-budget|prefetch-batches) (\d+)', TRAIN))
+        readers = 8
+        cache = -(-int(script['LANES'])*17//2//readers)
+        self.assertIn('LANES * 17 / 2', TRAIN)
+        self.assertIn(f'\nMOST={readers}\n', TRAIN)
+        timed = learner_bench.make_parser().parse_args(['run', '--dataset', 'dataset.json'])
+        self.assertEqual((timed.lanes, timed.unroll, timed.part_lanes, timed.pair_budget, timed.prefetch, timed.precision,
+                          timed.readers, timed.cache_mib),
+                         (int(script['LANES']), int(script['UNROLL']), int(script['PART_LANES']), int(script['pair-budget']),
+                          int(script['prefetch-batches']), script['PRECISION'], readers, cache))
+        self.assertEqual(timed.compile, script['COMPILE'].startswith('1'))
 
     def test_run_times_real_updates_and_summary_compares_losses(self):
         with tempfile.TemporaryDirectory() as temporary:
