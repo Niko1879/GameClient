@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from generals_policy import NeuralPolicy
-from test_alphagenerals import observations, rows_for
+from test_alphagenerals import check_update_is_one_backward_pass, observations, rows_for
 from train_events import EventLearner
 
 
@@ -48,6 +48,9 @@ class AlphaStarNetworkTests(unittest.TestCase):
         self.assertIn('location_skip3', names)
         with self.assertRaises(ValueError):
             NeuralPolicy({**self.config, 'network': 'other'})
+
+    def test_an_update_is_one_backward_pass_over_its_rows(self):
+        check_update_is_one_backward_pass(self, self.policy, self.rows)
 
     def test_every_parameter_learns_and_checkpoints_round_trip_and_play(self):
         learner = EventLearner(self.policy)

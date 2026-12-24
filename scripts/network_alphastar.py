@@ -149,6 +149,12 @@ class AlphaStarTorchPolicy(TorchPolicyV3):
     """TorchPolicyV3 with the 70M's core, action head and location skips; 'map' holds [1x1 map ‖ skips].
     For 'memoryfree' only the core: the head, map and location are TorchPolicyV3's."""
 
+    memory_free = True
+
+    def rows_core(self, core_input):
+        """The core's outputs for (rows, inputs), whatever games they come from."""
+        return self.core(core_input[:, None], None, None)[0][:, 0]
+
     def initial_state(self, lanes):
         # A one-wide placeholder keeps the lane-state plumbing of the LSTM network; the core never reads it.
         zeros = torch.zeros((lanes, 1), dtype=self.dtype, device=self.device)

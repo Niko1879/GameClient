@@ -484,12 +484,25 @@ class EventLearner:
         torch = self.torch
         reference = self.kl_model if which == 'kl' else self.old_model
         from torch_training_inputs import teacher_heads
+
+        def encode(staged, selection):
+            with torch.autocast('cuda', dtype=self.autocast or torch.float16, enabled=self.autocast is not None):
+                return reference.encode_inputs(staged, selection)
+
+        def score(core, out, part, position):
+            by_head = teacher_heads(reference, core, {'keys': out['keys'], 'summary': out['summary'], 'map': out['map'],
+                                                      **position}, part['plan'], loss_only=True)['by_head']
+            return ({name: value.float() for name, value in by_head.items()} if heads else sum(by_head.values()).float())
         with torch.no_grad():
+            if reference.memory_free:
+                result = []
+                for part, staged, selection, position in zip(parts, staged_parts, selections, positions):
+                    out = encode(staged, selection)
+                    result.append(score(reference.rows_core(out['core_input']), out, part, position))
+                return result
             encoded, places = [], []
             for part, staged, selection in zip(parts, staged_parts, selections):
-                with torch.autocast('cuda', dtype=self.autocast or torch.float16, enabled=self.autocast is not None):
-                    out = reference.encode_inputs(staged, selection)
-                encoded.append(out)
+                encoded.append(encode(staged, selection))
                 places.append((reference.indices(part['lanes']), reference.indices(part['steps'])))
             lane_index, step_index = (torch.cat(values) for values in zip(*places))
             inputs = torch.cat([out['core_input'] for out in encoded]).to(reference.dtype)
@@ -501,14 +514,8 @@ class EventLearner:
             core, state = reference.core(grid, reference.indices(prepared['resets']).bool(), state)
             if split is not None:
                 self.frozen_states[(which, split)] = state
-            result = []
-            for part, (lane, step), out, position in zip(parts, places, encoded, positions):
-                heads_out = teacher_heads(reference, core[lane, step], {'keys': out['keys'], 'summary': out['summary'],
-                                                                     'map': out['map'], **position}, part['plan'],
-                                      loss_only=True)
-                result.append({name: value.float() for name, value in heads_out['by_head'].items()} if heads
-                              else sum(heads_out['by_head'].values()).float())
-            return result
+            return [score(core[lane, step], out, part, position)
+                    for part, (lane, step), out, position in zip(parts, places, encoded, positions)]
 
     def ppo_loss(self, rows, losses, by_head, old, factors, sums):
         """Per row: a game row's negated clipped surrogate (RowWeights 'ppo'), a human row its weighted NLL."""
@@ -533,11 +540,12 @@ class EventLearner:
     def run(self, prepared, *, train, split='train'):
         """One update from event_training_batches.assemble's lanes (training_preparation arrays).
 
-        Stages, so the LSTM runs every lane at once within bounded memory, each microbatch's graph
-        freed before the next: the encoder without autograd; the core over (lanes, steps); the
-        heads, each microbatch backpropagated at once into gradients of its inputs; the core's
-        backward; then each encoder microbatch again, with autograd, driven by the gradients its
-        outputs received. The gradients of one backward pass over the whole update.
+        A memory-free core reads each row alone, so every microbatch is one forward and one backward pass, its graph
+        freed before the next (24 Dec 2026; until then it took the LSTM's stages and ran the encoder twice).
+        With an LSTM, stages, so that it runs every lane at once within bounded memory: the encoder without autograd;
+        the core over (lanes, steps); the heads, each microbatch backpropagated at once into gradients of its inputs;
+        the core's backward; then each encoder microbatch again, with autograd, driven by the gradients its outputs
+        received. Either way the gradients of one backward pass over the whole update.
         split names the carried lane state (None: start every lane from zero, carry nothing)."""
         torch, model = self.torch, self.model
         from torch_training_inputs import head_losses, loss_factors, teacher_heads
@@ -555,9 +563,7 @@ class EventLearner:
         rows_total = prepared.get('global_rows', prepared['rows'])
         if train:
             self.optimizer.zero_grad(set_to_none=True)
-        state = self.states.get(split) if split is not None else None
-        if state is None or state[0][0].shape[0] != lanes:
-            state = model.initial_state(lanes)
+        memory_free = model.memory_free
         parts = prepared['microbatches']
         decisions, losses_by_part, heads_by_part, counts_by_part = [], [], [], []
         position_errors, wait_sums = [], []  # Validation only.
@@ -579,24 +585,30 @@ class EventLearner:
                     with torch.autocast('cuda', dtype=self.autocast or torch.float16, enabled=self.autocast is not None):
                         out = model.encode_inputs(staged, selection)
                     return out['core_input'], out['keys'], out['summary'], out['map']
+                encoders.append(encode)
+                # Entity positions, read by the movement network's location head (network_alphastar.movement_context).
+                positions.append({'pixels': staged['scatter_pixels'], 'real': staged['real']})
+                if memory_free:
+                    continue
                 with torch.no_grad():
                     out = encode()
                 if train:  # Leaves: the heads and the core leave their gradients here.
                     out = tuple(value.requires_grad_() for value in out)
-                    encoders.append(encode)
                 encoded.append(out)
-                # Entity positions, read by the movement network's location head (network_alphastar.movement_context).
-                positions.append({'pixels': staged['scatter_pixels'], 'real': staged['real']})
                 places.append((model.indices(part['lanes']), model.indices(part['steps'])))
-            if parts:
+            if not memory_free:
+                state = self.states.get(split) if split is not None else None
+                if state is None or state[0][0].shape[0] != lanes:
+                    state = model.initial_state(lanes)
+            if parts and not memory_free:
                 lane_index, step_index = (torch.cat(values) for values in zip(*places))
                 inputs = torch.cat([item[0] for item in encoded]).to(model.dtype)
                 grid = inputs.new_zeros((lanes, steps, inputs.shape[-1])).index_put((lane_index, step_index), inputs)
                 core, state = model.core(grid, model.indices(prepared['resets']).bool(),
                                          [(h.detach(), c.detach()) for h, c in state])
-            if split is not None:
+                core_values = core.detach()
+            if split is not None and not memory_free:
                 self.states[split] = [(h.detach(), c.detach()) for h, c in state]
-            core_values = core.detach() if parts else None
             kl = train and parts and self.kl_model is not None and self.row_weights is not None
             reference_logp = self.reference_logp(parts, staged_parts, selections, positions, prepared,
                                                  split=split, heads=True) if kl else None
@@ -604,16 +616,21 @@ class EventLearner:
             old_logp = self.reference_logp(parts, staged_parts, selections, positions, prepared, which='old',
                                            split=split, heads=True) if ppo else None
             kl_sums, ppo_sums, kl_rows_by_part = [], [], []
-            for index, (part, (lane, step), (_, keys, summary, spatial), position) in enumerate(
-                    zip(parts, places, encoded, positions)):
+            for index, (part, position) in enumerate(zip(parts, positions)):
                 rows, plan = part['rows'], part['plan']
-                rows_core = core_values[lane, step]
+                if memory_free:
+                    core_input, keys, summary, spatial = encoders[index]()
+                    rows_core = model.rows_core(core_input)
+                else:
+                    (lane, step), (_, keys, summary, spatial) = places[index], encoded[index]
+                    rows_core = core_values[lane, step]
+                    if train:
+                        rows_core.requires_grad_()
                 counts = head_counts(plan)
                 names = ['decision']+[name for name in ('unit', 'slot', 'target', 'angle', 'cell', 'offset', 'pace')
                                       if name in plan['categories']]
                 factors = model.stager.stage(loss_factors(model.config, rows, counts, names))
                 if train:
-                    rows_core.requires_grad_()
                     output = teacher_heads(model, rows_core, {'keys': keys, 'summary': summary, 'map': spatial, **position}, plan,
                                            loss_only=True)
                     losses = head_losses(model, rows, output['by_head'], None, factors)
@@ -643,7 +660,8 @@ class EventLearner:
                             [penalty.detach(), games]+[(reference[name]-output['by_head'][name].detach().float())*games
                                                        for name in heads])))
                     self.scaler.scale(weighted.sum()/rows_total).backward()
-                    pieces.append(rows_core.grad)
+                    if not memory_free:
+                        pieces.append(rows_core.grad)
                 else:
                     output = teacher_heads(model, rows_core, {'keys': keys, 'summary': summary, 'map': spatial, **position}, plan,
                                            loss_only=True, position_metrics=True)
@@ -658,7 +676,7 @@ class EventLearner:
                 heads_by_part.append({name: value.detach() for name, value in by_head.items()})
                 counts_by_part.append(counts)
             if train:
-                if parts:
+                if parts and not memory_free:
                     core.backward(torch.zeros_like(core).index_put_((lane_index, step_index), torch.cat(pieces)))
                     for encode, leaves in zip(encoders, encoded):
                         driven = [(out, leaf.grad) for out, leaf in zip(encode(), leaves) if leaf.grad is not None]

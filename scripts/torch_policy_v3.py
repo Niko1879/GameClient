@@ -335,6 +335,9 @@ class TorchPolicyV3(nn.Module):
 
     # Core (plan §1e): FC-ReLU, then the residual LSTM over each lane's decisions.
 
+    # True for a core that reads each row alone (network_alphastar): training runs it microbatch by microbatch.
+    memory_free = False
+
     def initial_state(self, lanes):
         size = self.widths['core']
         return [(torch.zeros((lanes, size), dtype=self.dtype, device=self.device),
