@@ -37,6 +37,7 @@ GENR12 = 'Parked for scripts/genonline_conversion.py: this Generals Online relea
 PARKED_RELEASES = {
     'BA34EFFE': GENR12,  # client v2026.12.2 (6 Dec 2026)
     '7165B2A5': GENR12,  # client v2026.12.3 (12 Dec 2026)
+    '81B83699': GENR12,  # client v2026.12.4 (15 Dec 2026)
     '366BD4F4': GENR12,  # client v2026.12.5 (16 Dec 2026)
 }
 # Releases recorded before a simulation fix play back with that release's logic
