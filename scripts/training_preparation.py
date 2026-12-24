@@ -279,7 +279,10 @@ def teacher_plan(spec, encoded, teachers, entity_count):
     add('actions', actions)
     command_rows = np.asarray([i for i, target in enumerate(teachers) if target['kind'] not in UNITLESS_KINDS], dtype=np.int64)
     add('command_rows', command_rows)
-    plan = {'values': values, 'categories': categories, 'command_rows': command_rows,
+    # Every order, also one without units (a science purchase): the rows whose decision the paced networks score.
+    order_rows = np.asarray([i for i, target in enumerate(teachers) if target['kind'] != 'wait'], dtype=np.int64)
+    add('order_rows', order_rows)
+    plan = {'values': values, 'categories': categories, 'command_rows': command_rows, 'order_count': len(order_rows),
             'command_count': len(command_rows), 'batch': len(teachers), 'unit_tokens': 0}
     for name in ('slot', 'target', 'angle', 'spatial'):
         plan[name+'_rows'] = np.zeros(0, dtype=np.int64)

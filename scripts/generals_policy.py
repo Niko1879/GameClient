@@ -2001,7 +2001,7 @@ class NeuralPolicy:
         for i in np.argsort(-p)[:count]:
             k, obj = (int(v) for v in self.actions[legal[i]])
             kind = KINDS[k]
-            name = '' if obj < 0 else self.config['templates' if kind in ('build', 'train') else 'commands'][obj]
+            name = '' if obj < 0 else self.config[{'build': 'templates', 'train': 'templates', 'science': 'sciences'}.get(kind, 'commands')][obj]
             top.append((' '.join(filter(None, (kind, name.replace('Command_', '').replace('China', '')))), float(p[i])))
         return top
 

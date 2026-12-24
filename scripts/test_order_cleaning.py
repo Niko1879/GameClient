@@ -184,6 +184,17 @@ class OtherRuleTests(unittest.TestCase):
         self.assertEqual(kept, [stop, later, *trains])
         self.assertEqual(counts['duplicate'], 1)
 
+    def test_an_order_right_after_a_science_purchase_is_kept(self):
+        # 24 Dec 2026: comparing with the purchase, which has no units, raised a KeyError in annotation and live play.
+        bought = {**row(0, 'science', [], units=[tank((100, 100))]), 'target': {'kind': 'science', 'science': 0}}
+        for kind in ('stop', 'scatter', 'ability', 'science'):
+            after = row(10, kind, [0], units=[tank((100, 100))])
+            if kind == 'science':
+                after['target'] = {'kind': 'science', 'science': 1}
+            kept, counts = clean([bought, after])
+            self.assertEqual((len(kept), sum(counts.values())), (2, 0))
+            self.assertIsNone(order_cleaning.redundant(CONFIG, [bought], after))
+
     def test_live_guard_blocks_what_training_dropped_but_sends_a_chain(self):
         going = [tank((200, 200), 'move', (600, 600))]
         recheck = row(60, 'move', [0], units=going, x=610, y=600)

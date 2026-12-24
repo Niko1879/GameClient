@@ -381,16 +381,17 @@ def paced_decision(model, core, logits, inputs, plan, loss_only):
     """network='paced': (log p, entropy, prediction, p(no-op)) of the decision, over the orders (its rows are
     orders only; no-op is never trained). p(no-op) is what the pace head implies for a row of the stored data:
     snapshots at the policy's rate against orders at the row's own rate x exp(pace)."""
-    batch, command = plan['batch'], inputs['command_rows']
+    # Not command_rows, the orders with units: until 24 Dec 2026 that left a science purchase without any loss.
+    batch, order = plan['batch'], inputs['order_rows']
     mask = inputs['decision_mask'] & (model.action_kinds != 0)[None]
     timing = torch.zeros(batch, dtype=logits.dtype, device=logits.device)
     entropy = torch.zeros_like(timing)
-    if plan['command_count']:
-        lp, ent, _ = categorical(logits[command], mask[command], inputs['decision_choices'][command], details=not loss_only,
+    if plan['order_count']:
+        lp, ent, _ = categorical(logits[order], mask[order], inputs['decision_choices'][order], details=not loss_only,
                                  predict=False)
-        timing = timing.index_add(0, command, lp)
+        timing = timing.index_add(0, order, lp)
         if ent is not None:
-            entropy = entropy.index_add(0, command, ent)
+            entropy = entropy.index_add(0, order, ent)
     with torch.no_grad():
         decision = logits.masked_fill(~mask, -torch.inf).argmax(dim=1)
         orders = inputs['order_rate']*model.pace(core).float().exp()

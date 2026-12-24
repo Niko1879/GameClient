@@ -43,7 +43,7 @@ def observations():
 def rows_for(policy, observation, terrain):
     """One teacher row per action of the command and basic fixtures that this observation can express."""
     rows = []
-    for actions in ([], *COMMAND_ACTIONS, *BASIC_ACTIONS[1:]):
+    for actions in ([], *COMMAND_ACTIONS, *BASIC_ACTIONS[1:], [{'kind': 'science', 'science': 'SCIENCE_Frenzy1'}]):
         encoded = policy.encoder.encode(observation, terrain, 6)
         try:
             target = policy.target(encoded, actions)

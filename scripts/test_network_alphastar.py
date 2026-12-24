@@ -133,6 +133,21 @@ class PacedNetworkTests(AlphaStarNetworkTests):
         self.assertAlmostEqual(float(timing[row].detach()), float(expected.detach()), places=5)
         self.assertTrue((model.action_kinds[decision] != 0).all())
 
+    def test_every_order_is_scored_with_or_without_units(self):
+        # 24 Dec 2026: only orders with selected units were, so a science purchase had no loss and no gradient.
+        from training_preparation import prepare_update
+        purchase, = [row for row in self.rows if row['target']['kind'] == 'science']
+        for rows in (self.rows, [purchase]):  # beside other orders, and with none
+            learner = EventLearner(self.policy)
+            part, = prepare_update(learner.model, rows, learner.pair_budget)['microbatches']
+            kinds = [row['target']['kind'] for row in part['rows']]
+            output = learner.model.teacher_heads(None, None, *learner.model.events(prepared=part), plan=part['plan'])
+            logp = output['by_head']['decision'].detach().numpy()
+            self.assertEqual([kind for kind, value in zip(kinds, logp) if value == 0], ['wait']*kinds.count('wait'))
+            (-output['by_head']['decision'][kinds.index('science')]).backward()
+            bought = self.policy.action_choice(purchase['target'])
+            self.assertLess(float(learner.model.weights['action_b'].grad[bought]), 0)  # descent makes it likelier
+
     def test_pace_sets_the_live_order_rate(self):
         from generals_policy import order_rate
         from policy_checkpoints import live_policy

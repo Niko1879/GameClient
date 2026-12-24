@@ -215,8 +215,8 @@ class _Chunk:
         kind, command, template, place, aim, x, y = self._signature(i)
         frame = self.rows[i]['frame']
         j = self.previous(i, lambda j: True)
-        if j is None or frame-self.rows[j]['frame'] > DUPLICATE_TICKS:
-            return
+        if j is None or frame-self.rows[j]['frame'] > DUPLICATE_TICKS or not self.rows[j]['target'].get('selection'):
+            return  # (the last: a science purchase, which has no units to compare)
         k2, c2, t2, p2, a2, x2, y2 = self._signature(j)
         if (k2, c2, t2) != (kind, command, template) or p2.shape != place.shape or np.abs(p2-place).max() > SAME_POSITION:
             return
