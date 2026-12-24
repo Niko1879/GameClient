@@ -7,6 +7,7 @@ writes them locally and the user uploads them with their own rclone.
 
 Parts are tar compressed with zstd level 19 (`.tar.zst`): the shards' ZIP members are deflated one by one,
 and zstd over whole shards still takes them to ~66% (5 Dec 2026, v16), so each pull downloads a third less.
+The ground-distance tables are a part of their own (`ground-*.tar.zst`), reused by every bundle with the same tables.
 `pack-shards` packs a list of shards before any bundle exists (shards.json records which part holds which
 shard); a later `pack --bundle` into the same folder then reuses those parts and writes only bundle.tar.zst.
 
@@ -34,13 +35,14 @@ import shlex
 import subprocess
 import tarfile
 
-from cloud_upload import parts, shard_source
+from cloud_upload import ground_tables, part_id, parts, shard_source
 from engine_runtime import disable_power_throttling
 
 RCLONE_VERSION = 'v1.76.0'
 RCLONE = Path.home()/'Downloads/rclone-v1.76.0-windows-amd64/rclone-v1.76.0-windows-amd64/rclone.exe'
 TRAINING_DATA = Path(__file__).resolve().parents[1]/'training-data'
 ZSTD_LEVEL = 19  # 5 Dec 2026, 225 MiB of v16 shards: level 9 0.696 of size, 12 0.690, 19 0.659 (~18 MiB/s on 16 threads)
+GROUND_LEVEL = 9  # 24 Dec 2026, ground-distance tables: level 3 0.171 of size, 9 0.112 (~50 MiB/s a thread), 19 0.076 (~1 MiB/s a thread)
 
 
 def run(command, **kwargs):
@@ -76,6 +78,19 @@ def write_parts(source, layout, output, workers):
         if not (output/name).exists():  # Rerun to resume after an interruption.
             tar(source, names, output/name, workers)
         print(json.dumps({'part': name, 'done': ordinal, 'total': len(layout)}), flush=True)
+
+
+def write_ground(bundle, output, workers):
+    """The bundle's ground-distance tables as one part, named after its tables; ground.json lists them, so a rebuilt
+    bundle with the same tables reuses the part, also once it is uploaded and deleted here. None without tables."""
+    tables = ground_tables(bundle)
+    if not tables:
+        return None
+    name, listing = f'ground-{part_id(tables)[:12]}.tar.zst', output/'ground.json'
+    if not listing.exists() or json.loads(listing.read_text(encoding='utf-8')) != {'part': name, 'tables': tables}:
+        tar(bundle, tables, output/name, workers, GROUND_LEVEL)
+        listing.write_text(json.dumps({'part': name, 'tables': tables}), encoding='utf-8', newline='\n')
+    return name
 
 
 def pack_shards(args):
@@ -122,7 +137,8 @@ def pack(args):
         write_parts(source, layout, output, args.workers)
     if not (output/'bundle.tar.zst').exists():
         tar(bundle, manifest, output/'bundle.tar.zst', args.workers)
-    names = ['bundle.tar.zst', *layout, *stored]
+    ground = write_ground(bundle, output, args.workers)
+    names = ['bundle.tar.zst', *([ground] if ground else []), *layout, *stored]
     (output/'parts.txt').write_text(''.join(name+'\n' for name in names), encoding='utf-8', newline='\n')
 
 
@@ -170,7 +186,7 @@ def pull(args):
         raise SystemExit('Installing rclone on the instance failed')
     source = shlex.quote(args.source.rstrip('/'))
     def fetch(name):
-        target = '.' if name == 'bundle.tar.zst' else 'data'
+        target = '.' if name == 'bundle.tar.zst' or name.startswith('ground-') else 'data'
         done = shlex.quote('.pull-done/'+name.rpartition('/')[2])
         origin = shlex.quote(name) if ':' in name else f'{source}/{shlex.quote(name)}'
         return (f'[ -e {done} ] || {{ "$HOME/.rclone/rclone" --config "$HOME/.rclone/rclone.conf" cat {origin} '
@@ -189,7 +205,9 @@ def pull(args):
         raise SystemExit('Pull failed; rerun to resume')
     # Hash the shards on the instance against its own manifest. Copying the ~0.5 GB manifest home first
     # took hours on a host with ~270 KB/s egress (20 Nov 2026) and checked against the same file anyway.
-    check = ('import json, subprocess, sys; d = json.load(open("data/dataset.json")); '
+    check = ('import glob, json, subprocess, sys; d = json.load(open("data/dataset.json")); '
+             'have, want = len(glob.glob("replay-runtime/ground-distance/*.gd")), json.load(open("bundle.json")).get("ground_tables", 0); '
+             'have >= want or sys.exit(f"{have} of {want} ground-distance tables"); '
              'lines = "".join(e["archive_sha256"]+"  "+e["path"]+"\\n" for e in d["entries"]); '
              'sys.exit(subprocess.run(["sha256sum", "-c", "--quiet", "-"], input=lines.encode(), cwd="data").returncode '
              'or print(json.dumps({"verified": len(d["entries"])})))')

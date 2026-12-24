@@ -1,9 +1,12 @@
 """Bundles carry no shards: the uploader streams them from the bundle's shard source."""
 import json
 from pathlib import Path
+import tarfile
 import tempfile
+import types
 import unittest
 
+import cloud_storage
 import cloud_upload
 
 
@@ -31,6 +34,55 @@ class CloudUploadTests(unittest.TestCase):
             # Resume markers name the shards' place on the instance, data/<file>.
             self.assertEqual(cloud_upload.part_id(['a.zip']), cloud_upload.part_id(['a.zip']))
             self.assertNotEqual(cloud_upload.part_id(['a.zip']), cloud_upload.part_id(['b.zip']))
+
+    def tables(self, bundle, names):
+        folder = bundle/'replay-runtime/ground-distance'
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            (folder/name).write_bytes(name.encode()*100)
+
+    def test_the_ground_distance_tables_are_shipped_apart_from_the_code(self):
+        """24 Dec 2026: bundles held the tables but neither upload path sent them; training would have failed at its first read."""
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, _ = self.bundle(Path(temporary))
+            self.tables(bundle, ('b.gd', 'a.gd'))
+            self.assertEqual(cloud_upload.ground_tables(bundle),
+                             ['replay-runtime/ground-distance/a.gd', 'replay-runtime/ground-distance/b.gd'])
+            self.assertFalse(any('ground' in name for name in cloud_upload.parts(bundle, 2).__next__()))
+
+    def test_packed_parts_unpack_into_a_whole_bundle(self):
+        """pack writes every file the instance needs; pull extracts bundle and ground parts into '.', the rest into data/."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle, source = self.bundle(root)
+            self.tables(bundle, ('a.gd', 'b.gd'))
+            manifest = bundle/'data/dataset.json'
+            document = json.loads(manifest.read_text())
+            document['entries'].append({'path': 'z.zip', 'offloaded': 'r2:bucket/part-9.tar.zst'})
+            manifest.write_text(json.dumps(document))
+            args = types.SimpleNamespace(bundle=str(bundle), output=str(root/'parts'), part_gib=4., workers=0)
+            cloud_storage.pack(args)
+            names = (root/'parts/parts.txt').read_text().split()
+            ground = [name for name in names if name.startswith('ground-')]
+            self.assertEqual((names[0], len(ground), names[-1]), ('bundle.tar.zst', 1, 'r2:bucket/part-9.tar.zst'))
+            there = root/'instance'
+            for name in names[:-1]:
+                target = there if name == 'bundle.tar.zst' or name.startswith('ground-') else there/'data'
+                with tarfile.open(root/'parts'/name, 'r:zst') as stream:
+                    stream.extractall(target, filter='data')
+            for path in bundle.rglob('*'):
+                if path.is_file():
+                    self.assertEqual((there/path.relative_to(bundle)).read_bytes(), path.read_bytes())
+            self.assertEqual({p.name for p in (there/'data').glob('*.zip')}, {p.name for p in source.iterdir()})
+            # A rebuilt bundle with the same tables reuses the part, also once it was uploaded and deleted here.
+            (root/'parts'/ground[0]).unlink(); (root/'parts/bundle.tar.zst').unlink()
+            cloud_storage.pack(args)
+            self.assertFalse((root/'parts'/ground[0]).exists())
+            self.assertEqual((root/'parts/parts.txt').read_text().split(), names)
+            # Other tables: another part.
+            self.tables(bundle, ('c.gd',))
+            cloud_storage.pack(args)
+            self.assertNotIn(ground[0], (root/'parts/parts.txt').read_text().split())
 
     def test_a_missing_shard_stops_before_anything_is_sent(self):
         with tempfile.TemporaryDirectory() as temporary:

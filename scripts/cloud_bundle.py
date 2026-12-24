@@ -214,6 +214,7 @@ def main():
     (output/'replay-runtime').mkdir()
     # Relative positions read each map's ground-distance table (ground_distance.py): ship every cached table (~32 MB a
     # map; the manifests do not list the maps, and a missing table fails the read loudly).
+    tables = []
     from relative_positions import relative
     if relative(doc['config']):
         import ground_distance
@@ -234,7 +235,7 @@ def main():
                'training': sum(e['split'] == 'train' for e in doc['entries']),
                'validation': sum(e['split'] == 'validation' for e in doc['entries']),
                'enemy_unknown': sum(not e.get('faction_identities') for e in doc['entries']),
-               'shard_source': str(experiment.DATA), 'shard_bytes': shard_bytes, 'widths': widths, 'settings': settings,
+               'ground_tables': len(tables), 'shard_source': str(experiment.DATA), 'shard_bytes': shard_bytes, 'widths': widths, 'settings': settings,
                'parameters': parameters, 'train_seed': args.train_seed, 'selection': doc.get('selection'),
                'python': PYTHON, 'torch': TORCH, 'numpy': NUMPY, 'seconds': time.time()-started}
     experiment.save(output/'bundle.json', summary)
