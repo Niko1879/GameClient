@@ -87,13 +87,17 @@ def catalogue_pass(limit=None):
     from generals_policy import NeuralPolicy
     from replay_catalog import document_bytes
     from replay_cleaning import player_ratings, selection_filter
+    from genonline_conversion import RELEASES
+    from replay_conversion import accepted_engines
     from retail_conversion import RETAIL_ENGINE_SHA
     import run_prepared_training as runner
 
     config = json.loads((ROOT/'replay-runtime/policy.json').read_text(encoding='utf-8-sig'))
     key = feature_identity(NeuralPolicy(config, parameters=False))
     live_engine = file_digest(runner.ENGINE)
-    engines = {live_engine: 'pinned', RETAIL_ENGINE_SHA: 'retail'}
+    live_engines = accepted_engines(live_engine)
+    engines = {live_engine: 'pinned', **{sha: 'earlier pin '+sha[:8] for sha in live_engines[1:]},
+               RETAIL_ENGINE_SHA: 'retail', **{r['engine_sha256']: name for name, r in RELEASES.items()}}
 
     db = sqlite3.connect(f'file:{CATALOG.as_posix()}?mode=ro', uri=True, timeout=60)
     db.row_factory = sqlite3.Row
@@ -104,8 +108,9 @@ def catalogue_pass(limit=None):
             if row['feature_key'] != key or row['engine_sha256'] not in engines:
                 out_of_scope[f"{row['feature_key'][:12]}/{(row['engine_sha256'] or 'none')[:12]}"] += row['n']
         rows = [dict(row) for row in db.execute(
-            'SELECT * FROM prepared_shard WHERE available=1 AND feature_key=? AND engine_sha256 IN (?,?)',
-            (key, *engines))]
+            'SELECT * FROM prepared_shard WHERE available=1 AND feature_key=? AND engine_sha256 IN ('
+            + ','.join('?' for _ in engines)+')', (key, *engines))]
+        rows = runner.newest_exports(rows, tuple(engines))
         if limit is not None:  # A spread-out sample: hash order mixes engines and sizes.
             rows = sorted(rows, key=lambda row: row['archive_sha256'])[:limit]
         registered = {Path(r[0]).name for r in db.execute('SELECT storage_path FROM prepared_shard')}
@@ -156,7 +161,7 @@ def catalogue_pass(limit=None):
             # Every shard trains under the live engine's deployment (run_prepared_training.document
             # refuses a selection that mixes deployments), whichever engine exported it.
             deployment = profiles[row['profile_id']].get('deployment') or {}
-            if deployment.get('engine_sha256') != live_engine:
+            if deployment.get('engine_sha256') not in live_engines:
                 problems.append(f"profile: deployment engine {str(deployment.get('engine_sha256'))[:12]} "
                                 f"is not the live engine {live_engine[:12]}")
             if entry is not None:

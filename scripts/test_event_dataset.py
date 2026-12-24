@@ -6,7 +6,8 @@ import zipfile
 
 import numpy as np
 
-from event_dataset import chunk_rows
+from event_dataset import RETAIL_TICKS, chunk_rows, repair_under_attack
+from generals_policy import ENTITY_FEATURES, HEALTH_COLUMN, OWN_COLUMN, UNDER_ATTACK_COLUMN
 from tensor_replay_store import TensorRows, decode_columns
 
 
@@ -47,6 +48,33 @@ def compare_dataset(test, dataset):
                     assert_identical(test, chunk_rows(columns, metadata, common, dataset.key), expected)
                     compared += len(expected)
     return compared
+
+
+class RetailUnderAttackTests(unittest.TestCase):
+    def flags(self, health, ticks=RETAIL_TICKS, gap=40):
+        """Flags left on one own unit that every row reports under attack, with its health in each row."""
+        rows = []
+        for number, value in enumerate(health):
+            numeric = np.zeros((2, ENTITY_FEATURES), dtype=np.float32)
+            numeric[:, HEALTH_COLUMN], numeric[:, UNDER_ATTACK_COLUMN] = value, 1
+            numeric[0, OWN_COLUMN] = 1
+            numeric.setflags(write=False)  # as decoded shards are
+            rows.append({'frame': 1000+number*gap, 'source_ticks_per_second': ticks,
+                         'encoded': {'numeric': numeric, 'entity_tracks': np.asarray([7, 8])}})
+        repair_under_attack(rows)
+        self.assertTrue(all(row['encoded']['numeric'][1, UNDER_ATTACK_COLUMN] == 1 for row in rows), 'others untouched')
+        return [int(row['encoded']['numeric'][0, UNDER_ATTACK_COLUMN]) for row in rows]
+
+    def test_healing_is_not_an_attack(self):
+        self.assertEqual(self.flags([1, 1, 1]), [0, 0, 0], 'healed at full health')
+        self.assertEqual(self.flags([.5, .6, .7, .8]), [1, 1, 0, 0], 'health only rises: cleared after a second')
+
+    def test_a_hit_keeps_its_flag_for_the_window(self):
+        self.assertEqual(self.flags([.9, .8, .8, .8, .8]), [1, 1, 1, 1, 0], 'hit in the second row, 120 ticks')
+        self.assertEqual(self.flags([.9, .9, .9, .8]), [1, 1, 0, 1], 'hit again')
+
+    def test_generals_online_flags_are_kept(self):
+        self.assertEqual(self.flags([1, 1, 1], ticks=60), [1, 1, 1])
 
 
 class ChunkRowTests(unittest.TestCase):

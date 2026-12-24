@@ -130,6 +130,15 @@ class ViewTests(unittest.TestCase):
         self.assertEqual(view['task_relation_features'].shape[1], len(RELATIONS))
         self.assertEqual(e['task_relation_features'][0, 1, first], .025)  # the stored row is unchanged
 
+    def test_destinations_off_the_map_are_capped(self):
+        from unit_tasks import TASKS
+        point = len(TASKS)+3
+        e = dict(self.encoded, span=np.asarray([4000., 4000.]), task_numeric=self.encoded['task_numeric'].copy())
+        e['task_numeric'][0, point-1:point+5] = [1, -38.8, 16.1, -39.2, 15.2, 39.2**2+15.2**2]  # seen in a retail game
+        view = relative_view(self.policy.config, e)
+        np.testing.assert_array_equal(view['task_numeric'][0, point:point+5],
+                                      [-GROUND_FAR, GROUND_FAR, -GROUND_FAR, GROUND_FAR, GROUND_FAR])
+
     def test_the_static_map_holds_offsets_and_the_enemy_start(self):
         static = relative_static(self.encoded)
         self.assertEqual(static.shape[1], STATIC_MAP_CHANNELS+RELATIVE_STATIC_CHANNELS)

@@ -14,7 +14,7 @@ What changes for the model, as relative_view replaces them:
   are not columns: units relate to every one they have seen through attention with the distance bias (user, 20 Dec:
   per-landmark columns excessive, "nearest" arbitrary), and the static map shows them all.
 - rally points (extra columns 3-4): the offset from the entity that holds the rally.
-- task destinations (task_numeric point x, y): the offset from the own start. The offset from the unit to its
+- task destinations (task_numeric point x, y): the offset from the own start, at most GROUND_FAR. The offset from the unit to its
   destination, and to each linked unit (task_relation_features), stored in map fractions with a squared length, become
   world units with the plain distance (user, 21 Dec 2026: squaring shrank short distances to nothing).
 - effect and cue positions (effect columns 0-1): the offset from the own start.
@@ -182,6 +182,8 @@ def relative_view(config, encoded):
         has = task[:, flag] > .5
         task[:, point:point+2] = np.where(has[:, None], (task[:, point:point+2]-refs[:2])*span/RELATIVE_SCALE, 0.)
         task[:, point+2:point+5] = _delta(task[:, point+2:point+5], span)
+        # Bombers and cargo planes come from and leave for points up to 39 map widths outside it (24 Dec 2026).
+        task[:, point:point+5] = task[:, point:point+5].clip(-GROUND_FAR, GROUND_FAR)
     # Per relation: the status one-hot, then delta x, delta y, squared length (all zero without a link).
     relations = np.array(encoded['task_relation_features'], dtype=np.float64)
     relations[..., len(STATUS):] = _delta(relations[..., len(STATUS):], span)

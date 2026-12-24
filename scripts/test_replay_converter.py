@@ -136,6 +136,21 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.status(),{'a':'pending'})
         self.assertIsNone(core.reusable(self.db,dict(match_key='pgo:100',replay_sha256='a'*64,split='train'),self.identity))
 
+    def test_an_earlier_pins_shards_count_except_its_short_games(self):
+        # 24 Dec 2026: an engine fix changed only the games the earlier pin had cut at a CRC divergence.
+        for n,sha in enumerate('abc'):
+            self.raw(f'pgo:{100+n}',sha*64);self.shard(sha*64,f'pgo:{100+n}',sha+'.zip',engine='old')
+        from replay_catalog import store_document
+        doc=store_document(self.db,b'{}','test','test')
+        def exported(sha,engine,cut):
+            self.db.execute('INSERT INTO export_result VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                (sha+engine,'pgo:100',sha*64,'exported','direct-capture',engine,'x','x',9,cut,not cut,doc));self.db.commit()
+        exported('a','old',0);exported('b','old',1);exported('c','old',1)
+        self.shard('c'*64,'pgo:102','c-new.zip',engine='e');exported('c','e',1)  # done again, whatever came of it
+        with patch.object(core,'ENGINE_SHA','e'),patch.object(core,'SAME_OUTPUT_ENGINES',('old',)):self.inventory()
+        self.assertEqual(self.status(),{'a':'done','b':'pending','c':'done'})
+        self.assertIn('c-new.zip',self.db.execute("SELECT message FROM conversion_job WHERE replay_sha256=?",('c'*64,)).fetchone()[0])
+
     def test_new_pipeline_marks_existing_shards_done_and_rechecks_disk(self):
         path=self.shard('a'*64);self.raw('pgo:100','a'*64);self.inventory()
         self.assertEqual(self.status(),{'a':'done'})

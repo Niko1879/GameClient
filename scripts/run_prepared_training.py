@@ -17,7 +17,7 @@ DATA=ROOT/'training-data'
 CATALOG=ROOT/'replays/catalog/replay-catalog.sqlite3'
 MANIFEST=DATA/'.model-training.json'
 # The converter's pinned engine: selection takes its shards, and live play and validation run on it (one pin).
-from replay_conversion import ENGINE
+from replay_conversion import ENGINE,accepted_engines
 STOP=RUN/'stop.json'
 
 for name in ('OPENBLAS_NUM_THREADS','OMP_NUM_THREADS','MKL_NUM_THREADS'):os.environ[name]='1'
@@ -162,7 +162,7 @@ def selection(args):
         # Generals Online's releases since 6 Dec 2026 each have their own engine (scripts/genonline_conversion.py).
         from genonline_conversion import RELEASES
         from retail_conversion import RETAIL_ENGINE_SHA
-        engines=(digest(ENGINE),RETAIL_ENGINE_SHA,*(r['engine_sha256'] for r in RELEASES.values()))
+        engines=(*accepted_engines(digest(ENGINE)),RETAIL_ENGINE_SHA,*(r['engine_sha256'] for r in RELEASES.values()))
         # fetchall first: the file checks below must not hold a read lock on the live catalogue
         # (journal_mode=delete, so a long read blocks the converter's commits).
         for row in db.execute('SELECT * FROM prepared_shard WHERE available=1 AND feature_key=? AND engine_sha256 IN ('+','.join('?' for _ in engines)+')',(key,*engines)).fetchall():
@@ -170,6 +170,7 @@ def selection(args):
             if path.is_file() and path.parent.resolve()==DATA.resolve() and path.stat().st_size==row['bytes']:
                 candidates.append(dict(row))
         candidates+=offloaded_candidates(db,key,engines,{r['archive_sha256'] for r in candidates})
+        candidates=newest_exports(candidates,engines)
         cleaning=None
         if getattr(args,'cleaning',True):
             # Raw-replay data cleaning (scripts/replay_cleaning.py): thresholds are
@@ -214,6 +215,16 @@ def selection(args):
                                    reused=bool(reused),counts=dict(sorted(held.items()))))
         return doc,key
     finally:db.close()
+
+
+def newest_exports(candidates,engines):
+    """One shard per replay: a game an engine fix had exported again leaves its earlier, shorter shard behind. `engines`:
+    the pinned one before its earlier pins."""
+    rank={sha:number for number,sha in enumerate(engines)};newest={}
+    for row in candidates:
+        other=newest.get(row['replay_sha256'])
+        if other is None or rank[row['engine_sha256']]<rank[other['engine_sha256']]:newest[row['replay_sha256']]=row
+    return list(newest.values())
 
 
 def offloaded_candidates(db,key,engines,local):
@@ -302,7 +313,7 @@ def document(db,selected,policy,model,base=None):
     """Dataset document for selected prepared_shard rows (each with its 'split'); primary-key reads only."""
     from replay_catalog import document_bytes
     from enemy_side import match_factions
-    entries=[];profile_cache={};deployment=None
+    entries=[];profile_cache={};deployment=None;pinned=digest(ENGINE)
     # Model rating inputs (generals_policy.rating_inputs), joined per match from every source (match_ratings).
     from match_ratings import player_ratings
     ratings,_=player_ratings()
@@ -312,8 +323,11 @@ def document(db,selected,policy,model,base=None):
             sha=db.execute('SELECT document_sha256 FROM prepared_profile WHERE profile_id=?',(row['profile_id'],)).fetchone()[0]
             profile_cache[row['profile_id']]=json.loads(document_bytes(db,sha))
         profile=profile_cache[row['profile_id']]
-        if deployment is None:deployment=profile['deployment']
-        if profile['deployment']!=deployment:raise ValueError('Selected shards have different live deployment identities')
+        live=dict(profile['deployment'])
+        # Shards made under an earlier pin serve the engine that replaced it.
+        if live['engine_sha256'] in accepted_engines(pinned):live['engine_sha256']=pinned
+        if deployment is None:deployment=live
+        if live!=deployment:raise ValueError('Selected shards have different live deployment identities')
         entry=json.loads(document_bytes(db,row['entry_document_sha256']))
         entry.update(path=Path(row['storage_path']).name,split=row['split'])
         if entry['index']['source']['replay_sha256']!=row['replay_sha256']:

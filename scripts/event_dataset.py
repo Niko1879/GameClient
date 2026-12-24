@@ -16,7 +16,8 @@ import numpy as np
 
 import order_cleaning
 from event_store import SCHEMA
-from generals_policy import ARCHITECTURE, UNRATED, apm_inputs, paced_network, rating_inputs
+from generals_policy import (ARCHITECTURE, HEALTH_COLUMN, OWN_COLUMN, UNDER_ATTACK_COLUMN, UNDER_ATTACK_TICKS, UNRATED,
+                             apm_inputs, paced_network, rating_inputs)
 from prepared_io import COMMON_FIELDS, _digest, _json_bytes
 from tensor_replay_store import ARRAY_FIELDS, LIST_FIELDS, MASK_FIELDS, decode_columns
 
@@ -138,6 +139,44 @@ def delay_targets(rows, end_frame=None):
                 continue
             gap = following['frame']-row['frame']
             row['delay'] = (gap, True) if gap <= DELAY_CAP else (DELAY_CAP, False)
+
+
+# Retail 1.04 stamps a unit's last-damage time when it is healed as well (ActiveBody::attemptHealing, kept for its
+# CRCs), so its 'under attack' is mostly false: 6.4% of own units against 2.2% on Generals Online, half of them at full
+# health (24 Dec 2026, 60 games each). Stored rows link units (entity_tracks), so health tells the two apart.
+RETAIL_TICKS = 30
+FULL_HEALTH = .9999
+
+
+def repair_under_attack(rows):
+    """Clear retail rows' false 'under attack' flags, in place: one player's rows of a chunk, in order.
+
+    A flag stays while the unit is hurt and, as far as these rows show, was hit within UNDER_ATTACK_TICKS. A unit seen
+    for half that long without losing health counts as healed, not hit."""
+    seen, hit = {}, {}  # track -> (first frame, health) ; track -> frame its health last fell
+    cleared = 0
+    for row in rows:
+        encoded, now = row['encoded'], row['frame']
+        numeric, tracks = np.asarray(encoded['numeric']), encoded.get('entity_tracks')
+        if row['source_ticks_per_second'] != RETAIL_TICKS or tracks is None or numeric.ndim != 2:
+            continue
+        clear = []
+        for index in np.nonzero(numeric[:, OWN_COLUMN] > .5)[0].tolist():
+            track, health = int(tracks[index]), float(numeric[index, HEALTH_COLUMN])
+            first, before = seen.get(track, (now, health))
+            if health < before-1e-4:
+                hit[track] = now
+            seen[track] = first, health
+            if numeric[index, UNDER_ATTACK_COLUMN] > .5 and (
+                    health >= FULL_HEALTH
+                    or now-max(hit.get(track, first), first) >= (UNDER_ATTACK_TICKS if track in hit else UNDER_ATTACK_TICKS//2)):
+                clear.append(index)
+        if clear:
+            numeric = numeric.copy()
+            numeric[clear, UNDER_ATTACK_COLUMN] = 0
+            encoded['numeric'] = numeric
+            cleared += len(clear)
+    return cleared
 
 
 def thinned_rows(match_key, player, descriptor, share):
@@ -266,6 +305,7 @@ class EventDataset:
         if len(metadata) != descriptor['rows']:
             raise ValueError('Event column row count mismatch')
         rows = chunk_rows(columns, metadata, self.shared[identity], self.key)
+        repair_under_attack(rows)
         end_frame = max((row['frame'] for row in rows), default=None)  # the chunk's span, before no-op thinning
         kept = self.kept_rows(reference)
         if kept is not None:

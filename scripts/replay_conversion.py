@@ -26,6 +26,10 @@ POLICY = ROOT/'replay-runtime/policy.json'
 ENGINE = ROOT/'replay-runtime/game/engine-caea99b6532b39ac.exe'
 ENGINE_SHA = 'caea99b6532b39acc8a275e8f1c17e29d8d4174ff3c8ed0461a01896fc1e7270'
 ENGINE_HAS_REPLAY_SERVER = True
+# Earlier pins whose shards this engine reproduces byte for byte, except the games they cut short (export_result
+# crc_mismatch). Only those are exported again; training takes the rest as they are. Every entry needs that evidence
+# in notes/replay_converter.md.
+SAME_OUTPUT_ENGINES = ()
 DATA = ROOT/'training-data'
 RAW = ROOT/'replays/vanilla-china'
 RULES = ROOT/'replay-runtime/revision-data'
@@ -114,6 +118,11 @@ def source_closure(entry='replay_converter.py'):
             elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
                 pending.append(node.module.split('.')[0]+'.py')
     return sorted(seen)
+
+
+def accepted_engines(engine_sha):
+    """The engines whose shards count as this one's, itself first (SAME_OUTPUT_ENGINES belong to the pinned engine)."""
+    return (engine_sha,*(SAME_OUTPUT_ENGINES if engine_sha==ENGINE_SHA else ()))
 
 
 def runtime_deployment(catalog):
@@ -245,11 +254,16 @@ def inventory(db,identity,reserve=None):
     # Disk is the truth for exports: a deleted or moved shard no longer counts as converted, unless
     # shard_offload.py verified it into object storage before deleting it (offloaded_shard).
     refresh_availability(db)
-    # Training selects shards by export engine too, so only this engine's count.
-    converted=dict(db.execute('''SELECT replay_sha256,storage_path FROM prepared_shard
-        WHERE (available=1 OR archive_sha256 IN (SELECT archive_sha256 FROM offloaded_shard))
-        AND feature_key=? AND engine_sha256=? AND replay_sha256 IS NOT NULL''',
-        (identity['feature_key'],identity['engine_sha256'])))
+    # Training selects shards by export engine too, so only this engine's count, and those of its earlier pins that it
+    # would not improve on: a game they cut short stays queued until this engine has exported it.
+    converted={}
+    for engine in reversed(accepted_engines(identity['engine_sha256'])):
+        if engine!=identity['engine_sha256']:
+            short={r[0] for r in db.execute("SELECT replay_sha256 FROM export_result WHERE status='exported' AND crc_mismatch=1 AND engine_sha256=?",(engine,))}
+        else:short=()
+        converted.update((sha,path) for sha,path in db.execute('''SELECT replay_sha256,storage_path FROM prepared_shard
+            WHERE (available=1 OR archive_sha256 IN (SELECT archive_sha256 FROM offloaded_shard))
+            AND feature_key=? AND engine_sha256=? AND replay_sha256 IS NOT NULL''',(identity['feature_key'],engine)) if sha not in short)
     failed=open_failures(db)
     def known_failure(sha):
         return 'Known %s failure: %s (see replay_failure; retry to re-attempt)'%failed[sha]
