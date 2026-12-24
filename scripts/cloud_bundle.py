@@ -62,7 +62,8 @@ cd code && TEST_TORCH_DEVICE=cuda CUBLAS_WORKSPACE_CONFIG=:4096:8 ../.venv/bin/p
 
 TRAIN = """#!/usr/bin/env bash
 # AlphaGenerals with SCC's supervised recipe (notes/plan.md §3), with cloud resource limits.
-# Extra arguments are appended, e.g. --resume run/latest.npz, or for the winners' fine-tune
+# Extra arguments are appended, e.g. --resume run/latest.npz; for a second pass --init <first run's best.npz>
+# --seed 124 with LR=0.0005 (the same seed would deal the games in the first pass's order); or for the winners' fine-tune
 # --init <stage-2 best.npz> with LR=0.00001 LR_SCHEDULE=constant on its own bundle.
 # Resume needs identical settings: keep PRECISION, COMPILE, WORLD, LANES, UNROLL, PART_LANES and the learning-rate
 # variables unchanged. READERS and CACHE_MIB only change the speed, so another machine may choose its own.
@@ -107,6 +108,9 @@ COMPILE=${COMPILE:-0}  # --compile crashed against checkpointing and, with empty
 # matches' whole episodes in order.
 VALIDATIONS=${VALIDATIONS:-4}
 PATIENCE=${PATIENCE:-0}  # 0: early stopping would end a cosine run at its high-LR plateau.
+# How much lower a validation loss must be to count as better. A margin is for early stopping only: best.npz follows it too,
+# and a cosine's last rounds, its best, gain less than 0.005 (v16's last pass: 8.458 -> 8.453).
+MIN_DELTA=${MIN_DELTA:-$([ "$PATIENCE" = 0 ] && echo 0 || echo 0.005)}
 # SCC's recipe: 1e-3, then x0.1 after 154M decisions (its 40k steps at batch 3,850); warmup ours.
 WARMUP=${WARMUP:-500}
 LR=${LR:-0.001}
@@ -134,7 +138,7 @@ if ! .venv/bin/python -B code/order_cleaning.py annotated "$DATASET"; then
 fi
 exec .venv/bin/python -B code/train_events.py train --dataset "$DATASET" --output run \\
   --device cuda --epochs "$EPOCHS" --early-stopping-patience "$PATIENCE" --validations-per-epoch "$VALIDATIONS" \\
-  --min-delta 0.005 --seed TRAIN_SEED --threads 1 \\
+  --min-delta "$MIN_DELTA" --seed TRAIN_SEED --threads 1 \\
   --world-size "$WORLD" --lanes "$LANES" --unroll "$UNROLL" --part-lanes "$PART_LANES" --cache-mib "$CACHE_MIB" \\
   --pair-budget 16000000 --checkpoint-seconds 600 \\
   --lr "$LR" --lr-warmup-updates "$WARMUP" --lr-schedule "$LR_SCHEDULE" --precision "$PRECISION" "${EXTRA[@]}" \\
