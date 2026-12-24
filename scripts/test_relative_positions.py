@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from generals_policy import MAP_CHANNELS, MAP_POOL, STATIC_MAP_CHANNELS, NeuralPolicy, map_planes
-from relative_positions import (DISTANCE_EDGES, GROUND_BUCKETS, GROUND_FAR, RELATIVE_MAP_CHANNELS, RELATIVE_SCALE,
+from relative_positions import (DISTANCE_EDGES, GROUND_BUCKETS, GROUND_FAR, MAP_DISTANCE_SCALE, RELATIVE_MAP_CHANNELS, RELATIVE_SCALE,
                                 RELATIVE_STATIC_CHANNELS, _Ground, enemy_start, idle_builder_plane, pair_buckets,
                                 references, relative_static, relative_view)
 from test_alphagenerals import numpy_logp, observations, rows_for
@@ -151,7 +151,8 @@ class ViewTests(unittest.TestCase):
         ground = _Ground(self.encoded)
         home = int(ground.cells(refs[None, :2])[0])
         self.assertEqual(static[:, -2].min(), 0)  # zero at the own start's cell
-        self.assertAlmostEqual(static[0, -2], ground.between([0], [home])[0])
+        # The map planes' distances are on their own, smaller scale; an entity's are not.
+        self.assertAlmostEqual(static[0, -2]*MAP_DISTANCE_SCALE, ground.between([0], [home])[0])
         np.testing.assert_array_equal(static[:, [0, 1, 2, 5, 6]], self.encoded['map_static'][:, [0, 1, 2, 5, 6]])
         planes = map_planes(self.encoded, MAP_POOL, self.policy.config)
         self.assertEqual(planes.shape[0], MAP_CHANNELS+RELATIVE_MAP_CHANNELS)
@@ -166,9 +167,9 @@ class ViewTests(unittest.TestCase):
         other = next(i for i, entity in enumerate(e['entities']) if entity['own'] and entity['type'] != 'ChinaVehicleDozer')
         count = len(e['entities'])
         e['task_numeric'][:count, TASKS.index('idle')] = 0
-        np.testing.assert_array_equal(idle_builder_plane(config, e, 16), GROUND_FAR)
+        np.testing.assert_array_equal(idle_builder_plane(config, e, 16), GROUND_FAR/MAP_DISTANCE_SCALE)
         e['task_numeric'][other, TASKS.index('idle')] = 1  # an idle own object that builds nothing
-        np.testing.assert_array_equal(idle_builder_plane(config, e, 16), GROUND_FAR)
+        np.testing.assert_array_equal(idle_builder_plane(config, e, 16), GROUND_FAR/MAP_DISTANCE_SCALE)
         e['task_numeric'][dozer, TASKS.index('idle')] = 1
         plane = idle_builder_plane(config, e, 16)
         x, y = np.clip((e['numeric'][dozer, :2]*16).astype(int), 0, 15)
@@ -212,7 +213,7 @@ class ViewTests(unittest.TestCase):
         ground = _Ground(e)
         plane = ground.plane(0)
         # Canonical cell c is native 255-c when rotated.
-        np.testing.assert_allclose(plane*RELATIVE_SCALE/2, 255-np.arange(256))
+        np.testing.assert_allclose(plane*MAP_DISTANCE_SCALE*RELATIVE_SCALE/2, 255-np.arange(256))
 
     def test_rows_without_references_are_refused(self):
         plain = {k: v for k, v in self.encoded.items() if k != 'references'}

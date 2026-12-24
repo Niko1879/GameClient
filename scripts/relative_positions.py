@@ -22,7 +22,8 @@ What changes for the model, as relative_view replaces them:
   and known flag, and each cell's ground distance to the own and the enemy start. Then (dynamic) the ground distance
   to the nearest idle own builder (where a dozer could build soon, user 20 Dec).
 - entity attention: each pair's ground and straight-line distance buckets, a learned per-head bias (pair_buckets).
-Offsets and distances are world units / RELATIVE_SCALE, the same scale on every map; no ground path is GROUND_FAR.
+Offsets and distances are world units / RELATIVE_SCALE, the same scale on every map; no ground path is GROUND_FAR. The map
+planes' ground distances are divided by MAP_DISTANCE_SCALE as well.
 """
 from __future__ import annotations
 
@@ -33,6 +34,10 @@ import ground_distance
 # 1000, not 4000 (user, 21 Dec 2026): 100 units reads .1, so near things separate; a map's far side reads ~4.
 RELATIVE_SCALE = 1000.
 GROUND_FAR = 8.  # 8,000 units: beyond any ordinary path
+# The ground-distance map planes alone are divided by this too (user, 24 Dec 2026). The map encoder sums its planes in one
+# layer without normalisation, the others hold about 1 or less, and at the entities' scale these three made 91% of that
+# layer in a new model (38% now). v16's training moved its plane weights by only 0.4-3.6x: not enough to undo it.
+MAP_DISTANCE_SCALE = 4.
 # Own start x, y; enemy start x, y; enemy start known.
 REFERENCES = 5
 # Appended static map channels: enemy start dx, dy, known; ground distance to the own start, to the enemy start.
@@ -115,9 +120,9 @@ class _Ground:
         return self.scale(self.table[self.native(a), self.native(b)])
 
     def plane(self, source):
-        """Every canonical cell's distance from one canonical cell, in canonical cell order."""
+        """Every canonical cell's distance from one canonical cell, in canonical cell order: a map plane's values."""
         row = np.asarray(self.table[int(self.native([source])[0])])
-        return self.scale(row[::-1] if self.rotated else row)
+        return self.scale(row[::-1] if self.rotated else row)/MAP_DISTANCE_SCALE
 
 
 def _entity_cells(encoded, count, side):
@@ -243,11 +248,11 @@ def builder_types(config):
 
 def idle_builder_plane(config, encoded, side):
     """(side*side,): ground distance from each cell of the coarse grid to the nearest idle own builder, whether or not
-    it can afford a building now (user, 21 Dec 2026: the plane went blank while saving up); GROUND_FAR everywhere
-    without one."""
+    it can afford a building now (user, 21 Dec 2026: the plane went blank while saving up); no path's value
+    everywhere without one."""
     from unit_tasks import TASKS
     count = _count(encoded)
-    plane = np.full(side*side, GROUND_FAR)
+    plane = np.full(side*side, GROUND_FAR/MAP_DISTANCE_SCALE)
     if not count:
         return plane
     builders = np.asarray(encoded['own'], dtype=bool)[:count] & builder_types(config)[np.asarray(encoded['types'])[:count]]
