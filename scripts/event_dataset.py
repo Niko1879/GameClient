@@ -21,7 +21,7 @@ import numpy as np
 import order_cleaning
 from event_store import SCHEMA
 from generals_policy import (ARCHITECTURE, HEALTH_COLUMN, OWN_COLUMN, UNDER_ATTACK_COLUMN, UNDER_ATTACK_TICKS, UNRATED,
-                             apm_inputs, paced_network, rating_inputs)
+                             apm_inputs, drop_unbuyable, paced_network, rating_inputs, unbuyable_sciences)
 from prepared_io import COMMON_FIELDS, _digest, _dtype, _json_bytes
 from tensor_replay_store import ARRAY_FIELDS, LIST_FIELDS, MASK_FIELDS, VERSION, decode_columns
 
@@ -316,6 +316,7 @@ class EventDataset:
                 or self.document.get('complete') is False):
             raise ValueError('Unsupported event dataset')
         self.config = self.document['config']
+        self.unbuyable = unbuyable_sciences(self.config)
         if self.config.get('architecture') != ARCHITECTURE:
             raise ValueError('Not an event policy dataset')
         # No-op rows kept per second of game time (subset_manifest --snapshot-rate), at most the stored rate.
@@ -424,6 +425,8 @@ class EventDataset:
             raise ValueError('Event column row count mismatch')
         rows = chunk_rows(columns, metadata, common, self.key)
         repair_under_attack(rows)
+        for row in rows:
+            drop_unbuyable(row['encoded'], self.unbuyable)
         end_frame = max((row['frame'] for row in rows), default=None)  # the chunk's span, before no-op thinning
         kept = self.kept_rows(reference)
         if kept is not None:

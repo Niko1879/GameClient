@@ -1,8 +1,11 @@
 """Ordering, error propagation and bounded shutdown of the CPU readers."""
 from pathlib import Path
+from queue import Queue
 import tempfile
-from threading import Event
+from threading import Event, Thread
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -95,7 +98,6 @@ class PreparedReaderTests(unittest.TestCase):
 
     def test_shared_memory_slots_round_trip_exact_independent_arrays(self):
         from multiprocessing import shared_memory
-        from queue import Queue
         from event_training_batches import _Slots, _pack, _unpack
         update = prepare_update(self.spec, next(iter(self.dataset.batches('train', seed=3, epoch=0, batch_size=3)))[0], 4000)
         arrays = []
@@ -150,6 +152,36 @@ class PreparedReaderTests(unittest.TestCase):
             with self.subTest(processes=processes), PreparedReader(dataset, self.spec, 4000, 1, processes) as reader:
                 assert_same(self, list(reader.stream('train', **settings)), inline)
                 assert_same(self, list(reader.stream('train', **settings, cursor=resume)), inline[middle+1:])
+        # Parts that don't divide evenly between the readers.
+        settings = dict(seed=3, epoch=1, lanes=3, steps=2, part_lanes=1)
+        inline = list(prepared(dataset, 'train', spec=self.spec, pair_budget=4000, **settings))
+        self.assertGreater(len(inline), 2)
+        with PreparedReader(dataset, self.spec, 4000, 1, 2) as reader:
+            assert_same(self, list(reader.stream('train', **settings)), inline)
+        self.check_a_reader_keeps_its_lanes(dataset, settings, len(inline))
+
+    def check_a_reader_keeps_its_lanes(self, dataset, settings, updates):
+        """Its cache holds the chunks its lanes are reading, so another reader would decode them again."""
+        import event_training_batches as batches
+        options = dict(float_dtype=self.spec.float_dtype, device_type=self.spec.device_type)
+        for worker, share in ((0, (0, 2)), (1, (1,))):
+            seen, requests, results, free = [], Queue(), Queue(), Queue()
+            requests.put((1, 'train', {'cache_bytes': 1 << 20, **settings}))
+            requests.put(None)
+
+            def part(spec, dataset, split, item, *unused):
+                seen.append(item[:2])
+                return {'number': np.arange(3)}
+            with patch.object(batches, 'prepare_part', part):
+                thread = Thread(target=batches._serve, args=(
+                    str(dataset.path), dataset.digest, options, 4000, requests, results, free, 1, SimpleNamespace(value=1),
+                    worker, 2))
+                thread.start()
+                while (item := results.get(timeout=30))[1] == 'item':
+                    free.put(item[2][1])
+                thread.join()
+            self.assertEqual(item[1], 'end', item[2])
+            self.assertEqual(seen, [(update, part) for update in range(updates) for part in share])
 
     def test_reader_failure_reaches_consumer(self):
         with self.dataset.shard_path(self.dataset.entries[0]).open('ab') as stream:

@@ -61,40 +61,46 @@ cd code && TEST_TORCH_DEVICE=cuda CUBLAS_WORKSPACE_CONFIG=:4096:8 ../.venv/bin/p
 """
 
 TRAIN = """#!/usr/bin/env bash
-# AlphaGenerals with SCC's supervised recipe (notes/plan.md Â§3), with cloud resource limits.
+# AlphaGenerals with SCC's supervised recipe (notes/plan.md §3), with cloud resource limits.
 # Extra arguments are appended, e.g. --resume run/latest.npz, or for the winners' fine-tune
 # --init <stage-2 best.npz> with LR=0.00001 LR_SCHEDULE=constant on its own bundle.
-# Resume needs identical settings: keep PRECISION, COMPILE, READERS, WORLD, LANES, UNROLL, PART_LANES,
-# CACHE_MIB and the learning-rate variables unchanged.
+# Resume needs identical settings: keep PRECISION, COMPILE, WORLD, LANES, UNROLL, PART_LANES and the learning-rate
+# variables unchanged. READERS and CACHE_MIB only change the speed, so another machine may choose its own.
 set -euo pipefail
 cd "$(dirname "$0")"
 GPU_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1)
 WORLD=${WORLD:-1}  # One GPU (user decision, 9 Nov); WORLD=N for data-parallel ranks (lanes split between them).
-# An update is LANES episodes x UNROLL consecutive decisions (truncated BPTT, LSTM state carried):
-# 240 x 64 = 15,360, SCC's final batch (plan Â§3).
-LANES=${LANES:-240}
-UNROLL=${UNROLL:-64}
-PART_LANES=${PART_LANES:-16}  # Reader preparation unit: 1,024 decisions, so a 512-row chunk cap fills two chunks.
-CACHE_MIB=${CACHE_MIB:-256}  # Decoded chunks each reader keeps while its lanes read their episodes.
+# An update is LANES episodes x UNROLL consecutive decisions: 960 x 16 = 15,360, SCC's final batch (plan §3). The
+# network has no memory, so the decisions need not follow each other: until 24 Dec 2026 it was 240 x 64, for an LSTM, a
+# quarter of the games and four times as many near-identical neighbours. (A recurrent network needs the long unroll.)
+LANES=${LANES:-960}
+UNROLL=${UNROLL:-16}
+# Reader preparation unit: 960 decisions, so a 512-row chunk cap fills two chunks. 16 parts an update share evenly
+# between 1, 2, 4 or 8 readers; a lane always has the same reader.
+PART_LANES=${PART_LANES:-60}
 # Reader processes per rank: each rank's main thread needs a core of its own.
 PER_RANK=$(( ($(nproc) - WORLD) / WORLD ))
 # Inductor otherwise forks one ~0.5 GB compile worker per CPU thread (12 GB on a
 # 24-thread host), which with the readers overran a 31 GB container (11 Nov).
 export TORCHINDUCTOR_COMPILE_THREADS=1
-# What a reader takes (measured 24 Dec 2026): ~0.8 GB of dataset index for 165,000 games, ~0.4 GB of its own plus its
-# chunk cache, and shared memory for four prepared parts (~160 MB each on average, the largest set the size). The main
-# process takes ~8 GB plus the updates in host memory. Readers are capped by cores, by memory and by /dev/shm.
+# What a reader takes (measured 24 Dec 2026): ~0.8 GB of dataset index for 165,000 games, ~0.4 GB of its own and shared
+# memory for four prepared parts (~160 MB each on average, the largest set the size). The lanes' chunk caches take ~4 MB
+# a lane between them, however many readers share them, and the main process ~8 GB plus the updates in host memory.
+# Readers are capped by cores, by memory and by /dev/shm.
 SHM_PER_READER=1200
 MEM_LIMIT=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
 [ "$MEM_LIMIT" = max ] && MEM_LIMIT=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) * 1024 ))
 SHM_MB=$(df -m /dev/shm | awk 'NR==2 {print $4}')
-MEM_READERS=$(( (MEM_LIMIT / 1048576 - 16384) / (1792 + CACHE_MIB + SHM_PER_READER) / WORLD ))
+MEM_READERS=$(( (MEM_LIMIT / 1048576 - 16384 - LANES * 4) / (1792 + SHM_PER_READER) / WORLD ))
 SHM_READERS=$(( SHM_MB / SHM_PER_READER / WORLD ))
 MOST=8
 for CAP in "$PER_RANK" "$MEM_READERS" "$SHM_READERS"; do
   if [ "$CAP" -lt "$MOST" ]; then MOST=$CAP; fi
 done
 READERS=${READERS:-$(( MOST > 1 ? MOST : 1 ))}
+# Decoded chunks a reader keeps while its lanes read their episodes, counted at twice their real memory. With 8.5 MiB a
+# lane each chunk is decoded once; with less, again for every update that reads it.
+CACHE_MIB=${CACHE_MIB:-$(( (LANES * 17 / 2 + READERS * WORLD - 1) / (READERS * WORLD) ))}
 PRECISION=${PRECISION:-bf16}
 COMPILE=${COMPILE:-0}  # --compile crashed against checkpointing and, with empty groups padded, compiled for 7+ minutes (22 Nov).
 # Validation rounds per epoch; PATIENCE counts rounds. One round scores the 500 validation

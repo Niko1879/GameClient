@@ -565,7 +565,7 @@ class EventLearner:
             self.optimizer.zero_grad(set_to_none=True)
         memory_free = model.memory_free
         parts = prepared['microbatches']
-        decisions, losses_by_part, heads_by_part, counts_by_part = [], [], [], []
+        decisions, losses_by_part, heads_by_part, counts_by_part, factors_by_part = [], [], [], [], []
         position_errors, wait_sums = [], []  # Validation only.
         norm = None
         with torch.set_grad_enabled(train):
@@ -675,6 +675,7 @@ class EventLearner:
                 losses_by_part.append(losses.detach())
                 heads_by_part.append({name: value.detach() for name, value in by_head.items()})
                 counts_by_part.append(counts)
+                factors_by_part.append(factors)
             if train:
                 if parts and not memory_free:
                     core.backward(torch.zeros_like(core).index_put_((lane_index, step_index), torch.cat(pieces)))
@@ -711,6 +712,7 @@ class EventLearner:
             start += len(rows)
             totals['microbatches'] += 1
             totals['entity_pair_work'] += len(rows)*part['entity_count']**2
+        self._count_heads(totals, heads_by_part, factors_by_part, counts_by_part)
         if wait_sums:
             totals['expected_defers'] += float(torch.stack(wait_sums).sum())
         if train and kl_sums:  # One transfer: KL summed over the game rows, and their count.
@@ -759,6 +761,17 @@ class EventLearner:
                                   'terms': terms, 'target': _plain(source['target']), 'after_update': bool(train)})
             totals['outliers'] += 1
             totals['outlier_loss_sum'] += float(row_losses[row])
+
+    def _count_heads(self, totals, heads, factors, counts):
+        """Each head's part of loss_sum, and the rows that train it (head:<name>:loss_sum, :rows). One transfer."""
+        torch, sums = self.torch, {}
+        for name in dict.fromkeys(name for part in heads for name in part):
+            sums[name] = -sum((part[name].float()*(1. if name == 'decision' else factor[name])).sum()
+                              for part, factor in zip(heads, factors) if name in part)
+            totals['head:'+name+':rows'] += sum(int(np.count_nonzero(part[name])) for part in counts if name in part)
+        if sums:
+            for name, value in zip(sums, torch.stack(list(sums.values())).cpu().tolist()):
+                totals['head:'+name+':loss_sum'] += value
 
     def _kl_breakdown(self, totals, kl_rows_by_part):
         """Diagnostic: the game rows' anchor penalty by command kind and minute band (kl_kind:<kind>:sum/rows,
@@ -951,12 +964,17 @@ def summarize(counts):
                          'mean_nll': counts['general:'+name+':loss_sum']/max(1, counts['general:'+name+':decisions']),
                          'decision_accuracy': counts['general:'+name+':correct']/max(1, counts['general:'+name+':decisions'])}
                   for name in generals}
+    # Where the loss is: per_decision adds up to mean_nll, mean_nll is over the rows that train the head.
+    heads = sorted({key.split(':')[1] for key in counts if key.startswith('head:')})
+    by_head = {name: {'rows': counts['head:'+name+':rows'],
+                      'mean_nll': counts['head:'+name+':loss_sum']/max(1, counts['head:'+name+':rows']),
+                      'per_decision': counts['head:'+name+':loss_sum']/max(1, counts['decisions'])} for name in heads}
     positions = {}
     if any(key.startswith('position:') for key in counts):
         positions = {'position_error': {'by_kind': position_summary(counts, 'position'),
                                         'movement_by_order_length': position_summary(counts, 'position_length')}}
-    return {**{k: v for k, v in counts.items() if not k.startswith(('minute:', 'rating:', 'general:', 'position:', 'position_length:'))},
-            'by_minute': by_minute, 'by_rating': by_rating, 'by_general': by_general, **positions,
+    return {**{k: v for k, v in counts.items() if not k.startswith(('minute:', 'rating:', 'general:', 'head:', 'position:', 'position_length:'))},
+            'by_minute': by_minute, 'by_rating': by_rating, 'by_general': by_general, 'by_head': by_head, **positions,
             'mean_nll': counts['loss_sum']/max(1, counts['decisions']),
             'decision_accuracy': counts['correct']/max(1, counts['decisions']),
             # Validation: the model's expected wait share next to the humans' (calibration of acting vs waiting).
@@ -1088,6 +1106,16 @@ def rank_lanes(arrays, part_lanes, rank, world):
 def updates_per_epoch(dataset,seed,lanes,steps,epoch=0):
     """Training updates in an epoch: the lane schedule's length (index only, no decoding)."""
     return sum(1 for _ in dataset.lane_schedule('train',seed=seed,epoch=epoch,lanes=lanes,steps=steps))
+
+
+# Settings that only change a run's speed. The rest must be the same to resume; these may follow the machine, so that a
+# run whose rented host dies can go on with another number of cores.
+SPEED_SETTINGS = ('cache_bytes', 'prefetch_batches', 'reader_processes')
+
+
+def computed(settings):
+    """The settings that decide what a run computes."""
+    return {name: value for name, value in settings.items() if name not in SPEED_SETTINGS}
 
 
 def write_checkpoint(path, document, weights, first, second, extra=None):
@@ -1228,7 +1256,7 @@ def train(args, ranks=None):
     if args.resume:
         reference, optimizer, document = NeuralPolicy.load(args.resume)
         previous = document['metadata']
-        if previous['event_dataset_sha256'] != dataset.digest or previous['event_settings'] != settings:
+        if previous['event_dataset_sha256'] != dataset.digest or computed(previous['event_settings']) != computed(settings):
             raise ValueError('Resume requires identical data, sampler, optimizer and runtime settings')
         epoch = previous['event_cursor']['epoch']
         cursor = previous['event_cursor']['position']
@@ -1276,6 +1304,7 @@ def train(args, ranks=None):
     names = ('train_events.py', 'event_resources.py', 'event_training_batches.py', 'event_policy.py',
              'event_schedule.py', 'build_placement.py', 'unit_tasks.py', 'event_store.py', 'event_dataset.py', 'replay_events.py',
              'generals_policy.py', 'torch_policy_v3.py', 'torch_training_inputs.py', 'generals_identity.py',
+             'network_alphastar.py', 'relative_positions.py', 'ground_distance.py', 'construction_bearings.py', 'order_cleaning.py',
              'nn_numpy.py', 'training_legality.py', 'training_preparation.py', 'tensor_replay_store.py', 'prepared_io.py',
              'replay_sequences.py', 'replay_actions.py')
     code_hashes = {name: _digest(sources/name) for name in names}

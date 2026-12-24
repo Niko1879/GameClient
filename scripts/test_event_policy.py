@@ -361,7 +361,11 @@ class EventTests(unittest.TestCase):
             self.assertEqual(continued['history'][0]['train'], full['history'][0]['train'])
             partial = train(SimpleNamespace(**{**settings, 'max_updates': 2}, output=str(root/'resumed')))
             self.assertEqual(partial['status'], 'update_limit')
-            resumed = train(SimpleNamespace(**{**settings, 'resume': partial['checkpoint']}, output=str(root/'resumed')))
+            # A setting that only changes the speed may differ, as on another machine; any other may not.
+            with self.assertRaisesRegex(ValueError, 'identical data, sampler'):
+                train(SimpleNamespace(**{**settings, 'unroll': 2, 'resume': partial['checkpoint']}, output=str(root/'resumed')))
+            resumed = train(SimpleNamespace(**{**settings, 'cache_mib': 2, 'resume': partial['checkpoint']},
+                                            output=str(root/'resumed')))
             self.assertEqual(resumed['status'], 'completed')
             self.assertEqual(full['history'][0]['train'], resumed['history'][0]['train'])
             self.assertEqual(full['optimizer_updates'], resumed['optimizer_updates'])

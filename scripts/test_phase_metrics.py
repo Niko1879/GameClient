@@ -74,6 +74,14 @@ class PhaseMetricTests(unittest.TestCase):
             self.assertTrue(0 <= value['mode_within_3'] <= value['mode_within_10'] <= 1)
         self.assertFalse(any(key.startswith(('position:', 'position_length:')) for key in summary))
         self.assertNotIn('position_error', summarize(training))
+        for counts in (validation, training):  # every head's loss, adding up to the whole
+            summary = summarize(counts)
+            heads = summary['by_head']
+            self.assertAlmostEqual(sum(head['per_decision'] for head in heads.values()), summary['mean_nll'], places=4)
+            self.assertEqual(heads['decision']['rows'], len(rows))
+            self.assertEqual(heads['cell']['rows'], sum(positions.values()))
+            self.assertAlmostEqual(heads['cell']['mean_nll']*heads['cell']['rows'], heads['cell']['per_decision']*len(rows), places=4)
+            self.assertFalse(any(key.startswith('head:') for key in summary))
 
 
 if __name__ == '__main__':

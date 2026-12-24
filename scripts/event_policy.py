@@ -11,8 +11,8 @@ import numpy as np
 import order_cleaning
 from event_schedule import canonical_frame, native_deadline
 from generals_identity import every_production
-from generals_policy import (ARCHITECTURE, OBSERVATION_VERSION, PLAY_APM, PLAY_RATING, UNRATED, apm_inputs, initial_home,
-                             rating_inputs)
+from generals_policy import (ARCHITECTURE, OBSERVATION_VERSION, PLAY_APM, PLAY_RATING, UNRATED, apm_inputs, drop_unbuyable,
+                             initial_home, rating_inputs, unbuyable_sciences)
 from nn_numpy import no_grad
 from replay_sequences import normalize_demonstration
 
@@ -213,6 +213,7 @@ class EventActor:
             policy.explain = True  # decide adds the top orders to the trace (decision_line)
         # A model trained on cleaned orders (order_cleaning) has its live guard; dozer disarm is opt-in.
         self.cleaning = order_cleaning.enabled(policy.config)
+        self.unbuyable = unbuyable_sciences(policy.config)
         self.dozer_disarm = os.environ.get(DOZER_DISARM_ENV) == '1'
         self.reset()
 
@@ -305,6 +306,7 @@ class EventActor:
             self.home_position = initial_home(observation)
         encoded = self.policy.encoder.encode(observation, terrain, frame, home_position=self.home_position,
             source_ticks_per_second=self.rate)
+        drop_unbuyable(encoded, self.unbuyable)
         encoded['event_rate'] = self.rate
         encoded['enemy_identity'] = self.enemy_identity
         # Only a model trained with the rating input is conditioned: config rating_input (default off), or a

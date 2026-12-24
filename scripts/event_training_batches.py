@@ -236,7 +236,9 @@ def assemble(parts, steps):
 
 def _serve(manifest, digest, spec_options, pair_budget, requests, results, free, slots, active, worker, workers,
            share=None):
-    """Reader process `worker` of `workers`: of a rank's parts it prepares numbers worker, worker+workers, ...
+    """Reader process `worker` of `workers`: of a rank's parts of every update it prepares worker, worker+workers, ...,
+    so a lane always has the same reader, whose cache holds the chunks it is reading. Handed out in turn over the whole
+    stream (until 24 Dec 2026), a part met another reader every update unless the parts divided evenly between them.
 
     One long-lived dataset per process, so shards are verified once per run.
     Parts' arrays go through shared-memory slots, the skeleton through `results`.
@@ -273,8 +275,8 @@ def _serve(manifest, digest, spec_options, pair_budget, requests, results, free,
         while (request := requests.get()) is not None:
             serial, split, settings = request
             cache = settings.pop('cache_bytes')
-            for number, item in enumerate(lane_parts(dataset, split, share=share, **settings)):
-                if number % workers != worker:
+            for item in lane_parts(dataset, split, share=share, **settings):
+                if item[1]//(share or (0, 1))[1] % workers != worker:
                     continue
                 if active.value != serial:
                     break
@@ -301,10 +303,10 @@ def _serve(manifest, digest, spec_options, pair_budget, requests, results, free,
 class PreparedReader:
     """Prepared lane parts from reader processes, assembled into updates in the schedule's order.
 
-    Reader w prepares a rank's parts w, w+processes, ... (lane_parts order), at most `depth`
-    waiting each; the learner takes part k from reader k % processes. One stream is active at
-    a time; abandoning one retires its serial, readers stop at their next part and leftovers
-    are discarded by the following stream.
+    Reader w prepares parts w, w+processes, ... of every update of a rank (lane_parts order), at
+    most `depth` waiting each; the learner takes an update's part k from reader k % processes. One
+    stream is active at a time; abandoning one retires its serial, readers stop at their next part
+    and leftovers are discarded by the following stream.
     """
     def __init__(self, dataset, spec, pair_budget, depth=1, processes=1, share=None):
         if depth < 1 or processes < 1:
@@ -368,13 +370,12 @@ class PreparedReader:
             requests.put((serial, split, dict(settings)))
         rank, world = self.share or (0, 1)
         count = settings['lanes']//settings['part_lanes']//world
-        number, parts = 0, []
+        parts = []
         try:
             while True:
-                kind, value = self._next(number % len(self.readers), serial)
+                kind, value = self._next(len(parts) % len(self.readers), serial)
                 if kind == 'end':
                     return
-                number += 1
                 parts.append(value)
                 if len(parts) == count:
                     yield assemble(parts, settings['steps']), parts[0]['update']+1

@@ -272,21 +272,58 @@ def scalar_input_slices(config):
     return slices
 
 
+# The MOAB is an upgrade the Strategy Center researches: its science costs 0, which the game reads as "not purchasable", on
+# a hidden button. The exporter read the 0 as free until 24 Dec 2026, so every USA player's rows offer it all game long,
+# and live the order did nothing.
+UNBUYABLE_SCIENCES = ('SCIENCE_MOAB',)
+
+
+def unbuyable_sciences(config):
+    """UNBUYABLE_SCIENCES for drop_unbuyable: (science, its 'purchasable' player flag, its flat action) indices."""
+    sciences, actions = config['sciences'], action_vocabulary(config)
+    found = [sciences.index(name) for name in UNBUYABLE_SCIENCES if name in sciences]
+    # Player flags: upgrades, owned sciences, purchasable sciences (Encoder._player_flags).
+    return [(science, len(config['upgrades'])+len(sciences)+science,
+             int(np.flatnonzero((actions == (KINDS.index('science'), science)).all(axis=1))[0])) for science in found]
+
+
+def drop_unbuyable(encoded, unbuyable):
+    """Take the unbuyable sciences out of what a row offers: its list, its player flags and its stored legality masks. In
+    place, for training rows as they are read (their shards hold the exporter's list) and live observations alike."""
+    def clear(arrays, name, index):
+        arrays[name] = np.array(arrays[name])  # The encoder and the decoded chunk keep the original.
+        arrays[name][index] = 0
+    for science, flag, action in unbuyable:
+        if not encoded['purchasable_sciences'][science]:
+            continue
+        clear(encoded, 'purchasable_sciences', science)
+        clear(encoded, 'player_flags', flag)
+        stored = encoded.get('_training_legality')
+        if stored is not None:
+            clear(stored, 'action', action)
+            if not encoded['purchasable_sciences'].any():
+                clear(stored, 'verb', KINDS.index('science'))
+
+
 # Config 'plain_scalars' (user, 21 Dec 2026): cash and the clock on plain scales beside their stored logarithms, which
 # move by only .07 from $1,000 to $2,000. Cash / 1,000 and / 5,000, each capped at 5; minutes capped at 5 (the opening)
-# and minutes / 10 capped at 10.
+# and minutes / 10 capped at 10. Then (24 Dec 2026) the power balance / 5, capped at 4 either way, and whether it is short
+# (base defences off, production slow). It is stored / 100, and people build power on differences of a few units: about 30
+# of 1,000 orders when short, 7-18 with 0-3 to spare, under 1 with more. v16 never rebuilt a lost Power Plant.
 # Model-only, computed from the stored columns; checkpoints without the entry keep their width.
-PLAIN_SCALARS = 4
-CASH_SCALAR, CLOCK_SCALAR = 0, 6
+PLAIN_SCALARS = 6
+CASH_SCALAR, POWER_SCALAR, CLOCK_SCALAR = 0, 1, 6
 
 
 def scalar_inputs(config, encoded):
-    """A row's stored scalars, with the plain cash and clock and the battle plans appended when the config has them."""
+    """A row's stored scalars, with the plain cash, clock and power and the battle plans appended when the config has them."""
     scalars = np.asarray(encoded['scalars'], dtype=float)
     parts = [scalars]
     if config.get('plain_scalars'):
         cash, seconds = np.expm1(scalars[[CASH_SCALAR, CLOCK_SCALAR]]*10)
-        parts.append([min(cash/1000, 5.), min(cash/5000, 5.), min(seconds/60, 5.), min(seconds/600, 10.)])
+        power = scalars[POWER_SCALAR]*100
+        parts.append([min(cash/1000, 5.), min(cash/5000, 5.), min(seconds/60, 5.), min(seconds/600, 10.),
+                      min(max(power/5, -4.), 4.), float(power < 0)])
     if config.get('battle_plans'):
         if 'battle_plans' not in encoded:
             raise ValueError('battle_plans needs rows that store them (re-export)')
