@@ -519,7 +519,7 @@ def convert(job,identity,settings,runtime,profile,catalog,progress,session=None,
         data=verify_prepared(manifest)
         doc=json.loads(manifest.read_text())
         source_guard(identity)
-        for item in data.entries:
+        for item in data.document['entries']:
             register_prepared(db,item,doc,data.shard_path(item),verified=True)
         db.commit()
         # Journaled deletion follows the verified, durably registered shard.

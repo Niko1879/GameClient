@@ -240,7 +240,7 @@ class TorchPolicyV3(nn.Module):
             image = image+effects.to(image.dtype)
         # The same planes as generals_policy.map_planes, built here from compact inputs.
         static = inputs['map_statics'][inputs['map_static_index']].permute(0, 2, 1)
-        visibility = inputs['map_visibility']
+        visibility = inputs['map_visibility'].to(static.dtype)/MAP_POOL**2
         planes = torch.zeros((batch, 5*area), dtype=static.dtype, device=self.device).scatter_add(
             1, inputs['map_channels']*area+pixels, real.to(static.dtype))
         planes = (planes[:, :4*area].reshape(batch, 4, area)+1).log()/4

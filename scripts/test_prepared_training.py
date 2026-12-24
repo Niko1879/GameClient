@@ -292,8 +292,10 @@ class AllFactionSelectionTests(unittest.TestCase):
         import sqlite3
         db=sqlite3.connect(':memory:');self.addCleanup(db.close)
         db.execute('CREATE TABLE prepared_profile (profile_id TEXT,document_sha256 TEXT)')
-        engines=dict(old='old',new='new',other='other');index=dict(source=dict(replay_sha256='r',original_replay='x'),episodes=[])
-        documents={'entry':dict(index=index)}
+        engines=dict(old='old',new='new',other='other')
+        index=dict(source=dict(replay_sha256='r',original_replay='x'),legality_key='k',shared={},episodes=[])
+        from prepared_io import _json_bytes
+        documents={'entry':dict(index=index,index_sha256=hashlib.sha256(_json_bytes(index)).hexdigest())}
         for name,engine in engines.items():
             db.execute('INSERT INTO prepared_profile VALUES(?,?)',(name,name))
             documents[name]=dict(deployment=dict(engine_sha256=engine,ticks_per_second=60),capability_catalog_sha256='c')
@@ -309,7 +311,7 @@ class AllFactionSelectionTests(unittest.TestCase):
 
     def test_one_base_faction_keeps_only_its_players(self):
         def entry(key,split,*factions):
-            return dict(match_key=key,split=split,index=dict(episodes=[dict(player=2+i,faction=f) for i,f in enumerate(factions)]))
+            return dict(match_key=key,split=split,episodes=[dict(player=2+i,faction=f) for i,f in enumerate(factions)])
         doc=dict(entries=[entry('a','train','FactionChina','FactionGLA'),entry('b','train','FactionAmerica'),
                           entry('c','validation','FactionChinaTankGeneral','FactionChinaNukeGeneral')])
         report=runner.keep_base(doc,'China')

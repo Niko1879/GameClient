@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import time
@@ -80,13 +81,20 @@ PER_RANK=$(( ($(nproc) - WORLD) / WORLD ))
 # Inductor otherwise forks one ~0.5 GB compile worker per CPU thread (12 GB on a
 # 24-thread host), which with the readers overran a 31 GB container (11 Nov).
 export TORCHINDUCTOR_COMPILE_THREADS=1
-# Each reader loads its own copy of the dataset index (~3.3 GB for 112.7k matches) plus its chunk
-# cache, and the main process ~8 GB plus one update in host memory: cap readers by the memory limit.
+# What a reader takes (measured 24 Dec 2026): ~0.8 GB of dataset index for 165,000 games, ~0.4 GB of its own plus its
+# chunk cache, and shared memory for four prepared parts (~160 MB each on average, the largest set the size). The main
+# process takes ~8 GB plus the updates in host memory. Readers are capped by cores, by memory and by /dev/shm.
+SHM_PER_READER=1200
 MEM_LIMIT=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
 [ "$MEM_LIMIT" = max ] && MEM_LIMIT=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) * 1024 ))
-MEM_READERS=$(( (MEM_LIMIT / 1048576 - 16384) / (3584 + CACHE_MIB) / WORLD ))
-CPU_READERS=$(( PER_RANK >= 8 ? 8 : (PER_RANK > 1 ? PER_RANK : 1) ))
-READERS=${READERS:-$(( MEM_READERS < CPU_READERS ? (MEM_READERS > 1 ? MEM_READERS : 1) : CPU_READERS ))}
+SHM_MB=$(df -m /dev/shm | awk 'NR==2 {print $4}')
+MEM_READERS=$(( (MEM_LIMIT / 1048576 - 16384) / (1792 + CACHE_MIB + SHM_PER_READER) / WORLD ))
+SHM_READERS=$(( SHM_MB / SHM_PER_READER / WORLD ))
+MOST=8
+for CAP in "$PER_RANK" "$MEM_READERS" "$SHM_READERS"; do
+  if [ "$CAP" -lt "$MOST" ]; then MOST=$CAP; fi
+done
+READERS=${READERS:-$(( MOST > 1 ? MOST : 1 ))}
 PRECISION=${PRECISION:-bf16}
 COMPILE=${COMPILE:-0}  # --compile crashed against checkpointing and, with empty groups padded, compiled for 7+ minutes (22 Nov).
 # Validation rounds per epoch; PATIENCE counts rounds. One round scores the 500 validation
@@ -98,11 +106,12 @@ WARMUP=${WARMUP:-500}
 LR=${LR:-0.001}
 LR_SCHEDULE=${LR_SCHEDULE:-cosine}  # Cosine to 0 over EPOCHS; PATIENCE must be 0 (user, 22 Nov).
 LR_STEP_DECISIONS=${LR_STEP_DECISIONS:-154000000}
-EPOCHS=${EPOCHS:-8}  # The cap on pool epochs (plan Â§3).
-# Readers hand parts over in shared memory (~4 slots of >= 16 MiB each).
-SHM_MB=$(df -m /dev/shm | awk 'NR==2 {print $4}')
-if [ "$SHM_MB" -lt $(( READERS * WORLD * 400 )) ]; then
-  echo "/dev/shm has $SHM_MB MB free; $(( READERS * WORLD )) readers need ~$(( READERS * WORLD * 400 )) MB: raise the container's --shm-size" >&2
+# Passes over the training games, which set the cosine's length: no default (24 Dec 2026: one pass over every faction's
+# games is ~90M decisions, four of v16's; the old default of 8 would have run for days).
+EPOCHS=${EPOCHS:?set it to the number of passes over the data, e.g. EPOCHS=1 bash train.sh}
+# Running out of shared memory kills a reader hours into the run.
+if [ "$SHM_MB" -lt $(( READERS * WORLD * SHM_PER_READER )) ]; then
+  echo "/dev/shm has $SHM_MB MB free; $(( READERS * WORLD )) readers need ~$(( READERS * WORLD * SHM_PER_READER )) MB: raise the container's --shm-size" >&2
   exit 1
 fi
 # Rating input ON (user, 15/17 Nov 2026: it helped the top-20% run). It is no config key (that would change
@@ -115,7 +124,7 @@ if [ "$COMPILE" = 1 ]; then EXTRA+=(--compile); fi
 if [ "$LR_SCHEDULE" = step ]; then EXTRA+=(--lr-step-decisions "$LR_STEP_DECISIONS"); fi
 DATASET=${DATASET:-data/dataset.json}  # Or a thinned manifest next to it, e.g. data/dataset-r25.json.
 if ! .venv/bin/python -B code/order_cleaning.py annotated "$DATASET"; then
-  .venv/bin/python -B code/order_cleaning.py annotate "$DATASET" --workers "$(nproc)"
+  .venv/bin/python -B code/order_cleaning.py annotate "$DATASET" --workers "$(( $(nproc) < 48 ? $(nproc) : 48 ))"
 fi
 exec .venv/bin/python -B code/train_events.py train --dataset "$DATASET" --output run \\
   --device cuda --epochs "$EPOCHS" --early-stopping-patience "$PATIENCE" --validations-per-epoch "$VALIDATIONS" \\
@@ -213,7 +222,11 @@ def main():
             raise ValueError('Relative positions need the ground-distance tables (export with the current engine)')
         (output/'replay-runtime/ground-distance').mkdir()
         for table in tables:
-            shutil.copy2(table, output/'replay-runtime/ground-distance'/table.name)
+            place = output/'replay-runtime/ground-distance'/table.name
+            try:
+                os.link(table, place)  # ~16 GB in all: no second copy on the workstation.
+            except OSError:
+                shutil.copy2(table, place)
     for name, text in (('setup.sh', SETUP), ('train.sh', TRAIN.replace('TRAIN_SEED', str(args.train_seed)))):
         (output/name).write_text(text, encoding='utf-8', newline='\n')
     summary = {'schema': 1, 'kind': 'generals_cloud_training_bundle', 'created': time.time(),

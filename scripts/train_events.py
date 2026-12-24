@@ -1254,7 +1254,6 @@ def train(args, ranks=None):
         learner.restore_rng(previous)
         learner.restore_scaler(previous)
         learner.restore_lanes(args.resume, args.part_lanes)
-    source_proofs = [entry['index']['source'] for entry in dataset.entries]
     sources = Path(__file__).parent
     names = ('train_events.py', 'event_resources.py', 'event_training_batches.py', 'event_policy.py',
              'event_schedule.py', 'build_placement.py', 'unit_tasks.py', 'event_store.py', 'event_dataset.py', 'replay_events.py',
@@ -1264,8 +1263,9 @@ def train(args, ranks=None):
     code_hashes = {name: _digest(sources/name) for name in names}
     if previous and previous.get('event_code') != code_hashes:
         raise ValueError('Event training implementation changed; start a separately identified run')
+    # The games themselves are named by the dataset's hash: listing each one's source here was 56% of v16's checkpoints.
     metadata = {'event_dataset_sha256': dataset.digest, 'event_settings': settings,
-                'event_code': code_hashes, 'sources': source_proofs,
+                'event_code': code_hashes,
                 # Live play needs the rate after thinning (NeuralPolicy.load).
                 'event_snapshot_rate': dataset.snapshot_rate,
                 'deployment': dataset.document.get('deployment'), 'event_cursor': {}}

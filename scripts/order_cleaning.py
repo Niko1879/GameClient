@@ -24,7 +24,7 @@ where the game state already says what the units are doing:
 
 Config 'order_cleaning': true switches it on (model-only, so no feature key includes it). Lanes need every chunk's
 row count before decoding, so a manifest is annotated once (`python scripts/order_cleaning.py annotate MANIFEST`):
-each entry gets 'cleaned_rows' {chunk member: rows kept} and 'cleaned_drops' {chunk member: [[row, rule]]} (the
+each episode gets 'cleaned_rows' [rows kept per chunk] and 'cleaned_drops' {chunk member: [[row, rule]]} (the
 episode-wide rules), the document 'order_cleaning' = VERSION, and the reader
 checks each chunk against it. APM input stays the human rate: pace learns kept orders relative to it.
 """
@@ -332,29 +332,32 @@ def dozer_disarm(config, encoded, action):
     return {**action, 'kind': 'ability', 'command': DISARM}
 
 
-_DATASET = None
+_ANNOTATING = None
 
 
-def _annotate_entry(arguments):
-    manifest, shards, number = arguments
-    global _DATASET
-    if _DATASET is None or _DATASET[0] != (manifest, shards):  # one load per worker: a manifest's checks are O(entries)
-        from event_dataset import EventDataset
-        dataset = EventDataset(manifest, annotating=True)
-        if shards is not None:  # a manifest kept apart from its shards (e.g. a cloud bundle's data/)
-            dataset.shard_path = lambda entry: Path(shards)/entry['path']
-        _DATASET = (manifest, shards), dataset
-    dataset = _DATASET[1]
-    dataset.shared.clear()  # the decoded map of games already done: not needed again
-    entry, kept, dropped, counts = dataset.entries[number], {}, {}, Counter()
-    for episode in entry['index']['episodes']:
-        descriptors = episode['chunks']
-        chunks = [dataset.read((number, episode['shared'], descriptor), raw=True) for descriptor in descriptors]
+def _start_annotating(path, header):
+    from engine_runtime import disable_power_throttling
+    disable_power_throttling()
+    global _ANNOTATING
+    _ANNOTATING = path, header
+
+
+def _annotate_entry(entry):
+    """(the entry as training uses it, with its annotation; what was cleaned). One game at a time: a worker never holds
+    the manifest (one worker per CPU thread each loading it ran past a rented machine's memory)."""
+    from event_dataset import EventDataset, descriptor_of
+    path, header = _ANNOTATING
+    dataset, counts = EventDataset.of_document(path, {**header, 'entries': [entry]}, annotating=True), Counter()
+    entry = dataset.entries[0]
+    for episode in entry['episodes']:
+        descriptors = [descriptor_of(episode, number) for number in range(len(episode['rows']))]
+        chunks = [dataset.read((0, episode['shared'], descriptor), raw=True) for descriptor in descriptors]
+        episode['cleaned_rows'], episode['cleaned_drops'] = [], {}
         for descriptor, rows, drops in zip(descriptors, chunks, episode_drops(dataset.config, chunks)):
             if drops:
-                dropped[descriptor['member']] = sorted([index, rule] for index, rule in drops.items())
-            kept[descriptor['member']] = len(clean(rows, dataset.config, counts, drops))
-    return number, kept, dropped, counts
+                episode['cleaned_drops'][descriptor['member']] = sorted([index, rule] for index, rule in drops.items())
+            episode['cleaned_rows'].append(len(clean(rows, dataset.config, counts, drops)))
+    return entry, counts
 
 
 def annotate(manifest, workers, shards=None):
@@ -364,16 +367,15 @@ def annotate(manifest, workers, shards=None):
     document = json.loads(path.read_text())
     if not enabled(document['config']):
         raise SystemExit("The manifest's config has no 'order_cleaning': true")
-    jobs = [(str(path), shards, number) for number in range(len(document['entries']))]
-    totals, done = Counter(), 0
-    from engine_runtime import disable_power_throttling
-    with ProcessPoolExecutor(workers, initializer=disable_power_throttling) as pool:
-        for number, kept, dropped, counts in pool.map(_annotate_entry, jobs, chunksize=8):
-            document['entries'][number]['cleaned_rows'] = kept
-            document['entries'][number]['cleaned_drops'] = dropped
-            totals.update(counts); done += 1
-            if done % 1000 == 0:
-                print(f'{done} of {len(jobs)}', flush=True)
+    header, entries, totals = {**document, 'entries': []}, document['entries'], Counter()
+    # Shards may be kept apart from the manifest (a cloud bundle's data/ holds none).
+    beside = (path.resolve().parent if shards is None else Path(shards))/path.name
+    with ProcessPoolExecutor(workers, initializer=_start_annotating, initargs=(beside, header)) as pool:
+        for number, (entry, counts) in enumerate(pool.map(_annotate_entry, entries, chunksize=8)):
+            entries[number] = entry
+            totals.update(counts)
+            if (number+1) % 1000 == 0:
+                print(f'{number+1} of {len(entries)}', flush=True)
     document['order_cleaning'] = VERSION
     document['order_cleaning_counts'] = dict(totals)
     temporary = path.with_suffix('.tmp')

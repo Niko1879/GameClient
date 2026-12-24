@@ -37,7 +37,7 @@ def match_rating(entry):
     The opponent's rating says nothing about the demonstrations, so it is not used.
     """
     ratings = entry.get('ratings', {})
-    values = [ratings[player]['rating'] for player in {str(episode['player']) for episode in entry['index']['episodes']}
+    values = [ratings[player]['rating'] for player in {str(episode['player']) for episode in entry['episodes']}
               if ratings.get(player) is not None and ratings[player]['rating'] is not None]
     return max(values) if values else None
 

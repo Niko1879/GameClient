@@ -156,8 +156,8 @@ class LSTMTests(unittest.TestCase):
             logp, memory = numpy_logp(self.policy, row, memory)
             expected.append(logp)
         model, encoded = self.model, [row['encoded'] for row in self.rows]
-        values, numeric = encode_values(model, encoded)
-        plan = teacher_plan(model, encoded, [row['target'] for row in self.rows], numeric.shape[1])
+        values, count = encode_values(model, encoded)
+        plan = teacher_plan(model, encoded, [row['target'] for row in self.rows], count)
         plan['staged'] = staged = model.stager.stage(plan['values'])
         bundle = model.encode_inputs(model.stager.stage(values), (staged['command_rows'], staged['selected_indices'],
                                                                  staged['selected_lengths']))
@@ -263,8 +263,8 @@ class LaneSamplerTests(unittest.TestCase):
 
     def test_validation_matches_never_appear_in_training(self):
         dataset = self.dataset
-        train = {dataset.entries[chunks[0][0]]['match_key'] for chunks, _ in dataset.episodes('train')}
-        validation = {dataset.entries[chunks[0][0]]['match_key'] for chunks, _ in dataset.episodes('validation')}
+        train = {dataset.entries[source]['match_key'] for (source, _), _ in dataset.episodes('train')}
+        validation = {dataset.entries[source]['match_key'] for (source, _), _ in dataset.episodes('validation')}
         self.assertEqual(validation, {'test:4', 'test:5'})
         self.assertFalse(train & validation)
         for schedule in dataset.lane_schedule('train', seed=2, epoch=0, lanes=2, steps=5):

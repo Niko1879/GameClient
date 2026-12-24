@@ -258,8 +258,8 @@ def keep_base(doc,base):
     from generals_identity import base_players
     names,kept,skipped=set(base_players(base)),[],0
     for entry in doc['entries']:
-        others=[str(ep['player']) for ep in entry['index']['episodes'] if ep['faction'] not in names]
-        if len(others)==len(entry['index']['episodes']):continue
+        others=[str(ep['player']) for ep in entry['episodes'] if ep['faction'] not in names]
+        if len(others)==len(entry['episodes']):continue
         if others:entry['excluded_players']=others;skipped+=len(others)
         kept.append(entry)
     removed=len(doc['entries'])-len(kept);doc['entries']=kept
@@ -313,6 +313,7 @@ def document(db,selected,policy,model,base=None):
     """Dataset document for selected prepared_shard rows (each with its 'split'); primary-key reads only."""
     from replay_catalog import document_bytes
     from enemy_side import match_factions
+    from event_dataset import training_entry
     entries=[];profile_cache={};deployment=None;pinned=digest(ENGINE)
     # Model rating inputs (generals_policy.rating_inputs), joined per match from every source (match_ratings).
     from match_ratings import player_ratings
@@ -337,7 +338,7 @@ def document(db,selected,policy,model,base=None):
         entry['faction_identities']=[list(model.encoder.identity.player_identity(f)) for f in factions] if factions else None
         entry['ratings']=episode_ratings(entry['index']['episodes'],ratings.get(row['match_key'],{}))
         if 'offloaded' in row:entry['offloaded']=row['offloaded']
-        entries.append(entry)
+        entries.append(training_entry(entry))
     from event_policy import training_config
     return dict(schema=1,kind='generals_event_dataset',complete=True,config=training_config(policy,base),deployment=deployment,
         capability_catalog_sha256=next(iter(profile_cache.values()))['capability_catalog_sha256'],entries=entries)

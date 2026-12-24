@@ -12,7 +12,7 @@ def rated(value, estimated=False):
 def entry(key, split, ratings, players=(1,)):
     """`players`: the China players whose episodes the shard holds; `ratings` covers both sides."""
     return {'match_key': key, 'split': split, 'ratings': ratings,
-            'index': {'episodes': [{'player': player} for player in players]}}
+            'episodes': [{'player': player} for player in players]}
 
 
 class SubsetTests(unittest.TestCase):

@@ -235,7 +235,7 @@ def _non_finite(value, where, problems):
 
 def check_shard(job):
     from enemy_side import match_factions
-    from event_dataset import EventDataset
+    from event_dataset import EventDataset, training_entry
     from event_store import SCHEMA
     from training_preparation import prepare_update
 
@@ -280,6 +280,10 @@ def check_shard(job):
                 problems.append(f'zip: members differ from index (missing {missing[:3]}, extra {extra[:3]})')
             if hashlib.sha256(archive.read('index.json')).hexdigest() != entry['index_sha256']:
                 problems.append('zip: index.json does not match the registered index proof')
+            for item in (*index['shared'].values(), *(chunk for episode in index['episodes'] for chunk in episode['chunks'])):
+                raw = archive.read(item['member'])
+                if len(raw) != item['bytes'] or hashlib.sha256(raw).hexdigest() != item['sha256']:
+                    problems.append(f"zip: {item['member']} does not match the index")
     except Exception as error:  # noqa: BLE001
         problems.append(f'structure: {type(error).__name__}: {error}')
     if problems:
@@ -289,13 +293,14 @@ def check_shard(job):
     dataset = object.__new__(EventDataset)
     dataset.path = DATA/'.shard-validation.json'
     # Every attribute read() uses (EventDataset.__init__): raw rows, no order cleaning, no-op rows kept.
-    dataset.entries, dataset.key, dataset.verified, dataset.shared = [entry], _KEY, {}, OrderedDict()
+    dataset.entries, dataset.key, dataset.verified, dataset.shared = [], _KEY, {}, OrderedDict()
     dataset.config, dataset.noop_share = {}, 1.0
     dataset.cleaning, dataset.annotating, dataset.cleaning_counts = False, False, Counter()
     try:
         factions = match_factions(index['source']['original_replay'])
         entry['faction_identities'] = ([list(_SPEC.reference.encoder.identity.player_identity(f)) for f in factions]
                                        if factions else None)
+        dataset.entries = [training_entry(entry)]
     except Exception as error:  # noqa: BLE001
         problems.append(f'enemy identity: {type(error).__name__}: {error}')
         return result()

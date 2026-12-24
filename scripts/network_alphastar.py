@@ -230,7 +230,7 @@ class AlphaStarTorchPolicy(TorchPolicyV3):
             1, pixels[:, :, None].expand(-1, -1, values.shape[-1]), values)
         image = image.reshape(batch, side, side, -1).permute(0, 3, 1, 2)
         static = inputs['map_statics'][inputs['map_static_index']].permute(0, 2, 1)
-        visibility = inputs['map_visibility']
+        visibility = inputs['map_visibility'].to(static.dtype)/MAP_POOL**2
         planes = torch.zeros((batch, 5*area), dtype=static.dtype, device=self.device).scatter_add(
             1, inputs['map_channels']*area+pixels, real.to(static.dtype))
         planes = (planes[:, :4*area].reshape(batch, 4, area)+1).log()/4

@@ -1,4 +1,7 @@
 """The training reader's row builder equals tensor_replay_store.TensorRows exactly."""
+import copy
+import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -6,8 +9,11 @@ import zipfile
 
 import numpy as np
 
-from event_dataset import RETAIL_TICKS, chunk_rows, repair_under_attack
+import order_cleaning
+from event_dataset import (EventDataset, RETAIL_TICKS, chunk_rows, descriptor_of, repair_under_attack, shared_member,
+                           training_entry)
 from generals_policy import ENTITY_FEATURES, HEALTH_COLUMN, OWN_COLUMN, UNDER_ATTACK_COLUMN
+from prepared_io import _json_bytes
 from tensor_replay_store import TensorRows, decode_columns
 
 
@@ -36,14 +42,11 @@ def compare_dataset(test, dataset):
     compared = 0
     for entry in dataset.entries:
         with zipfile.ZipFile(dataset.shard_path(entry)) as archive:
-            shared = {}
-            for name, item in entry['index']['shared'].items():
-                columns, meta = decode_columns(archive.read(item['member']))
-                shared[name] = {**{key: column.at(0) for key, column in columns.items()}, **meta[0]}
-            for episode in entry['index']['episodes']:
-                for descriptor in episode['chunks']:
-                    columns, metadata = decode_columns(archive.read(descriptor['member']))
-                    common = shared[episode['shared']]
+            for episode in entry['episodes']:
+                columns, meta = decode_columns(archive.read(shared_member(episode)))
+                common = {**{key: column.at(0) for key, column in columns.items()}, **meta[0]}
+                for number in range(len(episode['rows'])):
+                    columns, metadata = decode_columns(archive.read(descriptor_of(episode, number)['member']))
                     expected = list(TensorRows(columns, metadata, common, dataset.key))
                     assert_identical(test, chunk_rows(columns, metadata, common, dataset.key), expected)
                     compared += len(expected)
@@ -87,6 +90,52 @@ class ChunkRowTests(unittest.TestCase):
             # The dataset reader returns the same rows as well.
             rows = [row for split in ('train', 'validation') for ref in dataset.chunks(split) for row in dataset.read(ref)]
             self.assertTrue(rows)
+
+
+class TrainingEntryTests(unittest.TestCase):
+    """A training manifest holds rows per chunk instead of each shard's full index."""
+    def setUp(self):
+        from test_event_policy import EventTests
+        fixture = EventTests('setUp'); fixture.setUp()
+        temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
+        self.path = Path(temporary.name)/'dataset.json'
+        self.full = fixture.shard_dataset(self.path.parent, validation=True)
+        self.document = json.loads(self.path.read_text())
+
+    def rows(self, dataset):
+        return [dataset.episode_rows(split, number, 0, count) for split in ('train', 'validation')
+                for number, (_, count) in enumerate(dataset.episodes(split))]
+
+    def test_the_reduced_manifest_reads_the_same_rows(self):
+        reduced = {**self.document, 'entries': [training_entry(entry) for entry in self.document['entries']]}
+        self.assertTrue(all('index' not in entry and entry['episodes'][0]['rows'] for entry in reduced['entries']))
+        self.path.write_text(json.dumps(reduced))
+        dataset = EventDataset(self.path)
+        self.assertEqual(dataset.key, self.full.key)
+        self.assertEqual(sum(map(len, self.rows(dataset))), 22)
+        assert_identical(self, self.rows(dataset), self.rows(self.full))
+
+    def test_an_index_that_is_not_the_shards_is_refused(self):
+        entry = copy.deepcopy(self.document['entries'][0])
+        entry['index']['episodes'][0]['chunks'][0]['rows'] += 1
+        with self.assertRaisesRegex(ValueError, 'index proof'):
+            training_entry(entry)
+        entry['index']['episodes'][0]['chunks'][0]['member'] = 'chunks/0000/000007.bin'
+        entry['index_sha256'] = hashlib.sha256(_json_bytes(entry['index'])).hexdigest()
+        with self.assertRaisesRegex(ValueError, 'not where training looks'):
+            training_entry(entry)
+
+    def test_annotation_counts_what_the_reader_returns(self):
+        self.document['config']['order_cleaning'] = True
+        self.path.write_text(json.dumps(self.document))
+        with self.assertRaisesRegex(ValueError, 'annotated'):
+            EventDataset(self.path).episodes('train')
+        order_cleaning.annotate(self.path, 1)
+        dataset = EventDataset(self.path)
+        self.assertEqual([entry['match_key'] for entry in dataset.entries], ['test:1', 'test:2'])
+        for (episode,), rows in zip((entry['episodes'] for entry in dataset.entries), self.rows(dataset)):
+            self.assertEqual(sum(episode['cleaned_rows']), len(rows))
+            self.assertLess(len(rows), sum(episode['rows']), 'repeated stop orders are dropped')
 
 
 if __name__ == '__main__':
