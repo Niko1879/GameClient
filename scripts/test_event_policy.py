@@ -23,7 +23,7 @@ from nn_numpy import Tensor
 from prepared_io import _write_json
 from replay_events import decisions, encoded_events
 from test_fixtures import RECORDING, fixture, raw_row
-from train_events import EventLearner, train
+from train_events import EventLearner, memorised, train
 
 
 class EventTests(unittest.TestCase):
@@ -397,6 +397,37 @@ class EventTests(unittest.TestCase):
                 self.assertIsNotNone(record['player'])
                 self.assertAlmostEqual(sum(record['terms'].values()), record['nll'], places=4)
                 self.assertIn('kind', record['target'])
+
+    def test_the_probe_scores_training_matches_and_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as temporary, redirect_stdout(io.StringIO()), \
+                patch('train_events.within_budget', return_value=True):
+            root = Path(temporary)
+            data = self.shard_dataset(root/'data', validation=True)
+            settings = dict(dataset=str(data.path), resume=None, device='cpu', epochs=2, max_updates=0,
+                seed=123, lr=3e-4, threads=1, lanes=2, unroll=3, part_lanes=1, pair_budget=2_000_000,
+                cache_mib=1, checkpoint_seconds=600, min_free_ram_mib=4096, max_private_mib=8192)
+            plain = train(SimpleNamespace(**settings, output=str(root/'plain')))
+            probed = train(SimpleNamespace(**settings, probe=True, output=str(root/'probed')))
+            self.assertEqual(len(probed['history']), 2)
+            for before, after in zip(plain['history'], probed['history']):
+                self.assertEqual((before['train'], before['validation']), (after['train'], after['validation']))
+                self.assertNotIn('probe', before)
+                # Both matches of the fixture are the same game: scored alike, they leave nothing memorised.
+                self.assertEqual(after['probe']['decisions'], after['validation']['decisions'])
+                self.assertEqual(after['memorised'], {'all': 0, 'China': 0})
+            one, _, _ = NeuralPolicy.load(plain['checkpoint'])
+            two, _, _ = NeuralPolicy.load(probed['checkpoint'])
+            for name in one.parameters:
+                np.testing.assert_array_equal(one.parameters[name].data, two.parameters[name].data)
+
+    def test_memorised_compares_the_losses_by_base_faction(self):
+        def summary(mean, **generals):
+            return {'mean_nll': mean, 'by_general': {name.replace('_', ' '): {'decisions': n, 'mean_nll': loss}
+                                                     for name, (n, loss) in generals.items()}}
+        held = summary(8.6, China_Tank=(100, 8.), China_vanilla=(300, 9.), GLA_Toxin=(100, 8.))
+        met = summary(8.5, China_Tank=(200, 8.), China_vanilla=(200, 9.), America_Laser=(50, 7.))
+        # China: (100 x 8 + 300 x 9)/400 against (200 x 8 + 200 x 9)/400; the other two have no counterpart.
+        self.assertEqual(memorised(held, met), {'all': .1, 'China': .25})
 
     def test_init_starts_from_checkpoint_weights_with_a_fresh_optimizer(self):
         with tempfile.TemporaryDirectory() as temporary, redirect_stdout(io.StringIO()), \

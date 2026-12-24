@@ -106,8 +106,8 @@ READERS=${READERS:-$(( MOST > 1 ? MOST : 1 ))}
 CACHE_MIB=${CACHE_MIB:-$(( (LANES * 17 / 2 + READERS * WORLD - 1) / (READERS * WORLD) ))}
 PRECISION=${PRECISION:-bf16}
 COMPILE=${COMPILE:-0}  # --compile crashed against checkpointing and, with empty groups padded, compiled for 7+ minutes (22 Nov).
-# Validation rounds per epoch; PATIENCE counts rounds. One round scores the 500 validation
-# matches' whole episodes in order.
+# Validation rounds per epoch; PATIENCE counts rounds. One round scores the 500 validation matches' whole episodes in
+# order, then as many training matches, always the same (--probe): "memorised" in the report is the difference.
 VALIDATIONS=${VALIDATIONS:-4}
 PATIENCE=${PATIENCE:-0}  # 0: early stopping would end a cosine run at its high-LR plateau.
 # How much lower a validation loss must be to count as better. A margin is for early stopping only: best.npz follows it too,
@@ -141,7 +141,7 @@ if ! .venv/bin/python -B code/order_cleaning.py annotated "$DATASET"; then
 fi
 exec .venv/bin/python -B code/train_events.py train --dataset "$DATASET" --output "$RUN" \\
   --device cuda --epochs "$EPOCHS" --early-stopping-patience "$PATIENCE" --validations-per-epoch "$VALIDATIONS" \\
-  --min-delta "$MIN_DELTA" --seed TRAIN_SEED --threads 1 \\
+  --min-delta "$MIN_DELTA" --probe --seed TRAIN_SEED --threads 1 \\
   --world-size "$WORLD" --lanes "$LANES" --unroll "$UNROLL" --part-lanes "$PART_LANES" --cache-mib "$CACHE_MIB" \\
   --pair-budget 16000000 --checkpoint-seconds 600 \\
   --lr "$LR" --lr-warmup-updates "$WARMUP" --lr-schedule "$LR_SCHEDULE" --precision "$PRECISION" "${EXTRA[@]}" \\

@@ -708,7 +708,7 @@ class EventLearner:
         for index, (part, row_losses) in enumerate(zip(parts, np.split(values, np.cumsum([len(p['rows']) for p in parts])))):
             rows = part['rows']
             self._count(totals, rows, guesses[start:start+len(rows)], row_losses)
-            self._outliers(totals, part, row_losses, (heads_by_part[index], counts_by_part[index]), train)
+            self._outliers(totals, part, row_losses, (heads_by_part[index], counts_by_part[index]), train, split)
             start += len(rows)
             totals['microbatches'] += 1
             totals['entity_pair_work'] += len(rows)*part['entity_count']**2
@@ -741,7 +741,7 @@ class EventLearner:
                 totals['skipped_updates'] = 1
         return totals
 
-    def _outliers(self, totals, part, row_losses, heads, train):
+    def _outliers(self, totals, part, row_losses, heads, train, split=None):
         """Record decisions above OUTLIER_NLL with their per-head terms."""
         rows = part['rows']
         extreme = np.flatnonzero(~(row_losses[:len(rows)] <= OUTLIER_NLL))  # NaN counts as extreme
@@ -754,7 +754,7 @@ class EventLearner:
             frame = source.get('frame')
             terms = loss_terms(self.model.config, source['target'], {name: value[slot] for name, value in values.items()},
                                {name: count[row] for name, count in counts.items()})
-            self.outliers.append({'split': 'train' if train else 'validation', 'update': self.step_count,
+            self.outliers.append({'split': 'train' if train else split or 'validation', 'update': self.step_count,
                                   'match_key': source.get('match_key'), 'player': source.get('player'), 'frame': frame,
                                   'minute': None if frame is None else frame/3600,
                                   'rating': source.get('rating'), 'nll': float(row_losses[row]),
@@ -946,6 +946,22 @@ def position_summary(counts, prefix):
                         'mean_mode_pixels': counts[key+'mode_sum']/orders,
                         **{f'mode_within_{radius}': counts[key+f'mode_within_{radius}']/orders for radius in CLICK_RADII}}
     return result
+
+
+def memorised(validation, probe):
+    """How much higher the loss is on validation matches than on the probe's training matches, in all and by base faction.
+
+    The two sets are different games, so the level means little: what has grown since the first pass is memorised."""
+    def loss(summary, base):
+        groups = [group for name, group in summary['by_general'].items() if name.split()[0] == base]
+        decisions = sum(group['decisions'] for group in groups)
+        return sum(group['mean_nll']*group['decisions'] for group in groups)/decisions if decisions else None
+    result = {'all': validation['mean_nll']-probe['mean_nll']}
+    for base in sorted({name.split()[0] for name in (*validation['by_general'], *probe['by_general'])}):
+        held, met = loss(validation, base), loss(probe, base)
+        if held is not None and met is not None:
+            result[base] = held-met
+    return {name: round(value, 4) for name, value in result.items()}
 
 
 def summarize(counts):
@@ -1426,22 +1442,12 @@ def train(args, ranks=None):
         finally:
             stream.close()
 
-    def validation_round(fraction):
-        """Validate, record the round and adjust the schedule; None when interrupted, else improved."""
-        nonlocal status, round_counts, resumed_round
-        cuda = learner.model.device.type == 'cuda'
-        if cuda:
-            torch.cuda.synchronize()
-            # Hand training's cached blocks back before validation's differently shaped batches, and validation's
-            # back after it. Windows/HIP never fails an allocation past VRAM: it spills to system RAM (up to 11 GB
-            # on the 12 GB Radeon, 16 Nov 2026), so the caching allocator never frees on its own.
-            torch.cuda.empty_cache()
-        train_seconds = time.monotonic()-round_start
-        validation_start = time.monotonic()
-        validation = Counter()
-        # Whole validation episodes in order, every lane from a zero state (plan §2).
-        learner.reset_lanes('validation')
-        stream = learner.staged(prepared_batches(dataset, 'validation', spec=spec, pair_budget=args.pair_budget,
+    def scored(split):
+        """Merged counts of a split's whole episodes in order, every lane from a zero state (plan §2); None when interrupted."""
+        nonlocal status
+        cuda, totals = learner.model.device.type == 'cuda', Counter()
+        learner.reset_lanes(split)
+        stream = learner.staged(prepared_batches(dataset, split, spec=spec, pair_budget=args.pair_budget,
                 reader=reader, seed=args.seed, epoch=0, lanes=args.lanes, steps=args.unroll, part_lanes=args.part_lanes,
                 cache_bytes=settings['cache_bytes'], shuffle=False, **share))
         try:
@@ -1452,21 +1458,43 @@ def train(args, ranks=None):
                     status = 'interrupted' if interrupted else 'resource_limit'
                     resource_log.append({'seconds': time.monotonic()-start, **resources})
                     return None
-                validation.update(learner.run(update_inputs, train=False, split='validation'))
+                totals.update(learner.run(update_inputs, train=False, split=split))
         finally:
             stream.close()
             if cuda:
                 torch.cuda.synchronize()
                 torch.cuda.empty_cache()
-        validation = ranks.merge(validation)
+        return ranks.merge(totals)
+
+    def validation_round(fraction):
+        """Validate, record the round and adjust the schedule; None when interrupted, else improved."""
+        nonlocal round_counts, resumed_round
+        if learner.model.device.type == 'cuda':
+            torch.cuda.synchronize()
+            # Hand training's cached blocks back before validation's differently shaped batches, and validation's
+            # back after it. Windows/HIP never fails an allocation past VRAM: it spills to system RAM (up to 11 GB
+            # on the 12 GB Radeon, 16 Nov 2026), so the caching allocator never frees on its own.
+            torch.cuda.empty_cache()
+        train_seconds = time.monotonic()-round_start
+        validation_start = time.monotonic()
+        validation = scored('validation')
+        if validation is None:
+            return None
+        # The round's training loss is no yardstick for memorising: an average while the weights changed, over other games.
+        probe = scored('probe') if getattr(args, 'probe', False) else {}
+        if probe is None:
+            return None
         if not validation['decisions'] and patience:
             raise ValueError('Validation split contains no supervised decisions')
         history.append({'epoch': epoch+1, 'round': len(history)+1, 'epoch_fraction': fraction,
                         'train': summarize(ranks.merge(round_counts)), 'validation': summarize(validation),
+                        **({'probe': summarize(probe)} if probe else {}),
                         'seconds': time.monotonic()-round_start, 'train_seconds': train_seconds,
                         'validation_seconds': time.monotonic()-validation_start,
                         'timing_scope': 'remaining_round_after_resume' if resumed_round else 'full_round',
                         'lr': learner.lr})
+        if probe:
+            history[-1]['memorised'] = memorised(history[-1]['validation'], history[-1]['probe'])
         score = selection_score(history[-1]['validation'], select_on)
         if select_on != 'all':
             history[-1]['selection_score'] = score
@@ -1632,6 +1660,9 @@ def main():
                      help='Validation score for early stopping, LR decay and best.npz: all decisions, or players rated 1400+ only')
     run.add_argument('--validate-only', action='store_true',
                      help='Score the --init checkpoint on the validation split (report.json history[0]) without training')
+    run.add_argument('--probe', action='store_true',
+                     help='At every validation round also score as many training matches, always the same: "memorised" in the '
+                          'report is how much higher the validation loss is')
     run.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
     run.add_argument('--epochs', type=int, default=1,help='Epoch ceiling; 0 requires early stopping and runs until plateau')
     run.add_argument('--early-stopping-patience', type=int, default=0,

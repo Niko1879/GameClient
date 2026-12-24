@@ -115,6 +115,26 @@ class ChunkRowTests(unittest.TestCase):
             self.assertTrue(rows)
 
 
+class ProbeSplitTests(unittest.TestCase):
+    def dataset(self, splits):
+        dataset = object.__new__(EventDataset)
+        dataset.entries = [{'match_key': f'test:{i}', 'split': split} for i, split in enumerate(splits)]
+        return dataset
+
+    def test_the_probe_is_a_fixed_choice_of_training_matches(self):
+        splits = ['train']*40+['validation']*6+['train']*40+['test']*3
+        dataset = self.dataset(splits)
+        probe = dataset.matches('probe')
+        self.assertEqual(len(probe), 6)
+        self.assertEqual(probe, sorted(set(probe)))
+        self.assertTrue(all(splits[source] == 'train' for source in probe))
+        self.assertEqual(probe, self.dataset(splits).matches('probe'))
+        self.assertGreater(max(probe)-min(probe), 6, 'spread over the index, not its start')
+        self.assertEqual(dataset.matches('validation'), list(range(40, 46)))
+        self.assertEqual(self.dataset(['train']*5).matches('probe'), [], 'no validation, no probe')
+        self.assertEqual(self.dataset(['train']*2+['validation']*5).matches('probe'), [0, 1])
+
+
 class TrainingEntryTests(unittest.TestCase):
     """A training manifest holds rows per chunk instead of each shard's full index."""
     def setUp(self):

@@ -91,6 +91,9 @@ class PreparedReaderTests(unittest.TestCase):
             stream.close()
             resumed = list(reader.stream('train', **self.settings, cursor=inline[0][1]))
             assert_same(self, resumed, inline[1:])
+            probe = list(reader.stream('probe', **self.settings))
+            assert_same(self, probe, list(prepared(self.dataset, 'probe', spec=self.spec,
+                                                   pair_budget=4000, **self.settings)))
             validation = list(reader.stream('validation', **self.settings))
             assert_same(self, validation, list(prepared(self.dataset, 'validation', spec=self.spec,
                                                         pair_budget=4000, **self.settings)))

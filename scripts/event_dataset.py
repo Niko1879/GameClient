@@ -349,10 +349,18 @@ class EventDataset:
             raise ValueError('Event shard path escapes dataset directory')
         return path
 
+    def matches(self, split):
+        """The entries of a split, in index order. 'probe': a fixed random choice of training matches, as many as the
+        validation split has. Scored the same way, they show what the network has memorised (train_events --probe)."""
+        if split == 'probe':
+            def draw(source):
+                return hashlib.sha256(('probe|'+self.entries[source]['match_key']).encode()).digest()
+            return sorted(sorted(self.matches('train'), key=draw)[:len(self.matches('validation'))])
+        return [source for source, entry in enumerate(self.entries) if entry['split'] == split]
+
     def chunks(self, split):
-        for source, entry in enumerate(self.entries):
-            if entry['split'] != split:
-                continue
+        for source in self.matches(split):
+            entry = self.entries[source]
             # Players below the selection's rating floor (run_prepared_training.selection, 17 Nov 2026): the floor is
             # per player, so a weaker China player in a China-vs-China match is not supervised.
             excluded = set(entry.get('excluded_players', ()))
@@ -527,9 +535,8 @@ class EventDataset:
         cached = self._episodes.get(split)
         if cached is None:
             cached, counts = [], []
-            for source, entry in enumerate(self.entries):
-                if entry['split'] != split:
-                    continue
+            for source in self.matches(split):
+                entry = self.entries[source]
                 excluded = set(entry.get('excluded_players', ()))
                 for place, episode in enumerate(entry['episodes']):
                     if str(episode['player']) in excluded:
