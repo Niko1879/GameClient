@@ -606,8 +606,9 @@ void playerCommands(Player *player, PlayerCommands &result)
         visitSet(set, [&](const CommandButton *button) {
             if (button->getCommandType() != GUI_COMMAND_PURCHASE_SCIENCE) return;
             for (ScienceType science : button->getScienceVec()) {
-                if (player->hasScience(science) || !TheScienceStore->playerHasPrereqsForScience(player, science)
-                    || TheScienceStore->getSciencePurchaseCost(science) > player->getSciencePurchasePoints()) continue;
+                // The game's own test: a cost of 0 means "not purchasable" (SCIENCE_MOAB, a researched upgrade on a
+                // hidden button; offered to every USA player until 24 Dec 2026).
+                if (!player->isCapableOfPurchasingScience(science)) continue;
                 const std::string name = TheScienceStore->getInternalNameForScience(science).str();
                 const auto found = std::find(names.begin(), names.end(), name);
                 if (found != names.end() && std::find(result.purchasableSciences.begin(), result.purchasableSciences.end(),
