@@ -14,12 +14,12 @@ enum ReplayLogic
 	// 062026 (exe CRC 48D67663, retail 1.04 INI FEAAE3F3, the 20 Jun 2026 release): also before
 	// the 28 Jul TheSuperHackers merge 5c82ffd54 and the 3 Aug community patch code (912f26fd1).
 	// replayLogic062026() gates each simulation change since then: exact single-unit move
-	// destinations (#2296), particle effects spending logic random values (#2742; headless playback
-	// loads the particle templates for this), guard aggressor transitions (#2197), InstantDeath
-	// order and scaffold weapons (#2990, #3002), sniping Stinger Sites (#2822), the to-target laser
-	// (#2817), every-other debris name (#2597), Helix portable containment (#2868), 1-frame
-	// deletion lifetimes (GO #533), poison kill XP and Battle Bus lethality (912f26fd1).
-	// Must be chosen on the command line (-replayLogic): particle templates load at engine start.
+	// destinations (#2296), particle effects spending logic random values (#2742), guard aggressor
+	// transitions (#2197), InstantDeath order and scaffold weapons (#2990, #3002), sniping Stinger
+	// Sites (#2822), the to-target laser (#2817), every-other debris name (#2597), Helix portable
+	// containment (#2868), 1-frame deletion lifetimes (GO #533), poison kill XP and Battle Bus
+	// lethality (912f26fd1).
+	// Chosen on the command line (-replayLogic); switching a running engine to it is not tested.
 	REPLAY_LOGIC_062026,
 };
 extern ReplayLogic TheReplayLogic;

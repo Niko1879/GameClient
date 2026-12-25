@@ -21,15 +21,17 @@ ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT/'.cache/replay-converter'
 CATALOG = ROOT/'replays/catalog/replay-catalog.sqlite3'
 POLICY = ROOT/'replay-runtime/policy.json'
-# 22 Dec 2026, profile-optimised: every playable side in one pass, narrowed by lobby slot (-trainingPlayers, the server
-# job's players). Replaces 3dba9c7d, which exported one base faction; 59 replays, 18 of them CRC divergers, play the same.
-ENGINE = ROOT/'replay-runtime/game/engine-caea99b6532b39ac.exe'
-ENGINE_SHA = 'caea99b6532b39acc8a275e8f1c17e29d8d4174ff3c8ed0461a01896fc1e7270'
+# 25 Dec 2026, profile-optimised (commit 48d48edaa): caea99b6 with EMPs and Spectre gunships followed, which cut 9% of its
+# games short. All 64 cut games tried play to the end.
+ENGINE = ROOT/'replay-runtime/game/engine-78ee58a0e14b6afb.exe'
+ENGINE_SHA = '78ee58a0e14b6afbcaf23746fcca0c01d2bd6f8b292af4b9d138dad3c6dd6c07'
 ENGINE_HAS_REPLAY_SERVER = True
-# Earlier pins whose shards this engine reproduces byte for byte, except the games they cut short (export_result
-# crc_mismatch). Only those are exported again; training takes the rest as they are. Every entry needs that evidence
-# in notes/replay_converter.md.
-SAME_OUTPUT_ENGINES = ()
+# Earlier pins whose shards this engine reproduces, except the games they cut short (export_result crc_mismatch). Only
+# those are exported again; training takes the rest as they are. Every entry needs that evidence in
+# notes/replay_converter.md. caea99b6: 300 whole games, every field equal but for SCIENCE_MOAB among USA's purchasable
+# sciences (cleared as rows are read, generals_policy.drop_unbuyable) and GLA Supply Stashes among the units that can
+# attack (never ordered to).
+SAME_OUTPUT_ENGINES = ('caea99b6532b39acc8a275e8f1c17e29d8d4174ff3c8ed0461a01896fc1e7270',)
 DATA = ROOT/'training-data'
 RAW = ROOT/'replays/vanilla-china'
 RULES = ROOT/'replay-runtime/revision-data'
@@ -492,7 +494,7 @@ def convert(job,identity,settings,runtime,profile,catalog,progress,session=None,
                     ticks_per_second=backend['ticks_per_second'],storage='binary',placement_mode='fast',
                     audit_level=settings['audit_level'],quiet_capture=backend['quiet_capture'],capture_policy=POLICY,
                     replay_logic=logic,player_slots=slots,
-                    # 062026 loads particle templates at engine start: a reused session can't switch to it.
+                    # A fresh engine for 062026: before 25 Dec 2026 only its playback loaded the particle templates, at start.
                     engine_session=None if logic=='062026' else session))
             except ExportPlaybackError as error:
                 # The job directory (and its engine log) is deleted below; keep the log tail.

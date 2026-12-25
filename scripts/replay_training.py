@@ -431,7 +431,7 @@ def export(args):
     # An earlier release's game logic, for replays it recorded (engine Common/ReplayLogic.h).
     logic = getattr(args, 'replay_logic', 'current')
     require(logic in ('current', '081326', '062026'), 'Unknown replay logic')
-    # 062026 loads particle templates at engine start, so a reused engine session can't switch to it.
+    # Before 25 Dec 2026 only 062026 playback loaded the particle templates, at engine start; switching is not tested.
     require(logic != '062026' or getattr(args, 'engine_session', None) is None, '062026 logic needs a fresh engine')
     # scheduled: quiet observations only at the player's no-op snapshot frames
     # (scheduled_capture.py); preparation output is unchanged.
