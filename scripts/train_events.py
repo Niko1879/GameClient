@@ -1000,6 +1000,35 @@ def summarize(counts):
             'command_accuracy': counts['commands_correct']/max(1, counts['commands'])}
 
 
+class Progress:
+    """One line a minute while training, printed and appended to <run>/progress.jsonl: means since the line before.
+
+    Validation reports are hours apart on a full pass; a run that blows up shows here within minutes (25 Dec 2026)."""
+    def __init__(self, path, *, seconds=60, clock=time.monotonic):
+        self.path, self.seconds, self.clock = path, seconds, clock
+        self.start()
+
+    def start(self):
+        self.totals, self.norms, self.began = Counter(), [], self.clock()
+
+    def add(self, update, step, rate):
+        self.totals.update({name: update.get(name, 0) for name in ('loss_sum', 'decisions', 'updates', 'skipped_updates')})
+        if 'gradient_norm' in update:
+            self.norms.append(update['gradient_norm'])
+        seconds = self.clock()-self.began
+        if seconds < self.seconds or not self.totals['decisions']:
+            return
+        line = {'update': step, 'lr': rate, 'loss': self.totals['loss_sum']/self.totals['decisions'],
+                'gradient_norm': sum(self.norms)/len(self.norms) if self.norms else None,
+                'gradient_norm_max': max(self.norms, default=None), 'skipped_updates': self.totals['skipped_updates'],
+                'decisions_per_second': self.totals['decisions']/seconds, 'updates': self.totals['updates']}
+        line = json.dumps({k: float(f'{v:.5g}') if isinstance(v, float) else v for k, v in line.items()})
+        print(line, flush=True)
+        with open(self.path, 'a') as stream:
+            stream.write(line+'\n')
+        self.start()
+
+
 class EarlyStopping:
     def __init__(self,patience=0,min_delta=0.0,state=None):
         if type(patience) is not int or patience<0 or not math.isfinite(min_delta) or min_delta<0:
@@ -1396,6 +1425,7 @@ def train(args, ranks=None):
         stream reopened after validation, as a resume would leave it.
         """
         nonlocal cursor, status, checkpoint_time
+        progress = Progress(output/'progress.jsonl') if leader else None  # A rank's own share with several.
         stream = learner.staged(prepared_batches(dataset, 'train', spec=spec, pair_budget=args.pair_budget,
                 reader=reader, seed=args.seed, epoch=epoch, lanes=args.lanes, steps=args.unroll, part_lanes=args.part_lanes,
                 cache_bytes=settings['cache_bytes'], cursor=cursor, **share))
@@ -1414,7 +1444,8 @@ def train(args, ranks=None):
                 if short:
                     status = 'resource_limit'
                     return False
-                learner.set_lr(rates.at(learner.step_count))
+                rate = rates.at(learner.step_count)
+                learner.set_lr(rate)
                 try:
                     update = learner.run(update_inputs, train=True)
                 except learner.torch.OutOfMemoryError:
@@ -1428,6 +1459,8 @@ def train(args, ranks=None):
                     print('out of memory: flushed the allocator cache and retried the update', file=sys.stderr, flush=True)
                     update = learner.run(update_inputs, train=True)
                 counts.update(update); round_counts.update(update)
+                if progress:
+                    progress.add(update, learner.step_count, rate)
                 cursor = following
                 interrupted, due = ranks.any(stop_requested, time.monotonic()-checkpoint_time >= args.checkpoint_seconds)
                 if interrupted:

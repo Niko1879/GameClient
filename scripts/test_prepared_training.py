@@ -1,6 +1,8 @@
 import collections
+import contextlib
 import copy
 import hashlib
+import io
 import json
 import math
 from pathlib import Path
@@ -14,6 +16,25 @@ from unittest.mock import patch
 import numpy as np
 import run_prepared_training as runner
 import train_events as trainer
+
+
+class ProgressTests(unittest.TestCase):
+    def test_a_line_a_minute_holds_the_means_since_the_last(self):
+        from train_events import Progress
+        now = [0.0]
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as shown:
+            path = Path(folder)/'progress.jsonl'
+            progress = Progress(path, seconds=60, clock=lambda: now[0])
+            for step, (seconds, loss, norm) in enumerate(((20, 40., 1.), (45, 20., 3.), (61, 0., 5.), (130, 10., 2.))):
+                now[0] = seconds
+                progress.add({'loss_sum': loss, 'decisions': 10, 'updates': 1, 'gradient_norm': norm}, step+1, 1e-3)
+            lines = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual([line['update'] for line in lines], [3, 4])
+        self.assertEqual(lines[0]['loss'], 2)
+        self.assertEqual((lines[0]['gradient_norm'], lines[0]['gradient_norm_max']), (3, 5))
+        self.assertAlmostEqual(lines[0]['decisions_per_second'], 30/61, places=4)
+        self.assertEqual((lines[1]['loss'], lines[1]['updates'], lines[1]['skipped_updates']), (1, 1, 0))
+        self.assertEqual(len(shown.getvalue().splitlines()), 2)
 
 
 class EarlyStoppingTests(unittest.TestCase):
