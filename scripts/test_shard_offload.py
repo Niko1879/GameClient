@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import tarfile
 import tempfile
+import threading
 import unittest
 
 from replay_catalog import connect
@@ -108,6 +109,78 @@ class OffloadTests(unittest.TestCase):
         self.remote.fail_put = False
         self.assertTrue(self.offloader().step())
         self.assertEqual(self.remote.puts[0], part)
+
+    def test_the_next_part_is_compressed_during_the_upload(self):
+        for i in (10, 11, 12):
+            self.shard(i)
+        off = self.offloader()
+        put, seen = self.remote.put, []
+        packed = threading.Event()
+        pack = off.pack
+
+        def pack_and_tell(group):
+            part = pack(group)
+            if off.ahead.exists():
+                packed.set()
+            return part
+
+        def put_after_the_next_part(local, name):
+            if not name.startswith('index/') and not seen:  # the first upload lasts until the next part is there
+                seen.append(packed.wait(20))
+            put(local, name)
+        off.pack, self.remote.put = pack_and_tell, put_after_the_next_part
+        self.assertTrue(off.step())
+        self.assertEqual(seen, [True])
+        ahead = json.loads(off.ahead.read_text())
+        self.assertTrue((off.stage/ahead['part']).is_file())
+        sent = {s for (s,) in self.db.execute('SELECT archive_sha256 FROM offloaded_shard')}
+        self.assertFalse(sent & {s['archive_sha256'] for s in ahead['shards']})
+        for i in range(20, 30):  # shards sorting anywhere, also before it, leave the compressed part as it is
+            self.shard(i)
+        self.assertTrue(self.offloader().step())  # also after a restart
+        self.assertEqual([n for n in self.remote.puts if not n.startswith('index/')][1], ahead['part'])
+        while self.offloader().step(flush=True):
+            pass
+        names = [n for part in self.bucket.glob('*.tar.zst') for n in self.members(part) if n.endswith('.zip')]
+        self.assertEqual(len(names), len(set(names)))  # every shard once
+        self.assertEqual(len(names), 18)
+        self.assertEqual([p.name for p in self.data.glob('*.zip')], [self.shard_name(9)])
+        self.assertEqual(list(off.stage.iterdir()), [])
+
+    def members(self, part):
+        with tarfile.open(part, 'r:zst') as stream:
+            return stream.getnames()
+
+    def test_a_failure_in_the_next_part_leaves_the_current_one_alone(self):
+        for i in (10, 11, 12):
+            self.shard(i)
+        off = self.offloader()
+        first = {s['archive_sha256'] for s in off.group(off.journal, False)['shards']}
+        broken = next(p for p in sorted(self.data.glob('*.zip')) if p.stem not in first and p.name != self.shard_name(9))
+        body = broken.read_bytes()
+        broken.write_bytes(b'x'*len(body))
+        self.assertTrue(off.step())
+        self.assertEqual({s for (s,) in self.db.execute('SELECT archive_sha256 FROM offloaded_shard')}, first)
+        self.assertFalse(off.ahead.exists())
+        with self.assertRaisesRegex(ValueError, 'changed on disk'):
+            off.step()  # now it is the current part, and says so
+        broken.write_bytes(body)
+        self.assertTrue(off.step())
+
+    def test_an_interrupted_upload_keeps_the_part_packed_ahead(self):
+        for i in (10, 11, 12):
+            self.shard(i)
+        off = self.offloader()
+        self.remote.fail_put = True
+        with self.assertRaises(RuntimeError):
+            off.step()
+        current, ahead = (json.loads(j.read_text())['part'] for j in (off.journal, off.ahead))
+        self.assertEqual(self.db.execute('SELECT count(*) FROM offloaded_shard').fetchone()[0], 0)
+        self.assertEqual(len(list(self.data.glob('*.zip'))), 9)  # nothing deleted
+        self.remote.fail_put = False
+        self.assertTrue(self.offloader().step())
+        self.assertTrue(self.offloader().step())
+        self.assertEqual([n for n in self.remote.puts if not n.startswith('index/')], [current, ahead])
 
     def test_a_stop_after_recording_deletes_on_the_next_start(self):
         off = self.offloader()

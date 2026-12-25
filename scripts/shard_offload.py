@@ -21,6 +21,7 @@ and an upload that would pass --cap-gb is refused (the user's 1 TB rule).
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
 import json
@@ -97,7 +98,7 @@ class Offloader:
         self.workers, self.level, self.log = workers, level, log
         self.stage = Path(stage)/hashlib.sha256(remote.path.encode()).hexdigest()[:12]
         self.stage.mkdir(parents=True, exist_ok=True)
-        self.journal = self.stage/'pending.json'
+        self.journal, self.ahead = self.stage/'pending.json', self.stage/'next.json'
         self.used = None
 
     def pending(self):
@@ -114,11 +115,13 @@ class Offloader:
                 rows.append(dict(archive_sha256=sha, name=path.name, bytes=size))
         return rows
 
-    def group(self, flush):
-        if self.journal.exists():  # an interrupted part: finish exactly that one
-            return json.loads(self.journal.read_text(encoding='utf-8'))
-        rows, chosen, total = self.pending(), [], 0
-        for row in rows:
+    def group(self, journal, flush, skip=frozenset()):
+        if journal.exists():  # an interrupted part: finish exactly that one
+            return json.loads(journal.read_text(encoding='utf-8'))
+        chosen, total = [], 0
+        for row in self.pending():
+            if row['archive_sha256'] in skip:
+                continue
             chosen.append(row); total += row['bytes']
             if total >= self.part_bytes:
                 break
@@ -126,7 +129,7 @@ class Offloader:
             return None
         key = hashlib.sha256('\n'.join(sorted(r['archive_sha256'] for r in chosen)).encode()).hexdigest()[:16]
         group = dict(part=f'shards-{key}.tar.zst', shards=chosen)
-        self.journal.write_text(json.dumps(group), encoding='utf-8')
+        journal.write_text(json.dumps(group), encoding='utf-8')
         return group
 
     def files(self, shard):
@@ -196,12 +199,27 @@ class Offloader:
         self.delete_local(names)
         return len(names)
 
+    def pack_ahead(self, current, flush):
+        """Compress the next part while the current one uploads: packing first left a 20 Mbit/s line idle for 6 of
+        every 25 minutes (25 Dec 2026). A failure here only means the next step packs, and reports, it itself."""
+        try:
+            group = self.group(self.ahead, flush, {s['archive_sha256'] for s in current['shards']})
+            if group is not None:
+                self.pack(group)
+        except Exception:
+            self.ahead.unlink(missing_ok=True)
+
     def step(self, flush=False):
-        group = self.group(flush)
+        if self.ahead.exists() and not self.journal.exists():
+            self.ahead.replace(self.journal)
+        group = self.group(self.journal, flush)
         if group is None:
             return False
         part = self.pack(group)
-        sha, size, index = self.upload(group, part)
+        with ThreadPoolExecutor(1) as line:  # upload() leaves the catalogue alone: its connection is this thread's
+            sent = line.submit(self.upload, group, part)
+            self.pack_ahead(group, flush)
+            sha, size, index = sent.result()
         self.record(group, sha, size)
         self.delete_local([s['name'] for s in group['shards']])
         self.journal.unlink()  # first: without the part, a rerun could not finish this journal
