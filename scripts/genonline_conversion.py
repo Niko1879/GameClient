@@ -100,6 +100,7 @@ def inventory(db, release, identity):
     for row in json.loads((rc.ROOT/'replays/test-reserve.json').read_text()).get('matches', []):
         roles[row['match_key']] = 'test'
     archive, failed = (rc.ROOT/'replays').resolve(), open_failures(db)
+    converted = rc.converted_exports(db, identity)  # A new pin starts a new pipeline: its queue holds only what has no shard yet.
     known = {sha for (sha,) in db.execute('SELECT replay_sha256 FROM conversion_job WHERE pipeline=?', (identity['pipeline'],))}
     rows = [r for r in db.execute("SELECT match_key,raw_path,raw_sha256,listing_json FROM replay WHERE raw_status='downloaded' "
                                   "AND raw_sha256 IS NOT NULL AND raw_path LIKE ?", ('%'+release+'%',))
@@ -113,6 +114,8 @@ def inventory(db, release, identity):
             status, message = 'heldout', 'Protected test recording'
         elif not qualify[key][1]:
             status, message = 'excluded', export_players.NONE_QUALIFY
+        elif sha in converted:
+            status, message = 'done', 'Existing shard: '+converted[sha]
         elif sha in failed:
             status, message = 'rejected', 'Known %s failure: %s' % failed[sha]
         else:
@@ -120,7 +123,8 @@ def inventory(db, release, identity):
         counts[status] = counts.get(status, 0)+db.execute('''INSERT OR IGNORE INTO conversion_job
             (pipeline,replay_sha256,match_key,source_path,split,priority,status,stage,message,updated)
             VALUES(?,?,?,?,?,?,?,?,?,?)''', (identity['pipeline'], sha, key, str(rc.resolve_recording(row['raw_path'], archive)),
-            split, 0, status, 'queued', message, time.time())).rowcount
+            split, 0, status, 'prepared' if status == 'done' else 'queued', message, time.time())).rowcount
+    rc.settle_converted(db, identity['pipeline'], converted)
     db.commit()
     return counts
 

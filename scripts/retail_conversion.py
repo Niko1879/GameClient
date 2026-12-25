@@ -231,6 +231,7 @@ def inventory(db, identity):
     # One match recorded by both players, or found in both archives, is converted once.
     retail_matches = {key for (key,) in db.execute('SELECT match_key FROM conversion_job WHERE pipeline=?', (retail,))}
     failed = open_failures(db)
+    converted = rc.converted_exports(db, identity)  # A new pin starts a new pipeline: its queue holds only what has no shard yet.
     collected = {sha for (sha,) in db.execute("SELECT raw_sha256 FROM replay WHERE raw_status='downloaded'")}
     rows, go = [], {}
     for path in archive_files():
@@ -273,14 +274,17 @@ def inventory(db, identity):
             pipeline, status, message = retail, 'excluded', 'Unknown release '+release
         if status == 'pending' and not qualify[key][1]:
             status, message = 'excluded', export_players.NONE_QUALIFY
+        if status == 'pending' and pipeline == retail and sha in converted:
+            status, message = 'done', 'Existing shard: '+converted[sha]
         if status == 'pending' and sha in failed:
             status, message = 'rejected', 'Known %s failure: %s' % failed[sha]
         db.execute('''INSERT OR IGNORE INTO conversion_job
             (pipeline,replay_sha256,match_key,source_path,split,priority,status,stage,message,updated)
             VALUES(?,?,?,?,?,?,?,?,?,?)''', (pipeline, sha, key, str(path.resolve()), partition(key), 0, status,
-            'queued', message, time.time()))
+            'prepared' if status == 'done' else 'queued', message, time.time()))
         added['duplicate' if status == 'duplicate' else 'excluded' if status == 'excluded'
               else 'retail' if pipeline == retail else 'online'] += 1
+    rc.settle_converted(db, retail, converted)
     db.commit()
     return added
 

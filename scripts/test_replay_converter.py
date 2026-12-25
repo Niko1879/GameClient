@@ -151,6 +151,23 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.status(),{'a':'done','b':'pending','c':'done'})
         self.assertIn('c-new.zip',self.db.execute("SELECT message FROM conversion_job WHERE replay_sha256=?",('c'*64,)).fetchone()[0])
 
+    def test_side_exports_do_not_repeat_games_that_have_a_shard(self):
+        # 25 Dec 2026: a new pin of the main engine renames every pipeline; the newer clients' queue then held all 19,582
+        # games again, 16,800 of them exported.
+        import genonline_conversion as newer
+        for n,sha in enumerate('abc'):self.raw(f'pgo:{100+n}',sha*64,f'366BD4F4/match_{100+n}.rep')
+        self.shard('a'*64,'pgo:100','a.zip',engine='e');self.shard('b'*64,'pgo:101','b.zip',engine='another')
+        (self.root/'replays').mkdir()
+        (self.root/'replays/test-reserve.json').write_text('{"matches":[]}')
+        for name in ('366BD4F4',):
+            for n in range(3):
+                path=self.root/'replays'/name/f'match_{100+n}.rep';path.parent.mkdir(exist_ok=True);path.write_bytes(b'x')
+        with patch.object(core,'ROOT',self.root),patch.object(core,'RAW',self.root/'replays'):
+            newer.inventory(self.db,'366BD4F4',self.identity)
+            self.assertEqual(self.status(),{'a':'done','b':'pending','c':'pending'})
+            self.shard('c'*64,'pgo:102','c.zip',engine='e');newer.inventory(self.db,'366BD4F4',self.identity)
+        self.assertEqual(self.status(),{'a':'done','b':'pending','c':'done'})
+
     def test_new_pipeline_marks_existing_shards_done_and_rechecks_disk(self):
         path=self.shard('a'*64);self.raw('pgo:100','a'*64);self.inventory()
         self.assertEqual(self.status(),{'a':'done'})

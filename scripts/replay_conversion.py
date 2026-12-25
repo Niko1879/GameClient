@@ -239,6 +239,34 @@ def resolve_recording(text,archive_root):
     return source
 
 
+def converted_exports(db,identity):
+    """{raw replay hash: shard path} of the games that need no export: a shard with this feature key from this engine or
+    an earlier pin of it. The pipeline is no guide: it changes with every new pin and policy file."""
+    from replay_catalog import refresh_availability
+    # Disk is the truth for exports: a deleted or moved shard no longer counts as converted, unless
+    # shard_offload.py verified it into object storage before deleting it (offloaded_shard).
+    refresh_availability(db)
+    # Training selects shards by export engine too, so only this engine's count, and those of its earlier pins that it
+    # would not improve on: a game they cut short stays queued until this engine has exported it.
+    converted={}
+    for engine in reversed(accepted_engines(identity['engine_sha256'])):
+        if engine!=identity['engine_sha256']:
+            short={r[0] for r in db.execute("SELECT replay_sha256 FROM export_result WHERE status='exported' AND crc_mismatch=1 AND engine_sha256=?",(engine,))}
+        else:short=()
+        converted.update((sha,path) for sha,path in db.execute('''SELECT replay_sha256,storage_path FROM prepared_shard
+            WHERE (available=1 OR archive_sha256 IN (SELECT archive_sha256 FROM offloaded_shard))
+            AND feature_key=? AND engine_sha256=? AND replay_sha256 IS NOT NULL''',(identity['feature_key'],engine)) if sha not in short)
+    return converted
+
+
+def settle_converted(db,pipeline,converted):
+    """Mark a side exporter's queued games done when their shard exists after all; returns how many."""
+    ready=[(sha,) for (sha,) in db.execute("SELECT replay_sha256 FROM conversion_job WHERE pipeline=? AND status='pending'",(pipeline,)) if sha in converted]
+    db.executemany("UPDATE conversion_job SET status='done',stage='prepared',message=?,updated=? WHERE pipeline=? AND replay_sha256=?",
+                   [('Existing shard: '+converted[sha],time.time(),pipeline,sha) for (sha,) in ready])
+    return len(ready)
+
+
 def inventory(db,identity,reserve=None):
     """Read the crawler catalogue, never its website or training manifests."""
     from replay_bootstrap import partition
@@ -253,20 +281,8 @@ def inventory(db,identity,reserve=None):
     known={r[0] for r in db.execute("SELECT DISTINCT replay_sha256 FROM export_result WHERE status='exported'")}
     existing=dict(db.execute('SELECT replay_sha256,split FROM conversion_job WHERE pipeline=?',(pipeline,)))
     archive_root=(ROOT/'replays').resolve()
-    from replay_catalog import open_failures,refresh_availability
-    # Disk is the truth for exports: a deleted or moved shard no longer counts as converted, unless
-    # shard_offload.py verified it into object storage before deleting it (offloaded_shard).
-    refresh_availability(db)
-    # Training selects shards by export engine too, so only this engine's count, and those of its earlier pins that it
-    # would not improve on: a game they cut short stays queued until this engine has exported it.
-    converted={}
-    for engine in reversed(accepted_engines(identity['engine_sha256'])):
-        if engine!=identity['engine_sha256']:
-            short={r[0] for r in db.execute("SELECT replay_sha256 FROM export_result WHERE status='exported' AND crc_mismatch=1 AND engine_sha256=?",(engine,))}
-        else:short=()
-        converted.update((sha,path) for sha,path in db.execute('''SELECT replay_sha256,storage_path FROM prepared_shard
-            WHERE (available=1 OR archive_sha256 IN (SELECT archive_sha256 FROM offloaded_shard))
-            AND feature_key=? AND engine_sha256=? AND replay_sha256 IS NOT NULL''',(identity['feature_key'],engine)) if sha not in short)
+    from replay_catalog import open_failures
+    converted=converted_exports(db,identity)
     failed=open_failures(db)
     def known_failure(sha):
         return 'Known %s failure: %s (see replay_failure; retry to re-attempt)'%failed[sha]
