@@ -4,6 +4,8 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 import zipfile
 import zlib
@@ -179,6 +181,23 @@ class TrainingEntryTests(unittest.TestCase):
         for (episode,), rows in zip((entry['episodes'] for entry in dataset.entries), self.rows(dataset)):
             self.assertEqual(sum(episode['cleaned_rows']), len(rows))
             self.assertLess(len(rows), sum(episode['rows']), 'repeated stop orders are dropped')
+
+    def test_annotation_waits_for_shards_that_are_still_arriving(self):
+        self.document['config']['order_cleaning'] = True
+        self.path.write_text(json.dumps(self.document))
+        order_cleaning.annotate(self.path, 1)
+        expected = json.loads(self.path.read_text())
+        self.path.write_text(json.dumps(self.document))
+        shards = [self.path.parent/entry['path'] for entry in self.document['entries']]
+        away = [shard.rename(shard.with_name(shard.name+'.partial')) for shard in shards]
+        def arrive():
+            for partial, shard in zip(reversed(away), reversed(shards)):
+                time.sleep(1.5)
+                partial.rename(shard)
+        thread = threading.Thread(target=arrive); thread.start()
+        order_cleaning.annotate(self.path, 1, wait=True)
+        thread.join()
+        self.assertEqual(json.loads(self.path.read_text()), expected)
 
 
 if __name__ == '__main__':

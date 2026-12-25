@@ -89,7 +89,8 @@ export TORCHINDUCTOR_COMPILE_THREADS=1
 # What a reader takes (measured 24 Dec 2026): ~0.8 GB of dataset index for 165,000 games, ~0.4 GB of its own and shared
 # memory for four prepared parts (~160 MB each on average, the largest set the size). The lanes' chunk caches take ~4 MB
 # a lane between them, however many readers share them, and the main process ~8 GB plus the updates in host memory.
-# Readers are capped by cores, by memory and by /dev/shm.
+# Readers are capped by cores, by memory, by /dev/shm and by the parts of an update (a lane always has the same reader, so
+# more readers than parts would stand idle and take a share of CACHE_MIB with them).
 SHM_PER_READER=1200
 MEM_LIMIT=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
 [ "$MEM_LIMIT" = max ] && MEM_LIMIT=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) * 1024 ))
@@ -97,7 +98,7 @@ SHM_MB=$(df -m /dev/shm | awk 'NR==2 {print $4}')
 MEM_READERS=$(( (MEM_LIMIT / 1048576 - 16384 - LANES * 4) / (1792 + SHM_PER_READER) / WORLD ))
 SHM_READERS=$(( SHM_MB / SHM_PER_READER / WORLD ))
 MOST=8
-for CAP in "$PER_RANK" "$MEM_READERS" "$SHM_READERS"; do
+for CAP in "$PER_RANK" "$MEM_READERS" "$SHM_READERS" "$(( LANES / PART_LANES / WORLD ))"; do
   if [ "$CAP" -lt "$MOST" ]; then MOST=$CAP; fi
 done
 READERS=${READERS:-$(( MOST > 1 ? MOST : 1 ))}
@@ -216,6 +217,9 @@ def main():
         raise ValueError('The training config changes the feature key of its own shards')
     parameters = sum(value.data.size for value in NeuralPolicy(doc['config'], args.seed).parameters.values())
     experiment.save(output/'data/dataset.json', doc)
+    # What cloud_storage.py pull takes out of the stored parts (unpack_shards.py).
+    (output/'shards.txt').write_text(''.join(f"{e['archive_sha256']}  {e['path']}\n" for e in doc['entries']),
+                                     encoding='utf-8', newline='\n')
     EventDataset(output/'data/dataset.json')  # The manifest's own checks.
     shard_bytes = check_shards(doc['entries'], experiment.DATA, lambda item: print(json.dumps(item), flush=True))
     import order_cleaning

@@ -140,6 +140,11 @@ def main(argv=None):
     from replay_converter import is_running
     if is_running():
         raise SystemExit('Stop the replay converter first: both write the conversion queue')
+    db = rc.connect()
+    try:  # Otherwise only the main converter's hourly scan takes new downloads into the catalogue.
+        print('New or changed downloads:', rc.refresh_collection(db), flush=True)
+    finally:
+        db.close()
     for release in [args.release] if args.release else sorted(RELEASES, key=lambda r: RELEASES[r]['tag'], reverse=True):
         identity = contract(release)
         db = rc.connect()

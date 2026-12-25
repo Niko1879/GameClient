@@ -21,12 +21,15 @@ own directory.
   # then RUN=run-medium DATASET=data/medium.json EPOCHS=1 bash train.sh
   python -B code/subset_manifest.py subset --source data/dataset.json --output data/medium.json --size medium
   python -B code/subset_manifest.py subset --source data/dataset.json --output data/china.json --base-faction China
+  # the games that have arrived so far, to try speed and memory while the rest is still being pulled
+  python -B code/subset_manifest.py subset --source data/dataset.json --output data/first.json --present
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 
 from event_store import DATA_CONFIG, model_only
@@ -59,10 +62,14 @@ def top_fraction_rating(document, fraction):
     return ratings[max(1, round(fraction*len(ratings)))-1]
 
 
-def subset(document, *, min_rating=None, top_fraction=None, include=(), widths=None, snapshot_rate=None, base_faction=None):
+def subset(document, *, min_rating=None, top_fraction=None, include=(), widths=None, snapshot_rate=None, base_faction=None,
+           present=None):
     """A new dataset document: every validation entry, the training entries that pass. base_faction keeps only that
-    faction's players, in the validation games too (the shared model's by_general scores the same decisions)."""
+    faction's players, in the validation games too (the shared model's by_general scores the same decisions). present:
+    the shard names there are; other games go, in validation too."""
     include = set(include)
+    if present is not None:
+        document = {**document, 'entries': [entry for entry in document['entries'] if entry['path'] in present]}
     if widths and not model_only(widths):
         raise ValueError('Only model settings may change, not: '+', '.join(sorted(set(widths) & DATA_CONFIG)))
     if top_fraction is not None:
@@ -123,6 +130,7 @@ def main():
     make.add_argument('--size', choices=('medium', 'large'), help='The network of this size (cloud_bundle.SIZES)')
     make.add_argument('--base-faction', choices=('China', 'USA', 'GLA'), help="Only this faction's players (a fine-tune)")
     make.add_argument('--snapshot-rate', type=float, help='Thin the no-op rows to this many per second of game time')
+    make.add_argument('--present', action='store_true', help='Only games whose shard is already next to the source')
     args = parser.parse_args()
     if args.command == 'curated-keys':
         found = curated_keys(args.catalog)
@@ -137,7 +145,8 @@ def main():
     widths = {**(SIZES[args.size] if args.size else {}), **(json.loads(args.widths) if args.widths else {})}
     result = subset(document, min_rating=args.min_rating, top_fraction=args.top_fraction,
                     include=json.loads(Path(args.include).read_text()) if args.include else (),
-                    widths=widths, snapshot_rate=args.snapshot_rate, base_faction=args.base_faction)
+                    widths=widths, snapshot_rate=args.snapshot_rate, base_faction=args.base_faction,
+                    present=set(os.listdir(source.parent)) if args.present else None)
     output.write_text(json.dumps(result))
     print(json.dumps(result['selection']['subset']))
 

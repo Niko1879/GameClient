@@ -35,6 +35,7 @@ import json
 import math
 import os
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -335,18 +336,20 @@ def dozer_disarm(config, encoded, action):
 _ANNOTATING = None
 
 
-def _start_annotating(path, header):
+def _start_annotating(path, header, wait):
     from engine_runtime import disable_power_throttling
     disable_power_throttling()
     global _ANNOTATING
-    _ANNOTATING = path, header
+    _ANNOTATING = path, header, wait
 
 
 def _annotate_entry(entry):
     """(the entry as training uses it, with its annotation; what was cleaned). One game at a time: a worker never holds
     the manifest (one worker per CPU thread each loading it ran past a rented machine's memory)."""
     from event_dataset import EventDataset, descriptor_of
-    path, header = _ANNOTATING
+    path, header, wait = _ANNOTATING
+    while wait and not (path.parent/entry['path']).exists():
+        time.sleep(1)
     dataset, counts = EventDataset.of_document(path, {**header, 'entries': [entry]}, annotating=True), Counter()
     entry = dataset.entries[0]
     for episode in entry['episodes']:
@@ -360,8 +363,9 @@ def _annotate_entry(entry):
     return entry, counts
 
 
-def annotate(manifest, workers, shards=None):
-    """Write each entry's kept rows per chunk (excluded players' chunks too: chunks() skips them anyway)."""
+def annotate(manifest, workers, shards=None, wait=False):
+    """Write each entry's kept rows per chunk (excluded players' chunks too: chunks() skips them anyway). `wait`: the
+    shards are still being pulled (cloud_storage.py gives each its name once it is whole); take them in the pull's order."""
     from concurrent.futures import ProcessPoolExecutor
     path = Path(manifest)
     document = json.loads(path.read_text())
@@ -370,9 +374,10 @@ def annotate(manifest, workers, shards=None):
     header, entries, totals = {**document, 'entries': []}, document['entries'], Counter()
     # Shards may be kept apart from the manifest (a cloud bundle's data/ holds none).
     beside = (path.resolve().parent if shards is None else Path(shards))/path.name
-    with ProcessPoolExecutor(workers, initializer=_start_annotating, initargs=(beside, header)) as pool:
-        for number, (entry, counts) in enumerate(pool.map(_annotate_entry, entries, chunksize=8)):
-            entries[number] = entry
+    order = sorted(range(len(entries)), key=lambda number: (entries[number].get('offloaded', ''), entries[number]['path']))
+    with ProcessPoolExecutor(workers, initializer=_start_annotating, initargs=(beside, header, wait)) as pool:
+        for number, (entry, counts) in enumerate(pool.map(_annotate_entry, [entries[at] for at in order], chunksize=8)):
+            entries[order[number]] = entry
             totals.update(counts)
             if (number+1) % 1000 == 0:
                 print(f'{number+1} of {len(entries)}', flush=True)
@@ -391,6 +396,7 @@ if __name__ == '__main__':
     a.add_argument('manifest')
     a.add_argument('--workers', type=int, default=8)
     a.add_argument('--shards', help="Shard folder when it is not the manifest's own (default: next to it)")
+    a.add_argument('--wait', action='store_true', help='Run beside cloud_storage.py pull: wait for each shard to arrive')
     c = sub.add_parser('annotated', help='Exit 0 when the manifest needs no annotation, 3 when it does')
     c.add_argument('manifest')
     args = parser.parse_args()
@@ -399,4 +405,4 @@ if __name__ == '__main__':
         raise SystemExit(3 if enabled(document['config']) and document.get('order_cleaning') != VERSION else 0)
     from engine_runtime import disable_power_throttling
     disable_power_throttling()
-    annotate(args.manifest, args.workers, args.shards)
+    annotate(args.manifest, args.workers, args.shards, args.wait)

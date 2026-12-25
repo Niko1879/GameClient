@@ -19,10 +19,10 @@ shard); a later `pack --bundle` into the same folder then reuses those parts and
       --host root@1.2.3.4 --port 40758 --identity ~/.ssh/vast_ai
 
 `pull` installs rclone RCLONE_VERSION (the release the user verified) on the instance, copies only
-that remote's section of the local rclone config there (never the rest of the file), streams each
-part through tar into the bundle, deletes the config, and hashes every shard against
-data/dataset.json on the instance (cloud_upload --verify does the same). It is resumable: a part is marked done once fully
-extracted, so a rerun fetches only the rest.
+that remote's section of the local rclone config there (never the rest of the file), unpacks each
+part into the bundle, deletes the config, and checks that every shard and ground table is there. Of the shard parts it
+writes only the bundle's shards, each hashed on its way to the disk (unpack_shards.py). It is resumable: a part is
+marked done once fully extracted, so a rerun fetches only the rest.
 """
 from __future__ import annotations
 
@@ -186,11 +186,12 @@ def pull(args):
         raise SystemExit('Installing rclone on the instance failed')
     source = shlex.quote(args.source.rstrip('/'))
     def fetch(name):
-        target = '.' if name == 'bundle.tar.zst' or name.startswith('ground-') else 'data'
+        own = name == 'bundle.tar.zst' or name.startswith('ground-')
+        unpack = 'tar --no-same-owner -xf -' if own else 'python3 code/unpack_shards.py shards.txt data'
         done = shlex.quote('.pull-done/'+name.rpartition('/')[2])
         origin = shlex.quote(name) if ':' in name else f'{source}/{shlex.quote(name)}'
         return (f'[ -e {done} ] || {{ "$HOME/.rclone/rclone" --config "$HOME/.rclone/rclone.conf" cat {origin} '
-                f'| zstd -dc | tar --no-same-owner -xf - -C {target} && touch {done}; }}')
+                f'| zstd -dc | {unpack} && touch {done}; }}')
     rest = ' '.join(shlex.quote(fetch(name)) for name in sorted(tars)+stored if name != 'bundle.tar.zst')
     script = (f'set -euo pipefail; mkdir -p {remote}/data {remote}/.pull-done; cd {remote}; {fetch("bundle.tar.zst")}; '
               f'printf "%s\\0" {rest} | xargs -0 -P {args.streams} -I{{}} bash -o pipefail -c {{}}; '
@@ -203,16 +204,13 @@ def pull(args):
         subprocess.run(ssh+['rm -f .rclone/rclone.conf'])
     if result.returncode:
         raise SystemExit('Pull failed; rerun to resume')
-    # Hash the shards on the instance against its own manifest. Copying the ~0.5 GB manifest home first
-    # took hours on a host with ~270 KB/s egress (20 Nov 2026) and checked against the same file anyway.
-    check = ('import glob, json, subprocess, sys; d = json.load(open("data/dataset.json")); '
-             'have, want = len(glob.glob("replay-runtime/ground-distance/*.gd")), json.load(open("bundle.json")).get("ground_tables", 0); '
-             'have >= want or sys.exit(f"{have} of {want} ground-distance tables"); '
-             'lines = "".join(e["archive_sha256"]+"  "+e["path"]+"\\n" for e in d["entries"]); '
-             'sys.exit(subprocess.run(["sha256sum", "-c", "--quiet", "-"], input=lines.encode(), cwd="data").returncode '
-             'or print(json.dumps({"verified": len(d["entries"])})))')
-    if subprocess.run(ssh+[f'cd {remote} && python3 -'], input=check.encode()).returncode:
-        raise SystemExit('Shard verification failed on the instance')
+    # Every shard was hashed as it was written, so only a missing one is left to find.
+    check = ('import glob, json, sys; '
+             'have, want = len(glob.glob("replay-runtime/ground-distance/*.gd")), json.load(open("bundle.json"))["ground_tables"]; '
+             'have >= want or sys.exit(f"{have} of {want} ground-distance tables")')
+    if subprocess.run(ssh+[f'cd {remote} && python3 - && python3 code/unpack_shards.py shards.txt data --missing'],
+                      input=check.encode()).returncode:
+        raise SystemExit('The bundle on the instance is incomplete')
 
 
 def main():

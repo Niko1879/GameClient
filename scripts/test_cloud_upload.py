@@ -1,4 +1,6 @@
 """Bundles carry no shards: the uploader streams them from the bundle's shard source."""
+import hashlib
+import io
 import json
 from pathlib import Path
 import tarfile
@@ -8,6 +10,7 @@ import unittest
 
 import cloud_storage
 import cloud_upload
+import unpack_shards
 
 
 class CloudUploadTests(unittest.TestCase):
@@ -49,6 +52,31 @@ class CloudUploadTests(unittest.TestCase):
             self.assertEqual(cloud_upload.ground_tables(bundle),
                              ['replay-runtime/ground-distance/a.gd', 'replay-runtime/ground-distance/b.gd'])
             self.assertFalse(any('ground' in name for name in cloud_upload.parts(bundle, 2).__next__()))
+
+    def test_only_the_bundles_shards_are_unpacked_and_each_is_checked(self):
+        """25 Dec 2026: stored parts also hold superseded exports and dropped games, more than the instance's disk was rented for."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root, stored = Path(temporary), {name: name.encode()*500_000 for name in ('a.zip', 'old.zip', 'b.zip')}
+            stream = io.BytesIO()
+            with tarfile.open(fileobj=stream, mode='w|', bufsize=1 << 20) as archive:
+                for name, data in stored.items():
+                    member = tarfile.TarInfo(name); member.size = len(data)
+                    archive.addfile(member, io.BytesIO(data))
+            stream.write(bytes(3 << 20))  # Padding the reader must still take, or the program feeding it fails.
+            (root/'shards.txt').write_text(''.join(f'{hashlib.sha256(stored[n]).hexdigest()}  {n}\n' for n in ('a.zip', 'b.zip')))
+            wanted = unpack_shards.listing(root/'shards.txt')
+            (root/'data').mkdir()
+            self.assertEqual(unpack_shards.missing(wanted, root/'data'), ['a.zip', 'b.zip'])
+            stream.seek(0)
+            self.assertEqual(unpack_shards.unpack(stream, wanted, root/'data'), 2)
+            self.assertEqual(stream.read(), b'')
+            self.assertEqual({p.name: p.read_bytes() for p in (root/'data').iterdir()},
+                             {name: stored[name] for name in ('a.zip', 'b.zip')})
+            self.assertEqual(unpack_shards.missing(wanted, root/'data'), [])
+            (root/'again').mkdir(); stream.seek(0)
+            with self.assertRaisesRegex(ValueError, 'b.zip'):
+                unpack_shards.unpack(stream, {**wanted, 'b.zip': '0'*64}, root/'again')
+            self.assertEqual(unpack_shards.missing(wanted, root/'again'), ['b.zip'])
 
     def test_packed_parts_unpack_into_a_whole_bundle(self):
         """pack writes every file the instance needs; pull extracts bundle and ground parts into '.', the rest into data/."""

@@ -39,6 +39,13 @@ class SubsetTests(unittest.TestCase):
         self.assertEqual(result['selection']['subset']['counts'], {'validation': 1, 'rated': 2, 'included': 1})
         self.assertEqual(result['selection']['seed'], 1)
 
+    def test_present_keeps_only_games_that_have_arrived(self):
+        for e in self.document['entries']:
+            e['path'] = e['match_key']+'.zip'
+        result = subset(self.document, present={'v-low.zip', 't-high.zip', 'other.zip'})
+        self.assertEqual([e['match_key'] for e in result['entries']], ['v-low', 't-high'])
+        self.assertEqual(len(self.document['entries']), 6)
+
     def test_top_fractions_are_nested_cuts_of_the_training_matches(self):
         # Rated training matches, best first: 1500, 1450, 1100, 900.
         self.assertEqual([top_fraction_rating(self.document, f) for f in (.25, .5, .75, 1)], [1500, 1450, 1100, 900])
