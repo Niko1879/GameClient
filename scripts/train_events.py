@@ -31,7 +31,7 @@ from training_preparation import PreparationSpec, head_factor, prepare_update
 
 PRECISIONS = ('fp32', 'tf32', 'bf16', 'fp16')
 # Share of VRAM the caching allocator may reserve on Windows/HIP (see EventLearner); CUDA needs no cap.
-WINDOWS_HIP_MEMORY_FRACTION = 0.95
+WINDOWS_HIP_MEMORY_FRACTION = 0.76
 
 # Game-time buckets (minutes) for validation by phase: late-game coverage is thin.
 PHASES = ((0, 5), (5, 10), (10, 15), (15, 20), (20, 30), (30, None))
@@ -388,6 +388,8 @@ class EventLearner:
                 # Windows/HIP grants allocations past VRAM from system RAM instead of failing, so the caching
                 # allocator never frees and retries as it does on CUDA: on the 12 GB Radeon it spilled up to 11 GB
                 # (16 Nov 2026) while tensors peaked at 9.3 GB. A cap restores CUDA's free-and-retry behaviour.
+                # 0.76 (25 Dec 2026): Windows leaves one process ~9.9 of the 12 GB. At 0.95 the cached blocks outgrew
+                # that within half an hour, 2.4 GB spilled and training fell from 200 to 70 decisions/s.
                 torch.cuda.set_per_process_memory_fraction(WINDOWS_HIP_MEMORY_FRACTION)
         self.torch, self.reference = torch, reference
         self.ranks = ranks or SingleProcess()
