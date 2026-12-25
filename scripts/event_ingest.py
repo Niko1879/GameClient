@@ -148,7 +148,7 @@ def verify_prepared(dataset):
     expected = feature_identity(NeuralPolicy(data.config, parameters=False))
     if data.key != expected:
         raise ValueError('Prepared feature implementation changed')
-    for entry in data.entries:
+    for entry in data.document['entries']:
         path = data.shard_path(entry)
         _check_preparation(path, entry, data.key, entry['match_key'], entry['index']['source']['sha256'])
         # A job verifies the same shard at each step: read its members once.
@@ -173,7 +173,7 @@ def retire_exports(native_dataset, event_dataset, owned_root):
     native_path = Path(native_dataset).resolve()
     native = json.loads(native_path.read_text())
     data = verify_prepared(event_dataset)
-    prepared = {e['match_key']: e for e in data.entries}
+    prepared = {e['match_key']: e for e in data.document['entries']}
     owned_root = Path(owned_root).resolve()
     journal_path = native_path.parent/'retired-exports.json'
     prior = json.loads(journal_path.read_text()) if journal_path.exists() else None

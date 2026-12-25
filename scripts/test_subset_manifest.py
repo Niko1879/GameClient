@@ -1,7 +1,11 @@
 """Experiment manifests and the 1400+ validation selection score."""
+import json
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
-from subset_manifest import match_rating, subset, top_fraction_rating
+from subset_manifest import main, match_rating, subset, top_fraction_rating
 from train_events import selection_score
 
 
@@ -12,7 +16,7 @@ def rated(value, estimated=False):
 def entry(key, split, ratings, players=(1,)):
     """`players`: the China players whose episodes the shard holds; `ratings` covers both sides."""
     return {'match_key': key, 'split': split, 'ratings': ratings,
-            'index': {'episodes': [{'player': player} for player in players]}}
+            'episodes': [{'player': player} for player in players]}
 
 
 class SubsetTests(unittest.TestCase):
@@ -56,6 +60,35 @@ class SubsetTests(unittest.TestCase):
         for bad in ({'map_side': 8}, {'widths': {'core': 32}}):
             with self.assertRaises(ValueError):
                 subset(self.document, widths=bad)
+
+    def test_one_faction_keeps_its_players_and_the_annotation(self):
+        def game(key, split, *factions):
+            return {'match_key': key, 'split': split, 'episodes': [
+                {'player': player, 'faction': faction, 'cleaned_rows': [3]} for player, faction in enumerate(factions, 2)]}
+        document = {'config': {}, 'order_cleaning': 'v', 'entries': [
+            game('v-mixed', 'validation', 'FactionGLA', 'FactionChinaTankGeneral'), game('v-usa', 'validation', 'FactionAmerica'),
+            game('t-mixed', 'train', 'FactionChina', 'FactionAmericaLaserGeneral'), game('t-gla', 'train', 'FactionGLA'),
+            game('t-mirror', 'train', 'FactionChina', 'FactionChinaNukeGeneral')]}
+        before = json.dumps(document)
+        result = subset(document, base_faction='China')
+        self.assertEqual({e['match_key']: e.get('excluded_players') for e in result['entries']},
+                         {'v-mixed': ['2'], 't-mixed': ['3'], 't-mirror': None})
+        self.assertEqual(result['order_cleaning'], 'v')
+        self.assertEqual(result['entries'][1]['episodes'], document['entries'][2]['episodes'])
+        self.assertEqual(json.dumps(document), before)  # The source manifest is left alone.
+
+    def test_a_size_is_the_bundles(self):
+        from cloud_bundle import SIZES
+        for name, settings in SIZES.items():
+            with tempfile.TemporaryDirectory() as folder:
+                source, output = Path(folder)/'dataset.json', Path(folder)/(name+'.json')
+                source.write_text(json.dumps({**self.document, 'config': {'map_side': 16, 'core_width': 7}}))
+                with patch('sys.argv', ['subset_manifest.py', 'subset', '--source', str(source), '--output', str(output),
+                                        '--size', name]), patch('sys.stdout'):
+                    main()
+                result = json.loads(output.read_text())
+            self.assertEqual(result['config'], {'map_side': 16, **settings})
+            self.assertEqual(result['entries'], self.document['entries'])
 
 
 class SelectionScoreTests(unittest.TestCase):

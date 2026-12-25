@@ -7,28 +7,33 @@ the corpus.
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
+import functools
 import hashlib
 import json
+import math
 from pathlib import Path
+import struct
 import zipfile
+import zlib
 
 import numpy as np
 
 import order_cleaning
 from event_store import SCHEMA
-from generals_policy import ARCHITECTURE, UNRATED, apm_inputs, paced_network, rating_inputs
-from prepared_io import COMMON_FIELDS, _digest, _json_bytes
-from tensor_replay_store import ARRAY_FIELDS, LIST_FIELDS, MASK_FIELDS, decode_columns
+from generals_policy import (ARCHITECTURE, HEALTH_COLUMN, OWN_COLUMN, UNDER_ATTACK_COLUMN, UNDER_ATTACK_TICKS, UNRATED,
+                             apm_inputs, drop_unbuyable, paced_network, rating_inputs, unbuyable_sciences)
+from prepared_io import COMMON_FIELDS, _digest, _dtype, _json_bytes
+from tensor_replay_store import ARRAY_FIELDS, LIST_FIELDS, MASK_FIELDS, VERSION, decode_columns
 
 
 class _Views:
-    """A decoded column's ragged index as Python lists: one conversion per chunk."""
+    """A stored column (tensor_replay_store.Column), its ragged index as Python lists: one conversion per chunk."""
     __slots__ = ('data', 'ids', 'offsets', 'shapes', 'orders')
 
-    def __init__(self, column):
-        self.data, self.ids, self.offsets = column.data, column.ids.tolist(), column.offsets.tolist()
-        self.shapes = [tuple(shape) for shape in column.shapes.tolist()]
-        self.orders = ['F' if order else 'C' for order in column.orders.tolist()]
+    def __init__(self, data, ids, offsets, shapes, orders):
+        self.data, self.ids, self.offsets = data, ids.tolist(), offsets.tolist()
+        self.shapes = [tuple(shape) for shape in shapes.tolist()]
+        self.orders = ['F' if order else 'C' for order in orders.tolist()]
 
     def at(self, row):
         index = self.ids[row]
@@ -37,19 +42,69 @@ class _Views:
         return self.data[self.offsets[index]:self.offsets[index+1]].reshape(self.shapes[index], order=self.orders[index])
 
 
-def chunk_rows(columns, metadata, common, key):
-    """Every row of a decoded chunk, equal to tensor_replay_store.TensorRows' views.
+_stored_dtype = functools.lru_cache(maxsize=None)(_dtype)
+
+
+def read_columns(raw):
+    """({name: _Views}, row metadata) of a stored member: tensor_replay_store.decode_columns without its checks of every
+    column's ragged index, 0.7 ms a chunk instead of 4.5 (24 Dec 2026). An archive's hash is checked before its first
+    chunk is used, and the annotation pass runs the full decoder once on every chunk (EventDataset._read)."""
+    length, = struct.unpack_from('<Q', raw)
+    header = json.loads(raw[8:8+length])
+    if header['version'] != VERSION:
+        raise ValueError('Unsupported training column version')
+    base = 8+length
+
+    def array(part):
+        dtype, shape, offset, size, packed = part
+        if packed:
+            values = np.unpackbits(np.frombuffer(raw, np.uint8, size, base+offset), count=math.prod(shape),
+                                   bitorder='little').view(bool)
+            values.flags.writeable = False  # As every other column: rows share these arrays.
+        else:
+            dtype = _stored_dtype(dtype)
+            values = np.frombuffer(raw, dtype, size//dtype.itemsize, base+offset)
+        return values.reshape(shape)
+    return {name: _Views(*(array(parts[field]) for field in _Views.__slots__))
+            for name, parts in header['columns'].items()}, header['rows']
+
+
+def member_table(path):
+    """{member: (offset, stored bytes, method, CRC)} of a zip archive."""
+    with zipfile.ZipFile(path) as archive:
+        return {item.filename: (item.header_offset, item.compress_size, item.compress_type, item.CRC)
+                for item in archive.infolist()}
+
+
+def read_member(path, place):
+    """A member's bytes from its member_table entry, so a reader parses an archive's directory once a game instead of
+    once a chunk."""
+    offset, size, method, crc = place
+    with open(path, 'rb') as stream:
+        stream.seek(offset)
+        stream.seek(offset+30+sum(struct.unpack('<HH', stream.read(30)[26:])))  # The local header's name and extra field.
+        data = stream.read(size)
+    if method == zipfile.ZIP_DEFLATED:
+        data = zlib.decompress(data, -zlib.MAX_WBITS)
+    elif method != zipfile.ZIP_STORED:
+        raise ValueError('Unsupported event shard compression')
+    if zlib.crc32(data) != crc:
+        raise ValueError('Damaged event shard member')
+    return data
+
+
+def chunk_rows(views, metadata, common, key):
+    """Every row of a chunk (read_columns), equal to tensor_replay_store.TensorRows' views.
 
     TensorRows is a feature source (editing it changes the feature key), so the
     training reader builds the same rows here in one pass over the chunk.
     test_event_dataset pins the two to identical rows on stored shards.
     """
-    views = {name: _Views(column) for name, column in columns.items()}
     encoded_fields = [(name, views['e/'+name]) for name in ARRAY_FIELDS if 'e/'+name in views]
     mask_fields = [(name, views['l/'+name]) for name in MASK_FIELDS if 'l/'+name in views]
     list_fields = [(name, views['l/'+name]) for name in LIST_FIELDS if 'l/'+name in views]
     variants = {}
-    for name in columns:
+    for name in views:
         if '|' in name:
             variants.setdefault(name.partition('|')[0], []).append(views[name])
     result = []
@@ -140,6 +195,44 @@ def delay_targets(rows, end_frame=None):
             row['delay'] = (gap, True) if gap <= DELAY_CAP else (DELAY_CAP, False)
 
 
+# Retail 1.04 stamps a unit's last-damage time when it is healed as well (ActiveBody::attemptHealing, kept for its
+# CRCs), so its 'under attack' is mostly false: 6.4% of own units against 2.2% on Generals Online, half of them at full
+# health (24 Dec 2026, 60 games each). Stored rows link units (entity_tracks), so health tells the two apart.
+RETAIL_TICKS = 30
+FULL_HEALTH = .9999
+
+
+def repair_under_attack(rows):
+    """Clear retail rows' false 'under attack' flags, in place: one player's rows of a chunk, in order.
+
+    A flag stays while the unit is hurt and, as far as these rows show, was hit within UNDER_ATTACK_TICKS. A unit seen
+    for half that long without losing health counts as healed, not hit."""
+    seen, hit = {}, {}  # track -> (first frame, health) ; track -> frame its health last fell
+    cleared = 0
+    for row in rows:
+        encoded, now = row['encoded'], row['frame']
+        numeric, tracks = np.asarray(encoded['numeric']), encoded.get('entity_tracks')
+        if row['source_ticks_per_second'] != RETAIL_TICKS or tracks is None or numeric.ndim != 2:
+            continue
+        clear = []
+        for index in np.nonzero(numeric[:, OWN_COLUMN] > .5)[0].tolist():
+            track, health = int(tracks[index]), float(numeric[index, HEALTH_COLUMN])
+            first, before = seen.get(track, (now, health))
+            if health < before-1e-4:
+                hit[track] = now
+            seen[track] = first, health
+            if numeric[index, UNDER_ATTACK_COLUMN] > .5 and (
+                    health >= FULL_HEALTH
+                    or now-max(hit.get(track, first), first) >= (UNDER_ATTACK_TICKS if track in hit else UNDER_ATTACK_TICKS//2)):
+                clear.append(index)
+        if clear:
+            numeric = numeric.copy()
+            numeric[clear, UNDER_ATTACK_COLUMN] = 0
+            encoded['numeric'] = numeric
+            cleared += len(clear)
+    return cleared
+
+
 def thinned_rows(match_key, player, descriptor, share):
     """Which of a chunk's rows remain when each no-op row is kept with probability `share`, or None for all.
 
@@ -153,19 +246,77 @@ def thinned_rows(match_key, player, descriptor, share):
     return ~noops | (np.random.default_rng(int.from_bytes(digest[:8], 'little')).random(count) < share)
 
 
-# Games' shared map data kept decoded: sequence training reads one game per lane at a time.
-SHARED_GAMES = 1024
+# Games' shared map data kept decoded (~0.5 MB each): sequence training reads one game per lane at a time.
+SHARED_GAMES = 256
+# A decoded chunk's cost to the readers' caches: its stored arrays, plus Python's rows and labels around them.
+DECODED_COST = 3
+# windows() groups chunks before opening them: ~45 KB of arrays a row.
+ROW_BYTES = 45_000
+
+
+def training_entry(entry):
+    """A prepared shard's entry as training uses it: the shard's index becomes each episode's rows per chunk.
+
+    A full index is ~18 KB of JSON a game (every chunk's name and hash, the export's audit): for the 165,000 games of
+    24 Dec 2026 a 3 GB manifest that took 7.7 GB in every reader process. What is left out follows from the counts
+    (checked here) or is covered by the archive's hash, which a reader checks before its first read. Catalogue and
+    ingestion manifests keep the full index: it is their proof."""
+    index = entry['index']
+    if hashlib.sha256(_json_bytes(index)).hexdigest() != entry['index_sha256']:
+        raise ValueError('Event dataset index proof mismatch')
+    episodes = []
+    for episode in index['episodes']:
+        kept = {name: episode.get(name) for name in ('player', 'slot', 'faction', 'commands', 'ticks', 'shared')}
+        kept['rows'] = [chunk['rows'] for chunk in episode['chunks']]
+        if any(chunk['noops'].strip('0') for chunk in episode['chunks']):
+            kept['noops'] = [chunk['noops'] for chunk in episode['chunks']]
+        if (index['shared'][episode['shared']]['member'] != shared_member(kept)
+                or any(chunk[name] != value for number, chunk in enumerate(episode['chunks'])
+                       for name, value in descriptor_of(kept, number).items())):
+            raise ValueError('Event shard members are not where training looks for them')
+        episodes.append(kept)
+    return {**{name: value for name, value in entry.items() if name not in ('index', 'index_sha256')},
+            'legality_key': index['legality_key'], 'episodes': episodes}
+
+
+def _stamp(path):
+    info = path.stat()
+    return info.st_size, info.st_mtime_ns
+
+
+def shared_member(episode):
+    return f"shared/{int(episode['shared']):04d}.bin"
+
+
+def descriptor_of(episode, number):
+    """Chunk `number` of a training entry's episode."""
+    result = {'member': f"chunks/{int(episode['shared']):04d}/{number:06d}.bin", 'rows': episode['rows'][number]}
+    if 'noops' in episode:
+        result.update(start=sum(episode['rows'][:number]), noops=episode['noops'][number])
+    return result
 
 
 class EventDataset:
     def __init__(self, manifest, *, annotating=False):
-        self.path = Path(manifest).resolve()
-        self.digest = _digest(self.path)
-        self.document = json.loads(self.path.read_text())
+        path = Path(manifest).resolve()
+        self._open(path, json.loads(path.read_text()), annotating)
+        self.digest = _digest(path)
+
+    @classmethod
+    def of_document(cls, path, document, *, annotating=False):
+        """The dataset of a manifest already in memory; its shards are next to `path`."""
+        dataset = cls.__new__(cls)
+        dataset._open(Path(path).resolve(), document, annotating)
+        dataset.digest = None
+        return dataset
+
+    def _open(self, path, document, annotating):
+        self.path, self.document = path, document
         if (self.document.get('kind') != 'generals_event_dataset' or self.document.get('schema') != SCHEMA
                 or self.document.get('complete') is False):
             raise ValueError('Unsupported event dataset')
         self.config = self.document['config']
+        self.unbuyable = unbuyable_sciences(self.config)
         if self.config.get('architecture') != ARCHITECTURE:
             raise ValueError('Not an event policy dataset')
         # No-op rows kept per second of game time (subset_manifest --snapshot-rate), at most the stored rate.
@@ -180,17 +331,15 @@ class EventDataset:
         # order_cleaning.py annotate writes (annotating=True is that pass: it reads without the counts).
         self.cleaning, self.annotating, self.cleaning_counts = order_cleaning.enabled(self.config), annotating, Counter()
         seen, keys = set(), set()
-        for entry in self.document['entries']:
-            if hashlib.sha256(_json_bytes(entry['index'])).hexdigest() != entry['index_sha256']:
-                raise ValueError('Event dataset index proof mismatch')
+        self.entries = [training_entry(entry) if 'index' in entry else entry for entry in self.document['entries']]
+        for entry in self.entries:
             match = entry['match_key']
             if match in seen or entry['split'] not in ('train', 'validation', 'test'):
                 raise ValueError('Duplicate match or invalid whole-match split')
-            seen.add(match); keys.add(entry['index']['legality_key'])
+            seen.add(match); keys.add(entry['legality_key'])
         if len(keys) != 1:
             raise ValueError('Event dataset mixes feature identities')
         self.key = next(iter(keys))
-        self.entries = self.document['entries']
         self.verified, self.shared = {}, OrderedDict()
         self._episodes, self._counts, self._chunks = {}, {}, OrderedDict()
 
@@ -200,86 +349,105 @@ class EventDataset:
             raise ValueError('Event shard path escapes dataset directory')
         return path
 
+    def matches(self, split):
+        """The entries of a split, in index order. 'probe': a fixed random choice of training matches, as many as the
+        validation split has. Scored the same way, they show what the network has memorised (train_events --probe)."""
+        if split == 'probe':
+            def draw(source):
+                return hashlib.sha256(('probe|'+self.entries[source]['match_key']).encode()).digest()
+            return sorted(sorted(self.matches('train'), key=draw)[:len(self.matches('validation'))])
+        return [source for source, entry in enumerate(self.entries) if entry['split'] == split]
+
     def chunks(self, split):
-        for source, entry in enumerate(self.entries):
-            if entry['split'] != split:
-                continue
+        for source in self.matches(split):
+            entry = self.entries[source]
             # Players below the selection's rating floor (run_prepared_training.selection, 17 Nov 2026): the floor is
             # per player, so a weaker China player in a China-vs-China match is not supervised.
             excluded = set(entry.get('excluded_players', ()))
-            for episode in entry['index']['episodes']:
+            for episode in entry['episodes']:
                 if str(episode['player']) in excluded:
                     continue
-                for descriptor in episode['chunks']:
-                    yield source, episode['shared'], descriptor
+                for number in range(len(episode['rows'])):
+                    yield source, episode['shared'], descriptor_of(episode, number)
+
+    def episode(self, source, shared):
+        return next(item for item in self.entries[source]['episodes'] if item['shared'] == shared)
 
     def kept_rows(self, reference):
-        """thinned_rows of one chunk reference."""
+        """thinned_rows of one chunk reference; None when the chunk has no no-op rows to thin."""
         source, shared, descriptor = reference
-        entry = self.entries[source]
-        episode = next(item for item in entry['index']['episodes'] if item['shared'] == shared)
-        return thinned_rows(entry['match_key'], episode['player'], descriptor, self.noop_share)
+        if 'noops' not in descriptor:
+            return None
+        return thinned_rows(self.entries[source]['match_key'], self.episode(source, shared)['player'], descriptor,
+                            self.noop_share)
 
-    def chunk_size(self, reference):
-        """Rows read() returns for this chunk, known before decoding it."""
+    def chunk_sizes(self, source, episode):
+        """Rows read() returns for each chunk of an episode, known before decoding any."""
         if self.cleaning:
             if self.document.get('order_cleaning') != order_cleaning.VERSION:
                 raise ValueError(f'Order cleaning needs a manifest annotated with {order_cleaning.VERSION} '
                                  '(python scripts/order_cleaning.py annotate MANIFEST)')
-            return self.entries[reference[0]]['cleaned_rows'][reference[2]['member']]
-        kept = self.kept_rows(reference)
-        return reference[2]['rows'] if kept is None else int(kept.sum())
+            return episode['cleaned_rows']
+        if 'noops' not in episode:
+            return episode['rows']
+        kept = (self.kept_rows((source, episode['shared'], descriptor_of(episode, number)))
+                for number in range(len(episode['rows'])))
+        return [rows if mask is None else int(mask.sum()) for rows, mask in zip(episode['rows'], kept)]
 
     def read(self, reference, cleaning_counts=None, raw=False):
         """raw: without order cleaning (the annotation pass cleans whole episodes itself)."""
+        return self._read(reference, cleaning_counts, raw)[0]
+
+    def _read(self, reference, cleaning_counts=None, raw=False):
+        """(rows, bytes of the chunk's stored arrays)."""
         source, shared, descriptor = reference
-        entry = self.entries[source]
-        path = self.shard_path(entry)
-        stamp = path.stat().st_size, path.stat().st_mtime_ns
+        entry, episode = self.entries[source], self.episode(source, shared)
         if source not in self.verified:
+            path = self.shard_path(entry)
+            stamp = _stamp(path)
             if _digest(path) != entry['archive_sha256']:
                 raise ValueError('Event shard integrity mismatch')
-            self.verified[source] = stamp
-        elif self.verified[source] != stamp:
+            self.verified[source] = path, stamp
+        path, stamp = self.verified[source]
+        if _stamp(path) != stamp:
             raise ValueError('Event shard changed while training')
 
-        def read_member(archive, item):
-            if archive.getinfo(item['member']).file_size != item['bytes']:
-                raise ValueError('Event column size mismatch')
-            raw = archive.read(item['member'])
-            if hashlib.sha256(raw).hexdigest() != item['sha256']:
-                raise ValueError('Event column hash mismatch')
-            return decode_columns(raw)
-
-        with zipfile.ZipFile(path) as archive:
-            identity = source, shared
-            if identity not in self.shared:
-                columns, meta = read_member(archive, entry['index']['shared'][shared])
-                common = {name: column.at(0) for name, column in columns.items()}
-                common.update(meta[0])
-                self.shared[identity] = common
-                # Immutable map working sets, one per game a sequence lane may be reading.
-                while len(self.shared) > SHARED_GAMES:
-                    self.shared.popitem(last=False)
-            self.shared.move_to_end(identity)
-            columns, metadata = read_member(archive, descriptor)
+        # The archive's hash covers every member; reading one checks its own CRC as well.
+        identity = source, shared
+        if identity not in self.shared:
+            places = member_table(path)
+            columns, meta = read_columns(read_member(path, places[shared_member(episode)]))
+            common = {name: column.at(0) for name, column in columns.items()}
+            common.update(meta[0])
+            self.shared[identity] = common, places
+            # Immutable map working sets, one per game a sequence lane may be reading.
+            while len(self.shared) > SHARED_GAMES:
+                self.shared.popitem(last=False)
+        self.shared.move_to_end(identity)
+        common, places = self.shared[identity]
+        stored = read_member(path, places[descriptor['member']])
+        if self.annotating:
+            decode_columns(stored)  # Checks every column, once per chunk of the dataset.
+        columns, metadata = read_columns(stored)
         if len(metadata) != descriptor['rows']:
             raise ValueError('Event column row count mismatch')
-        rows = chunk_rows(columns, metadata, self.shared[identity], self.key)
+        rows = chunk_rows(columns, metadata, common, self.key)
+        repair_under_attack(rows)
+        for row in rows:
+            drop_unbuyable(row['encoded'], self.unbuyable)
         end_frame = max((row['frame'] for row in rows), default=None)  # the chunk's span, before no-op thinning
         kept = self.kept_rows(reference)
         if kept is not None:
             rows = [row for row, keep in zip(rows, kept.tolist()) if keep]
         if self.cleaning and not raw:
-            drops = {index: rule for index, rule in entry.get('cleaned_drops', {}).get(descriptor['member'], ())}
+            drops = {index: rule for index, rule in episode.get('cleaned_drops', {}).get(descriptor['member'], ())}
             rows = order_cleaning.clean(rows, self.config, self.cleaning_counts if cleaning_counts is None else cleaning_counts,
                                         drops)
-            if not self.annotating and len(rows) != self.chunk_size(reference):
+            if not self.annotating and len(rows) != self.chunk_sizes(source, episode)[int(Path(descriptor['member']).stem)]:
                 raise ValueError('Order cleaning disagrees with the manifest annotation')
         # After thinning (it drops no-op rows only) and cleaning: the delay runs to the next kept order.
         if paced_network(self.config):
             delay_targets(rows, end_frame)
-        episode = next(item for item in entry['index']['episodes'] if item['shared'] == shared)
         # The acting player's own pace: the true value for reporting, the input unless blanked.
         pace = episode_apm(episode)
         shown = None if pace is None or apm_blanked(entry['match_key'], episode['player']) else pace
@@ -302,7 +470,7 @@ class EventDataset:
             row['rating'] = rating['rating'] if isinstance(rating, dict) else rating
             # Reporting only: names the match of an extreme-loss decision (train_events outliers).
             row['match_key'] = entry['match_key']
-        return rows
+        return rows, len(stored)
 
     def windows(self, split, *, seed, epoch, buffer_bytes=64*1024*1024):
         """Shuffled chunk references grouped into byte-bounded windows.
@@ -317,7 +485,7 @@ class EventDataset:
         windows, current, size = [], [], 0
         for ordinal in order:
             reference = chunks[int(ordinal)]
-            estimate = reference[2]['bytes']*3
+            estimate = reference[2]['rows']*ROW_BYTES*DECODED_COST
             if current and size+estimate > buffer_bytes:
                 windows.append(current); current, size = [], 0
             current.append(reference); size += estimate
@@ -360,24 +528,22 @@ class EventDataset:
     # Sequence training (notes/plan.md Â§2): lanes of consecutive decisions, one episode at a time.
 
     def episodes(self, split):
-        """The split's training units in index order: (chunk references in game order, rows).
+        """The split's training units in index order: ((entry, the episode's place in it), rows).
 
         An episode is one supervised player's decisions in one match; below-floor players'
         episodes stay skipped, as in chunks()."""
         cached = self._episodes.get(split)
         if cached is None:
             cached, counts = [], []
-            for source, entry in enumerate(self.entries):
-                if entry['split'] != split:
-                    continue
+            for source in self.matches(split):
+                entry = self.entries[source]
                 excluded = set(entry.get('excluded_players', ()))
-                for episode in entry['index']['episodes']:
+                for place, episode in enumerate(entry['episodes']):
                     if str(episode['player']) in excluded:
                         continue
-                    chunks = [(source, episode['shared'], descriptor) for descriptor in episode['chunks']]
-                    sizes = [self.chunk_size(reference) for reference in chunks]
+                    sizes = self.chunk_sizes(source, episode)
                     if sum(sizes):
-                        cached.append((chunks, sum(sizes)))
+                        cached.append(((source, place), sum(sizes)))
                         counts.append(sizes)
             self._episodes[split], self._counts[split] = cached, counts
         return cached
@@ -427,16 +593,20 @@ class EventDataset:
     def episode_rows(self, split, number, start, stop, cache_bytes=256*1024*1024):
         """Rows [start, stop) of one episode, in game order.
 
-        Decoded chunks stay in a least-recently-used cache of about cache_bytes (three times their
+        Decoded chunks stay in a least-recently-used cache of about cache_bytes (DECODED_COST times their
         stored size each), so a lane reading its episode across updates decodes each chunk once."""
-        chunks, _ = self.episodes(split)[number]
+        (source, place), _ = self.episodes(split)[number]
+        episode = self.entries[source]['episodes'][place]
         rows, offset = [], 0
-        for reference, count in zip(chunks, self._counts[split][number]):
-            if offset < stop and offset+count > start:
-                key = reference[0], reference[2]['member']
+        for chunk, count in enumerate(self._counts[split][number]):
+            if offset >= stop:
+                break
+            if offset+count > start:
+                key = source, place, chunk
                 cached = self._chunks.get(key)
                 if cached is None:
-                    cached = self._chunks[key] = (self.read(reference), reference[2]['bytes']*3)
+                    values, stored = self._read((source, episode['shared'], descriptor_of(episode, chunk)))
+                    cached = self._chunks[key] = (values, stored*DECODED_COST)
                     while len(self._chunks) > 1 and sum(item[1] for item in self._chunks.values()) > cache_bytes:
                         self._chunks.popitem(last=False)
                 self._chunks.move_to_end(key)

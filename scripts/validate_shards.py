@@ -87,13 +87,17 @@ def catalogue_pass(limit=None):
     from generals_policy import NeuralPolicy
     from replay_catalog import document_bytes
     from replay_cleaning import player_ratings, selection_filter
+    from genonline_conversion import RELEASES
+    from replay_conversion import accepted_engines
     from retail_conversion import RETAIL_ENGINE_SHA
     import run_prepared_training as runner
 
     config = json.loads((ROOT/'replay-runtime/policy.json').read_text(encoding='utf-8-sig'))
     key = feature_identity(NeuralPolicy(config, parameters=False))
     live_engine = file_digest(runner.ENGINE)
-    engines = {live_engine: 'pinned', RETAIL_ENGINE_SHA: 'retail'}
+    live_engines = accepted_engines(live_engine)
+    engines = {live_engine: 'pinned', **{sha: 'earlier pin '+sha[:8] for sha in live_engines[1:]},
+               RETAIL_ENGINE_SHA: 'retail', **{r['engine_sha256']: name for name, r in RELEASES.items()}}
 
     db = sqlite3.connect(f'file:{CATALOG.as_posix()}?mode=ro', uri=True, timeout=60)
     db.row_factory = sqlite3.Row
@@ -104,8 +108,9 @@ def catalogue_pass(limit=None):
             if row['feature_key'] != key or row['engine_sha256'] not in engines:
                 out_of_scope[f"{row['feature_key'][:12]}/{(row['engine_sha256'] or 'none')[:12]}"] += row['n']
         rows = [dict(row) for row in db.execute(
-            'SELECT * FROM prepared_shard WHERE available=1 AND feature_key=? AND engine_sha256 IN (?,?)',
-            (key, *engines))]
+            'SELECT * FROM prepared_shard WHERE available=1 AND feature_key=? AND engine_sha256 IN ('
+            + ','.join('?' for _ in engines)+')', (key, *engines))]
+        rows = runner.newest_exports(rows, tuple(engines))
         if limit is not None:  # A spread-out sample: hash order mixes engines and sizes.
             rows = sorted(rows, key=lambda row: row['archive_sha256'])[:limit]
         registered = {Path(r[0]).name for r in db.execute('SELECT storage_path FROM prepared_shard')}
@@ -156,7 +161,7 @@ def catalogue_pass(limit=None):
             # Every shard trains under the live engine's deployment (run_prepared_training.document
             # refuses a selection that mixes deployments), whichever engine exported it.
             deployment = profiles[row['profile_id']].get('deployment') or {}
-            if deployment.get('engine_sha256') != live_engine:
+            if deployment.get('engine_sha256') not in live_engines:
                 problems.append(f"profile: deployment engine {str(deployment.get('engine_sha256'))[:12]} "
                                 f"is not the live engine {live_engine[:12]}")
             if entry is not None:
@@ -230,7 +235,7 @@ def _non_finite(value, where, problems):
 
 def check_shard(job):
     from enemy_side import match_factions
-    from event_dataset import EventDataset
+    from event_dataset import EventDataset, training_entry
     from event_store import SCHEMA
     from training_preparation import prepare_update
 
@@ -275,6 +280,10 @@ def check_shard(job):
                 problems.append(f'zip: members differ from index (missing {missing[:3]}, extra {extra[:3]})')
             if hashlib.sha256(archive.read('index.json')).hexdigest() != entry['index_sha256']:
                 problems.append('zip: index.json does not match the registered index proof')
+            for item in (*index['shared'].values(), *(chunk for episode in index['episodes'] for chunk in episode['chunks'])):
+                raw = archive.read(item['member'])
+                if len(raw) != item['bytes'] or hashlib.sha256(raw).hexdigest() != item['sha256']:
+                    problems.append(f"zip: {item['member']} does not match the index")
     except Exception as error:  # noqa: BLE001
         problems.append(f'structure: {type(error).__name__}: {error}')
     if problems:
@@ -284,13 +293,14 @@ def check_shard(job):
     dataset = object.__new__(EventDataset)
     dataset.path = DATA/'.shard-validation.json'
     # Every attribute read() uses (EventDataset.__init__): raw rows, no order cleaning, no-op rows kept.
-    dataset.entries, dataset.key, dataset.verified, dataset.shared = [entry], _KEY, {}, OrderedDict()
+    dataset.entries, dataset.key, dataset.verified, dataset.shared = [], _KEY, {}, OrderedDict()
     dataset.config, dataset.noop_share = {}, 1.0
     dataset.cleaning, dataset.annotating, dataset.cleaning_counts = False, False, Counter()
     try:
         factions = match_factions(index['source']['original_replay'])
         entry['faction_identities'] = ([list(_SPEC.reference.encoder.identity.player_identity(f)) for f in factions]
                                        if factions else None)
+        dataset.entries = [training_entry(entry)]
     except Exception as error:  # noqa: BLE001
         problems.append(f'enemy identity: {type(error).__name__}: {error}')
         return result()

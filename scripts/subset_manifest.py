@@ -17,6 +17,10 @@ own directory.
       --output data/top10.json --min-rating 1574
   python -B code/subset_manifest.py subset --source data/dataset.json \\
       --output data/wide.json --widths '{"map_hidden": 64}'
+  # the other size of cloud_bundle.py, or one faction's players for a fine-tune, from the same shards and annotation;
+  # then RUN=run-medium DATASET=data/medium.json EPOCHS=1 bash train.sh
+  python -B code/subset_manifest.py subset --source data/dataset.json --output data/medium.json --size medium
+  python -B code/subset_manifest.py subset --source data/dataset.json --output data/china.json --base-faction China
 """
 from __future__ import annotations
 
@@ -37,7 +41,7 @@ def match_rating(entry):
     The opponent's rating says nothing about the demonstrations, so it is not used.
     """
     ratings = entry.get('ratings', {})
-    values = [ratings[player]['rating'] for player in {str(episode['player']) for episode in entry['index']['episodes']}
+    values = [ratings[player]['rating'] for player in {str(episode['player']) for episode in entry['episodes']}
               if ratings.get(player) is not None and ratings[player]['rating'] is not None]
     return max(values) if values else None
 
@@ -55,8 +59,9 @@ def top_fraction_rating(document, fraction):
     return ratings[max(1, round(fraction*len(ratings)))-1]
 
 
-def subset(document, *, min_rating=None, top_fraction=None, include=(), widths=None, snapshot_rate=None):
-    """A new dataset document: every validation entry, the training entries that pass."""
+def subset(document, *, min_rating=None, top_fraction=None, include=(), widths=None, snapshot_rate=None, base_faction=None):
+    """A new dataset document: every validation entry, the training entries that pass. base_faction keeps only that
+    faction's players, in the validation games too (the shared model's by_general scores the same decisions)."""
     include = set(include)
     if widths and not model_only(widths):
         raise ValueError('Only model settings may change, not: '+', '.join(sorted(set(widths) & DATA_CONFIG)))
@@ -77,6 +82,10 @@ def subset(document, *, min_rating=None, top_fraction=None, include=(), widths=N
     result = {**document, 'entries': kept, 'config': {**document['config'], **(widths or {})}}
     if snapshot_rate is not None:  # No-op rows kept per second (event_dataset thins at load).
         result['snapshot_rate'] = snapshot_rate
+    if base_faction is not None:
+        from run_prepared_training import keep_base
+        result['entries'] = [dict(entry) for entry in kept]
+        counts['base_faction'] = keep_base(result, base_faction)
     result['selection'] = {**document.get('selection', {}),
                            'subset': dict(min_rating=min_rating, top_fraction=top_fraction, include_sha256=hashlib.sha256(
                                json.dumps(sorted(include)).encode()).hexdigest(), widths=widths or {}, counts=counts)}
@@ -111,6 +120,8 @@ def main():
                       help='Instead: the top share of training matches by that rating, e.g. 0.1 (nested cuts)')
     make.add_argument('--include', help='JSON list of match keys kept in training regardless of rating')
     make.add_argument('--widths', help='JSON object of model-only widths')
+    make.add_argument('--size', choices=('medium', 'large'), help='The network of this size (cloud_bundle.SIZES)')
+    make.add_argument('--base-faction', choices=('China', 'USA', 'GLA'), help="Only this faction's players (a fine-tune)")
     make.add_argument('--snapshot-rate', type=float, help='Thin the no-op rows to this many per second of game time')
     args = parser.parse_args()
     if args.command == 'curated-keys':
@@ -122,9 +133,11 @@ def main():
     if output.parent != source.parent or output == source:
         raise ValueError('Write the subset next to (not over) its source: shard paths are relative to it')
     document = json.loads(source.read_text())
+    from cloud_bundle import SIZES
+    widths = {**(SIZES[args.size] if args.size else {}), **(json.loads(args.widths) if args.widths else {})}
     result = subset(document, min_rating=args.min_rating, top_fraction=args.top_fraction,
                     include=json.loads(Path(args.include).read_text()) if args.include else (),
-                    widths=json.loads(args.widths) if args.widths else None, snapshot_rate=args.snapshot_rate)
+                    widths=widths, snapshot_rate=args.snapshot_rate, base_faction=args.base_faction)
     output.write_text(json.dumps(result))
     print(json.dumps(result['selection']['subset']))
 

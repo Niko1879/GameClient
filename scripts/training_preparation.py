@@ -6,6 +6,8 @@ learner's stager maps 'float' to its own precision.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import functools
 import os
 
 import numpy as np
@@ -80,40 +82,48 @@ def available_actions(spec, row):
     return spec.reference.verb_mask(row)
 
 
-def visibility_shares(visibility, side, dtype):
-    """(batch, 3, pooled area): each visibility category's share of the pooled pixel (map_planes)."""
+def visibility_counts(visibility, side):
+    """(batch, 3, pooled area) uint8: the stored pixels of each visibility category in the pooled pixel. The networks
+    divide by MAP_POOL**2 (map_planes' shares) on the device: as floats these were a sixth of a prepared update."""
     coarse = side//MAP_POOL
     grid = visibility.reshape(len(visibility), side, side)
-    shares = np.zeros((len(visibility), 3, coarse, coarse), dtype=np.uint8)
+    counts = np.empty((len(visibility), 3, coarse, coarse), dtype=np.uint8)
     for category in range(3):
-        present = (grid == category).astype(np.uint8)
-        for y in range(MAP_POOL):
-            for x in range(MAP_POOL):  # Strided sums: far cheaper than a sum over two block axes.
-                shares[:, category] += present[:, y::MAP_POOL, x::MAP_POOL]
-    return (shares.astype(dtype)/MAP_POOL**2).reshape(len(visibility), 3, coarse*coarse)
+        present = (grid == category).view(np.uint8)
+        # Whole rows first, then every MAP_POOL-th column: far cheaper than a sum over two block axes.
+        rows = functools.reduce(np.add, (present[:, y::MAP_POOL] for y in range(MAP_POOL)))
+        counts[:, category] = functools.reduce(np.add, (rows[:, :, x::MAP_POOL] for x in range(MAP_POOL)))
+    return counts.reshape(len(visibility), 3, coarse*coarse)
 
 
-_POOLED_TERRAIN = {}
+# Players' games kept: more than a reader's lanes play at once, or an inference server's games.
+STATIC_PLANES = 256
+_STATIC_PLANES = OrderedDict()
 
 
-def pooled_terrain(terrain, side):
-    """pool_grid of a map_static, kept per array: the inference server sees each game's terrain array on every look.
-    The cache holds the array itself, so its id cannot be reused while cached."""
-    hit = _POOLED_TERRAIN.get(id(terrain))
+def static_planes(spec, row, side):
+    """(key, planes): a row's static map planes on the network's grid, kept for the games in play.
+
+    The key holds values and the address of the stored map, which the row itself keeps alive. The address of a derived
+    array would not do: once a cache drops it, another game's array can take it over within the same batch (found
+    24 Dec 2026: 2% of the rows of 64-game parts got another game's terrain; relative positions only, never trained on)."""
+    from relative_positions import relative, relative_static, static_key
+    terrain, placed = row['map_static'], relative(spec.config)
+    key = (id(terrain), side, np.dtype(spec.float_dtype).str, *(static_key(row) if placed else ()))
+    hit = _STATIC_PLANES.get(key)
     if hit is None or hit[0] is not terrain:
-        if len(_POOLED_TERRAIN) >= 64:
-            _POOLED_TERRAIN.clear()
-        hit = _POOLED_TERRAIN[id(terrain)] = (terrain, pool_grid(np.asarray(terrain).T, side).T)
-    return hit[1]
-
-
-def torch_uint8():
-    import torch
-    return torch.uint8
+        full = relative_static(row) if placed else np.asarray(terrain)
+        hit = _STATIC_PLANES[key] = (terrain, pool_grid(full.T, side).T.astype(spec.float_dtype))
+        if len(_STATIC_PLANES) > STATIC_PLANES:
+            _STATIC_PLANES.popitem(last=False)
+    _STATIC_PLANES.move_to_end(key)
+    return key, hit[1]
 
 
 def encode_values(spec, encoded):
-    """Pad only this chunk's entity dimension; padding never enters attention/pooling."""
+    """({input: (array, device dtype)}, padded entities). Pads only this chunk's entity dimension; padding never enters
+    attention/pooling. Arrays are as narrow as the values allow: an update of 15,360 rows is gigabytes, in the readers'
+    shared memory and twice on the device (the update in use and the one staged behind it)."""
     batch, count = len(encoded), max(len(row['numeric']) for row in encoded)
     side = spec.config['map_side']*SCATTER_SCALE  # Stored grids; the network reads them pooled (MAP_POOL).
     numeric_size = encoded[0]['numeric'].shape[1] + encoded[0]['extra_numeric'].shape[1]
@@ -129,21 +139,21 @@ def encode_values(spec, encoded):
     pixels, owners = types.copy(), np.full_like(types, -1)
     queue_slots = encoded[0]['queue_units'].shape[1]
     # Padding entities hold empty queues: no unit (-1), no upgrade (0).
-    queue_units = np.full((batch, count, queue_slots), -1, dtype=np.int64)
-    queue_upgrades = np.zeros((batch, count, queue_slots), dtype=np.int64)
+    queue_units = np.full((batch, count, queue_slots), -1, dtype=np.int32)
+    queue_upgrades = np.zeros((batch, count, queue_slots), dtype=np.int32)
     # Entities outside the four count planes, including padding, land in a fifth that is discarded.
     channels = np.full_like(types, 4)
     # Rows of one game share their terrain; stage it once per game in this microbatch.
     statics, static_index, static_ids = [], np.zeros(batch, dtype=np.int64), {}
     slots = encoded[0]['entity_upgrades'].shape[1]
-    upgrades = np.zeros((batch, count, slots), dtype=np.int64)
+    upgrades = np.zeros((batch, count, slots), dtype=np.int32)
     command_slots = encoded[0]['entity_commands'].shape[1]
-    commands = np.zeros((batch, count, command_slots), dtype=np.int64)
+    commands = np.zeros((batch, count, command_slots), dtype=np.int32)
     command_states = np.zeros((batch, count, command_slots, 2), dtype=spec.float_dtype)
     valid, real, own, visible = [np.zeros((batch, count), dtype=bool) for _ in range(4)]
     # Relative positions (relative_positions, model-only): the replaced inputs, per row; the rows keep absolute
     # positions for scattering and effect painting below.
-    from relative_positions import idle_builder_plane, relative, relative_static, relative_view
+    from relative_positions import idle_builder_plane, relative, relative_view
     views = [relative_view(spec.config, row) for row in encoded] if relative(spec.config) else None
     for index, row in enumerate(encoded):
         length = len(row['numeric'])
@@ -162,11 +172,11 @@ def encode_values(spec, encoded):
         entities = row['entity_count'] if 'entity_count' in row else len(row['entities'])
         real[index, :entities] = True
         channels[index, :entities] = count_channels(row['numeric'], entities)
-        terrain = row['map_static'] if views is None else relative_static(row)
-        if id(terrain) not in static_ids:
-            static_ids[id(terrain)] = len(statics)
-            statics.append(pooled_terrain(terrain, side))
-        static_index[index] = static_ids[id(terrain)]
+        game, planes = static_planes(spec, row, side)
+        if game not in static_ids:
+            static_ids[game] = len(statics)
+            statics.append(planes)
+        static_index[index] = static_ids[game]
         own[index, :length] = row['own']
         cached = row.get('_training_legality')
         if cached is not None and cached['key'] == spec.legality_key:
@@ -177,17 +187,17 @@ def encode_values(spec, encoded):
     enemy = real & ~own & (owners >= 2)
     neutral = real & ~own & (owners < 2)
     values = {'numeric': (numeric, 'float'), 'types': (types, 'int64'),
-        'queue_units': (queue_units, 'int64'), 'queue_upgrades': (queue_upgrades, 'int64'),
+        'queue_units': (queue_units, 'int32'), 'queue_upgrades': (queue_upgrades, 'int32'),
         'scatter_pixels': (pixels, 'int64'),
         'valid': (valid, 'bool'), 'real': (real, 'float'),
         'pool_own': (own, 'bool'), 'pool_visible': (enemy & visible, 'bool'),
         'pool_hidden': (enemy & ~visible, 'bool'), 'pool_neutral': (neutral, 'bool'),
         'map_channels': (channels, 'int64'),
         'map_statics': (np.stack(statics), 'float'), 'map_static_index': (static_index, 'int64'),
-        'map_visibility': (visibility_shares(np.stack([row['map_visibility'] for row in encoded]), side, spec.float_dtype), 'float'),
+        'map_visibility': (visibility_counts(np.stack([row['map_visibility'] for row in encoded]), side), 'uint8'),
         'scalars': (np.stack([scalar_inputs(spec.config, row) for row in encoded]), 'float'),
-        'entity_upgrades': (upgrades, 'int64'),
-        'entity_commands': (commands, 'int64'), 'entity_command_states': (command_states, 'float'),
+        'entity_upgrades': (upgrades, 'int32'),
+        'entity_commands': (commands, 'int32'), 'entity_command_states': (command_states, 'float'),
         'player_flags': (np.stack([row['player_flags'] for row in encoded]), 'float'),
         'available_actions': (np.stack([available_actions(spec, row) for row in encoded]), 'float'),
         'identities': ([row['player_identity'] for row in encoded], 'int64'),
@@ -217,8 +227,8 @@ def encode_values(spec, encoded):
         # Unit-pair distance buckets for the attention bias (relative_positions.pair_buckets), uint8 to the device.
         from relative_positions import pair_buckets
         buckets = [pair_buckets(row, count) for row in encoded]
-        values['ground_buckets'] = np.stack([g for g, _ in buckets]), torch_uint8()
-        values['line_buckets'] = np.stack([l for _, l in buckets]), torch_uint8()
+        values['ground_buckets'] = np.stack([g for g, _ in buckets]), 'uint8'
+        values['line_buckets'] = np.stack([l for _, l in buckets]), 'uint8'
     values.update(effect_numeric=(effect_numeric, 'float'), effect_types=(effect_types, 'int64'),
                   effect_powers=(effect_powers, 'int64'), effect_valid=(effect_valid, 'bool'),
                   effect_pixels=(effect_pixels, 'int64'), effect_placed=(effect_placed, 'float'))
@@ -246,7 +256,10 @@ def encode_values(spec, encoded):
         for position, item in enumerate(rows):
             index[position, :len(item)], present[position, :len(item)] = item, True
         values[f'group{group}_index'], values[f'group{group}_valid'] = (index, 'int64'), (present, 'bool')
-    return values, numeric
+    # Encoded float64 columns take the learner's precision here rather than at the upload: the same single rounding.
+    values = {name: (value.astype(spec.float_dtype) if dtype == 'float' and value.dtype == np.float64 else value, dtype)
+              for name, (value, dtype) in ((name, (np.asarray(value), dtype)) for name, (value, dtype) in values.items())}
+    return values, count
 
 
 def teacher_plan(spec, encoded, teachers, entity_count):
@@ -278,7 +291,10 @@ def teacher_plan(spec, encoded, teachers, entity_count):
     add('actions', actions)
     command_rows = np.asarray([i for i, target in enumerate(teachers) if target['kind'] not in UNITLESS_KINDS], dtype=np.int64)
     add('command_rows', command_rows)
-    plan = {'values': values, 'categories': categories, 'command_rows': command_rows,
+    # Every order, also one without units (a science purchase): the rows whose decision the paced networks score.
+    order_rows = np.asarray([i for i, target in enumerate(teachers) if target['kind'] != 'wait'], dtype=np.int64)
+    add('order_rows', order_rows)
+    plan = {'values': values, 'categories': categories, 'command_rows': command_rows, 'order_count': len(order_rows),
             'command_count': len(command_rows), 'batch': len(teachers), 'unit_tokens': 0}
     for name in ('slot', 'target', 'angle', 'spatial'):
         plan[name+'_rows'] = np.zeros(0, dtype=np.int64)
@@ -379,10 +395,10 @@ def head_counts(plan):
 
 
 def acting_general(row):
-    """The acting player's general ('vanilla', 'tank', 'nuke', ...), for reporting only (train_events by_general)."""
-    from generals_identity import GENERALS
+    """The acting player's side ('China vanilla', 'USA laser', ...), for reporting only (train_events by_general)."""
+    from generals_identity import BASE_FACTIONS, GENERALS
     identity = row.get('encoded', {}).get('player_identity')
-    return GENERALS[identity[1]] if identity is not None else '<unknown>'
+    return BASE_FACTIONS[identity[0]]+' '+GENERALS[identity[1]] if identity is not None else '<unknown>'
 
 
 # A delay shorter than one canonical tick (same-tick orders) counts as one tick: the rate stays finite.
@@ -409,13 +425,12 @@ def prepare_update(spec, rows, pair_budget):
     parts = []
     for micro in microbatches(rows, pair_budget):
         encoded = [row['encoded'] for row in micro]
-        values, numeric = encode_values(spec, encoded)
+        values, count = encode_values(spec, encoded)
         teachers = [row['target'] for row in micro]
-        plan = teacher_plan(spec, encoded, teachers, numeric.shape[1])
+        plan = teacher_plan(spec, encoded, teachers, count)
         if paced_network(spec.config):
             pace_plan(plan, micro)
-        parts.append({'values': values, 'numeric': numeric,
-                      'plan': plan,
+        parts.append({'values': values, 'plan': plan,
                       # Sequence training: each row's lane and step in its update (plan §2).
                       'lanes': np.asarray([row.get('lane', -1) for row in micro], dtype=np.int64),
                       'steps': np.asarray([row.get('step', -1) for row in micro], dtype=np.int64),
@@ -423,5 +438,5 @@ def prepare_update(spec, rows, pair_budget):
                                 'source_ticks_per_second': row.get('source_ticks_per_second', 60),
                                 'rating': row.get('rating'), 'match_key': row.get('match_key'),
                                 'player': row.get('player'), 'general': acting_general(row)} for row in micro],
-                      'entity_count': numeric.shape[1]})
+                      'entity_count': count})
     return {'rows': len(rows), 'microbatches': parts}

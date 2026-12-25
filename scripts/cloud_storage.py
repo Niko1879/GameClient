@@ -7,6 +7,7 @@ writes them locally and the user uploads them with their own rclone.
 
 Parts are tar compressed with zstd level 19 (`.tar.zst`): the shards' ZIP members are deflated one by one,
 and zstd over whole shards still takes them to ~66% (5 Dec 2026, v16), so each pull downloads a third less.
+The ground-distance tables are a part of their own (`ground-*.tar.zst`), reused by every bundle with the same tables.
 `pack-shards` packs a list of shards before any bundle exists (shards.json records which part holds which
 shard); a later `pack --bundle` into the same folder then reuses those parts and writes only bundle.tar.zst.
 
@@ -34,13 +35,14 @@ import shlex
 import subprocess
 import tarfile
 
-from cloud_upload import parts, shard_source
+from cloud_upload import ground_tables, part_id, parts, shard_source
 from engine_runtime import disable_power_throttling
 
 RCLONE_VERSION = 'v1.76.0'
 RCLONE = Path.home()/'Downloads/rclone-v1.76.0-windows-amd64/rclone-v1.76.0-windows-amd64/rclone.exe'
 TRAINING_DATA = Path(__file__).resolve().parents[1]/'training-data'
 ZSTD_LEVEL = 19  # 5 Dec 2026, 225 MiB of v16 shards: level 9 0.696 of size, 12 0.690, 19 0.659 (~18 MiB/s on 16 threads)
+GROUND_LEVEL = 9  # 24 Dec 2026, ground-distance tables: level 3 0.171 of size, 9 0.112 (~50 MiB/s a thread), 19 0.076 (~1 MiB/s a thread)
 
 
 def run(command, **kwargs):
@@ -78,6 +80,19 @@ def write_parts(source, layout, output, workers):
         print(json.dumps({'part': name, 'done': ordinal, 'total': len(layout)}), flush=True)
 
 
+def write_ground(bundle, output, workers):
+    """The bundle's ground-distance tables as one part, named after its tables; ground.json lists them, so a rebuilt
+    bundle with the same tables reuses the part, also once it is uploaded and deleted here. None without tables."""
+    tables = ground_tables(bundle)
+    if not tables:
+        return None
+    name, listing = f'ground-{part_id(tables)[:12]}.tar.zst', output/'ground.json'
+    if not listing.exists() or json.loads(listing.read_text(encoding='utf-8')) != {'part': name, 'tables': tables}:
+        tar(bundle, tables, output/name, workers, GROUND_LEVEL)
+        listing.write_text(json.dumps({'part': name, 'tables': tables}), encoding='utf-8', newline='\n')
+    return name
+
+
 def pack_shards(args):
     """Shard parts only, from a list of file names in training-data/; shards.json maps part -> shards."""
     source = Path(args.source)
@@ -105,7 +120,9 @@ def pack(args):
     output.mkdir(parents=True, exist_ok=True)
     manifest, *_ = parts(bundle, 1)
     doc = json.loads((bundle/'data/dataset.json').read_text(encoding='utf-8'))
-    wanted = {e['path'] for e in doc['entries']}
+    wanted = {e['path'] for e in doc['entries'] if 'offloaded' not in e}
+    # Shards the offloader already stored stay in its parts: listed by their full rclone path.
+    stored = sorted({e['offloaded'] for e in doc['entries'] if 'offloaded' in e})
     layout_path = output/'shards.json'
     if layout_path.exists():
         # Parts from pack-shards, possibly already uploaded and deleted here: they must hold every shard the
@@ -120,7 +137,8 @@ def pack(args):
         write_parts(source, layout, output, args.workers)
     if not (output/'bundle.tar.zst').exists():
         tar(bundle, manifest, output/'bundle.tar.zst', args.workers)
-    names = ['bundle.tar.zst', *layout]
+    ground = write_ground(bundle, output, args.workers)
+    names = ['bundle.tar.zst', *([ground] if ground else []), *layout, *stored]
     (output/'parts.txt').write_text(''.join(name+'\n' for name in names), encoding='utf-8', newline='\n')
 
 
@@ -148,8 +166,11 @@ def pull(args):
     tars = [name for name in names if name.endswith('.tar.zst')]
     expected = subprocess.run([str(args.rclone), 'cat', args.source.rstrip('/')+'/parts.txt'], capture_output=True,
                               text=True, check=True).stdout.split()
-    if sorted(tars) != sorted(expected):
-        raise SystemExit(f'{args.source} lacks parts: {sorted(set(expected)-set(tars))}')
+    stored = [name for name in expected if ':' in name]  # shard_offload.py's parts, in their own folder
+    if sorted(tars) != sorted(set(expected)-set(stored)):
+        raise SystemExit(f'{args.source} lacks parts: {sorted(set(expected)-set(stored)-set(tars))}')
+    if any(name.partition(':')[0] != remote_name for name in stored):
+        raise SystemExit('Every part must be on the remote '+remote_name)
     remote = shlex.quote(args.remote)
     url = f'https://downloads.rclone.org/{RCLONE_VERSION}/rclone-{RCLONE_VERSION}-linux-amd64.zip'
     install = (f'set -euo pipefail; mkdir -p .rclone && chmod 700 .rclone; '
@@ -165,11 +186,12 @@ def pull(args):
         raise SystemExit('Installing rclone on the instance failed')
     source = shlex.quote(args.source.rstrip('/'))
     def fetch(name):
-        target = '.' if name == 'bundle.tar.zst' else 'data'
-        done = shlex.quote(f'.pull-done/{name}')
-        return (f'[ -e {done} ] || {{ "$HOME/.rclone/rclone" --config "$HOME/.rclone/rclone.conf" cat {source}/{shlex.quote(name)} '
+        target = '.' if name == 'bundle.tar.zst' or name.startswith('ground-') else 'data'
+        done = shlex.quote('.pull-done/'+name.rpartition('/')[2])
+        origin = shlex.quote(name) if ':' in name else f'{source}/{shlex.quote(name)}'
+        return (f'[ -e {done} ] || {{ "$HOME/.rclone/rclone" --config "$HOME/.rclone/rclone.conf" cat {origin} '
                 f'| zstd -dc | tar --no-same-owner -xf - -C {target} && touch {done}; }}')
-    rest = ' '.join(shlex.quote(fetch(name)) for name in sorted(tars) if name != 'bundle.tar.zst')
+    rest = ' '.join(shlex.quote(fetch(name)) for name in sorted(tars)+stored if name != 'bundle.tar.zst')
     script = (f'set -euo pipefail; mkdir -p {remote}/data {remote}/.pull-done; cd {remote}; {fetch("bundle.tar.zst")}; '
               f'printf "%s\\0" {rest} | xargs -0 -P {args.streams} -I{{}} bash -o pipefail -c {{}}; '
               f'chmod +x *.sh; echo "parts done: $(ls .pull-done | wc -l)"')
@@ -183,7 +205,9 @@ def pull(args):
         raise SystemExit('Pull failed; rerun to resume')
     # Hash the shards on the instance against its own manifest. Copying the ~0.5 GB manifest home first
     # took hours on a host with ~270 KB/s egress (20 Nov 2026) and checked against the same file anyway.
-    check = ('import json, subprocess, sys; d = json.load(open("data/dataset.json")); '
+    check = ('import glob, json, subprocess, sys; d = json.load(open("data/dataset.json")); '
+             'have, want = len(glob.glob("replay-runtime/ground-distance/*.gd")), json.load(open("bundle.json")).get("ground_tables", 0); '
+             'have >= want or sys.exit(f"{have} of {want} ground-distance tables"); '
              'lines = "".join(e["archive_sha256"]+"  "+e["path"]+"\\n" for e in d["entries"]); '
              'sys.exit(subprocess.run(["sha256sum", "-c", "--quiet", "-"], input=lines.encode(), cwd="data").returncode '
              'or print(json.dumps({"verified": len(d["entries"])})))')

@@ -148,12 +148,23 @@ class TorchPolicyV3(nn.Module):
             mask = torch.where(mask, bias.to(q.dtype), torch.tensor(float('-inf'), dtype=q.dtype, device=q.device))
         return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)*some[..., None].to(q.dtype)
 
+    @staticmethod
+    def distance_bias(table, buckets):
+        """(batch, heads, queries, sources): table (buckets, heads) at each pair's bucket (batch, queries, sources).
+
+        A gather over one view of the table per row, not table[buckets]: that one's gradient sorts every pair on a GPU,
+        which was 46% of a training step (25 Dec 2026). Same values, and gradients up to the order of summation."""
+        batch, queries, sources = buckets.shape
+        heads = table.shape[1]
+        flat = buckets.reshape(batch, 1, queries*sources).expand(-1, heads, -1)
+        return table.T.expand(batch, -1, -1).gather(2, flat).reshape(batch, heads, queries, sources)
+
     def group_transformer(self, groups, valid, pairs=None):
         """Per-group features after the plan's layers; groups[g] is (batch, n_g, d), valid[g] (batch, n_g).
 
         One projection per group carries its queries to every source and its keys and values for every
-        query group; each (query group, source group) pair is one fused attention. pairs[(g, s)]: (ground, line)
-        bucket indices (batch, n_g, n_s) of unit-group pairs, for relative positions' per-head distance bias."""
+        query group; each (query group, source group) pair is one fused attention. pairs[(g, s)]: the joint (ground, line)
+        bucket (batch, n_g, n_s) of unit-group pairs, for relative positions' per-head distance bias."""
         p, x, names = self.weights, list(groups), self.groups
         heads, width = self.widths['heads'], self.widths['head_width']
         G = range(len(names))
@@ -161,6 +172,8 @@ class TorchPolicyV3(nn.Module):
         masks = [(value | ~present[:, 0])[:, None, None] for value, present in zip(valid, some)]
         for layer in range(ATTENTION_LAYERS):
             pair = lambda g, s, kind: p[f'attn{layer}_{names[g]}_{names[s]}_{kind}']
+            # Relative positions: one entry per (ground, line) bucket pair, so each pair of units is looked up once.
+            table = (p[f'attn{layer}_ground_bias'][:, None]+p[f'attn{layer}_line_bias'][None]).flatten(0, 1) if pairs else None
             projected = []
             for g, value in enumerate(x):
                 batch, n, _ = value.shape
@@ -171,13 +184,8 @@ class TorchPolicyV3(nn.Module):
             updated = []
             for g, value in enumerate(x):
                 name, ffn = f'attn{layer}_{names[g]}', f'ffn{layer}_{names[g]}'
-                def bias(s):
-                    if not pairs or (g, s) not in pairs:
-                        return None
-                    ground, line = pairs[(g, s)]
-                    return (p[f'attn{layer}_ground_bias'][ground]+p[f'attn{layer}_line_bias'][line]).permute(0, 3, 1, 2)
                 parts = [self.attend(projected[g][s], projected[s][len(names)+g], projected[s][2*len(names)+g], some[s], masks[s],
-                                     bias(s))
+                                     self.distance_bias(table, pairs[(g, s)]) if pairs and (g, s) in pairs else None)
                          for s in group_sources(g, len(names))]
                 parts = torch.cat(parts, dim=1).transpose(1, 2).flatten(2)  # (batch, n, blocks*heads*width)
                 value = value+parts @ p[name+'_out_w']+p[name+'_out_b']
@@ -240,7 +248,7 @@ class TorchPolicyV3(nn.Module):
             image = image+effects.to(image.dtype)
         # The same planes as generals_policy.map_planes, built here from compact inputs.
         static = inputs['map_statics'][inputs['map_static_index']].permute(0, 2, 1)
-        visibility = inputs['map_visibility']
+        visibility = inputs['map_visibility'].to(static.dtype)/MAP_POOL**2
         planes = torch.zeros((batch, 5*area), dtype=static.dtype, device=self.device).scatter_add(
             1, inputs['map_channels']*area+pixels, real.to(static.dtype))
         planes = (planes[:, :4*area].reshape(batch, 4, area)+1).log()/4
@@ -291,10 +299,10 @@ class TorchPolicyV3(nn.Module):
         groups = [flat.gather(1, rows[:, :, None].expand(-1, -1, flat.shape[-1])) for rows in index]
         pairs = None
         if 'ground_buckets' in inputs:  # Relative positions: each unit-group pair's distance buckets, gathered once.
+            from relative_positions import LINE_BUCKETS
             rows = torch.arange(entity.shape[0], device=entity.device)[:, None, None]
-            ground, line = inputs['ground_buckets'].long(), inputs['line_buckets'].long()
-            pairs = {(g, s): (ground[rows, index[g][:, :, None], index[s][:, None, :]],
-                              line[rows, index[g][:, :, None], index[s][:, None, :]])
+            buckets = inputs['ground_buckets'].long()*LINE_BUCKETS+inputs['line_buckets'].long()
+            pairs = {(g, s): buckets[rows, index[g][:, :, None], index[s][:, None, :]]
                      for g in range(UNIT_GROUPS) for s in range(UNIT_GROUPS)}
         final = self.group_transformer(groups, valid, pairs)
         units = final[:UNIT_GROUPS]
@@ -334,6 +342,9 @@ class TorchPolicyV3(nn.Module):
         return summary.index_copy(0, rows, value)
 
     # Core (plan §1e): FC-ReLU, then the residual LSTM over each lane's decisions.
+
+    # True for a core that reads each row alone (network_alphastar): training runs it microbatch by microbatch.
+    memory_free = False
 
     def initial_state(self, lanes):
         size = self.widths['core']

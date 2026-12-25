@@ -61,7 +61,7 @@ class DatasetTests(unittest.TestCase):
 
     def test_apm_is_the_players_own_pace_and_blanked_by_hash(self):
         data = self.dataset(self.rows(600))
-        episode = data.entries[0]['index']['episodes'][0]
+        episode = data.entries[0]['episodes'][0]
         self.assertEqual((episode['commands'], episode['ticks']), (200, 599*6))
         expected = 200*3600/(599*6)
         for blank in (False, True):

@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from generals_policy import NeuralPolicy
-from test_alphagenerals import observations, rows_for
+from test_alphagenerals import check_update_is_one_backward_pass, observations, rows_for
 from train_events import EventLearner
 
 
@@ -48,6 +48,9 @@ class AlphaStarNetworkTests(unittest.TestCase):
         self.assertIn('location_skip3', names)
         with self.assertRaises(ValueError):
             NeuralPolicy({**self.config, 'network': 'other'})
+
+    def test_an_update_is_one_backward_pass_over_its_rows(self):
+        check_update_is_one_backward_pass(self, self.policy, self.rows)
 
     def test_every_parameter_learns_and_checkpoints_round_trip_and_play(self):
         learner = EventLearner(self.policy)
@@ -132,6 +135,21 @@ class PacedNetworkTests(AlphaStarNetworkTests):
         expected = cap_logits(logits, mask).masked_fill(~mask, -torch.inf).log_softmax(dim=1)[row, inputs['decision_choices'][row]]
         self.assertAlmostEqual(float(timing[row].detach()), float(expected.detach()), places=5)
         self.assertTrue((model.action_kinds[decision] != 0).all())
+
+    def test_every_order_is_scored_with_or_without_units(self):
+        # 24 Dec 2026: only orders with selected units were, so a science purchase had no loss and no gradient.
+        from training_preparation import prepare_update
+        purchase, = [row for row in self.rows if row['target']['kind'] == 'science']
+        for rows in (self.rows, [purchase]):  # beside other orders, and with none
+            learner = EventLearner(self.policy)
+            part, = prepare_update(learner.model, rows, learner.pair_budget)['microbatches']
+            kinds = [row['target']['kind'] for row in part['rows']]
+            output = learner.model.teacher_heads(None, None, *learner.model.events(prepared=part), plan=part['plan'])
+            logp = output['by_head']['decision'].detach().numpy()
+            self.assertEqual([kind for kind, value in zip(kinds, logp) if value == 0], ['wait']*kinds.count('wait'))
+            (-output['by_head']['decision'][kinds.index('science')]).backward()
+            bought = self.policy.action_choice(purchase['target'])
+            self.assertLess(float(learner.model.weights['action_b'].grad[bought]), 0)  # descent makes it likelier
 
     def test_pace_sets_the_live_order_rate(self):
         from generals_policy import order_rate
@@ -240,6 +258,26 @@ class DeepNetworkTests(PacedNetworkTests):
         self.assertEqual(widths({'network': 'deep'})['core'], DEEP_CORE)
         self.assertEqual(widths({'network': 'deep', 'core_width': 1024})['core'], 1024)
         self.assertEqual(widths({'network': 'paced'})['core'], 3840)
+
+    def test_entity_encoder_sizes_are_model_only(self):
+        from event_store import model_only
+        from generals_policy import WIDTHS, widths
+        plain = widths({'network': 'deep'})
+        self.assertEqual({k: v for k, v in plain.items() if k != 'core'}, {k: v for k, v in WIDTHS.items() if k != 'core'})
+        sizes = {'entity_width': 512, 'entity_heads': 4, 'entity_head_width': 64}
+        large = widths({'network': 'deep', **sizes})
+        self.assertEqual([large[k] for k in ('entity', 'ffn', 'heads', 'head_width')], [512, 2048, 4, 64])
+        self.assertEqual({k for k in plain if plain[k] != large[k]}, {'entity', 'ffn', 'heads', 'head_width'})
+        self.assertTrue(model_only({**sizes, 'core_width': 1536}))
+        self.assertEqual(widths({'network': 'deep', 'attention_heads': 8}), plain)  # an old checkpoint's unused entry
+
+    def test_bundle_sizes_are_the_deep_network(self):
+        from cloud_bundle import SIZES
+        from generals_policy import widths
+        for name, core in (('medium', 1024), ('large', 1536)):
+            chosen = widths(SIZES[name])
+            self.assertEqual((SIZES[name]['network'], SIZES[name]['effects'], SIZES[name]['head_hidden']), ('deep', 'map', 512))
+            self.assertEqual([chosen[k] for k in ('core', 'entity', 'ffn', 'heads', 'head_width')], [core, 512, 2048, 4, 64])
 
 
 class DeepHeadHiddenTests(DeepNetworkTests):

@@ -1,6 +1,8 @@
 import collections
+import contextlib
 import copy
 import hashlib
+import io
 import json
 import math
 from pathlib import Path
@@ -14,6 +16,25 @@ from unittest.mock import patch
 import numpy as np
 import run_prepared_training as runner
 import train_events as trainer
+
+
+class ProgressTests(unittest.TestCase):
+    def test_a_line_a_minute_holds_the_means_since_the_last(self):
+        from train_events import Progress
+        now = [0.0]
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as shown:
+            path = Path(folder)/'progress.jsonl'
+            progress = Progress(path, seconds=60, clock=lambda: now[0])
+            for step, (seconds, loss, norm) in enumerate(((20, 40., 1.), (45, 20., 3.), (61, 0., 5.), (130, 10., 2.))):
+                now[0] = seconds
+                progress.add({'loss_sum': loss, 'decisions': 10, 'updates': 1, 'gradient_norm': norm}, step+1, 1e-3)
+            lines = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual([line['update'] for line in lines], [3, 4])
+        self.assertEqual(lines[0]['loss'], 2)
+        self.assertEqual((lines[0]['gradient_norm'], lines[0]['gradient_norm_max']), (3, 5))
+        self.assertAlmostEqual(lines[0]['decisions_per_second'], 30/61, places=4)
+        self.assertEqual((lines[1]['loss'], lines[1]['updates'], lines[1]['skipped_updates']), (1, 1, 0))
+        self.assertEqual(len(shown.getvalue().splitlines()), 2)
 
 
 class EarlyStoppingTests(unittest.TestCase):
@@ -253,6 +274,71 @@ class ValidationRoundTests(unittest.TestCase):
     def test_one_round_per_epoch_needs_no_window_count(self):
         report,_,_=EarlyStoppingTests.run_loop(EarlyStoppingTests(),validations_per_epoch=1)
         self.assertEqual([h['epoch_fraction'] for h in report['history']],[1.0]*5)
+
+
+class AllFactionSelectionTests(unittest.TestCase):
+    """The all-faction export (22 Dec 2026): ratings by lobby slot, offloaded shards, one base faction's players."""
+    def test_ratings_follow_the_lobby_slot_not_the_engine_index(self):
+        from event_dataset import player_rating_inputs
+        from generals_policy import rating_inputs
+        high,low=dict(rating=1800,estimated=False),dict(rating=1300,estimated=False)
+        # An empty lobby slot: slots 1 and 3 play as engine players 2 and 3.
+        ratings={'3':high,'5':low}
+        self.assertEqual(runner.episode_ratings([dict(player=2,slot=1),dict(player=3,slot=3)],ratings),{'2':high,'3':low})
+        # Only slot 3's player is exported, as engine player 3: '3' in the source is the OTHER player.
+        one=runner.episode_ratings([dict(player=3,slot=3)],ratings)
+        self.assertEqual(one,{'3':low,'other:3':high})
+        np.testing.assert_array_equal(player_rating_inputs(one)['3'],rating_inputs(low,high))
+        self.assertEqual(runner.episode_ratings([dict(player=2,slot=0)],{}),{})
+        with self.assertRaises(ValueError):runner.episode_ratings([dict(player=2,slot=None)],ratings)
+
+    def test_offloaded_shards_are_candidates_unless_still_here(self):
+        import sqlite3
+        db=sqlite3.connect(':memory:');self.addCleanup(db.close);db.row_factory=sqlite3.Row
+        self.assertEqual(runner.offloaded_candidates(db,'k',('e',),set()),[])
+        db.execute('CREATE TABLE prepared_shard (archive_sha256 TEXT,match_key TEXT,feature_key TEXT,engine_sha256 TEXT,available INTEGER)')
+        db.execute('CREATE TABLE offloaded_shard (archive_sha256 TEXT,remote TEXT,part TEXT,name TEXT)')
+        db.executemany('INSERT INTO prepared_shard VALUES (?,?,?,?,?)',[('a','m1','k','e',0),('b','m2','k','e',1),('c','m3','old','e',0),('d','m4','k','other',0),('f','m5','k','e',1)])
+        db.executemany('INSERT INTO offloaded_shard VALUES (?,?,?,?)',[(s,'r2:bucket/shards','p.tar.zst',s+'.zip') for s in 'abcd'])
+        found=runner.offloaded_candidates(db,'k',('e',),{'b'})
+        self.assertEqual([(r['match_key'],r['offloaded']) for r in found],[('m1','r2:bucket/shards/p.tar.zst')])
+
+    def test_a_game_exported_again_leaves_its_earlier_shard_out(self):
+        rows=[dict(replay_sha256=r,engine_sha256=e) for r,e in (('a','old'),('a','new'),('b','old'),('c','retail'),('d','new'),('d','old'))]
+        kept=runner.newest_exports(rows,('new','old','retail'))
+        self.assertEqual(sorted((r['replay_sha256'],r['engine_sha256']) for r in kept),
+                         [('a','new'),('b','old'),('c','retail'),('d','new')])
+
+    def test_shards_of_an_earlier_pin_serve_the_pinned_engine(self):
+        import sqlite3
+        db=sqlite3.connect(':memory:');self.addCleanup(db.close)
+        db.execute('CREATE TABLE prepared_profile (profile_id TEXT,document_sha256 TEXT)')
+        engines=dict(old='old',new='new',other='other')
+        index=dict(source=dict(replay_sha256='r',original_replay='x'),legality_key='k',shared={},episodes=[])
+        from prepared_io import _json_bytes
+        documents={'entry':dict(index=index,index_sha256=hashlib.sha256(_json_bytes(index)).hexdigest())}
+        for name,engine in engines.items():
+            db.execute('INSERT INTO prepared_profile VALUES(?,?)',(name,name))
+            documents[name]=dict(deployment=dict(engine_sha256=engine,ticks_per_second=60),capability_catalog_sha256='c')
+        def made(*profiles):
+            rows=[dict(profile_id=p,entry_document_sha256='entry',storage_path=p+'.zip',split='train',replay_sha256='r',match_key=p) for p in profiles]
+            with patch('replay_catalog.document_bytes',lambda db,sha:json.dumps(documents[sha]).encode()),\
+                 patch('enemy_side.match_factions',lambda path:None),patch('match_ratings.player_ratings',lambda:({},None)),\
+                 patch('event_policy.training_config',lambda policy,base:{}),patch.object(runner,'digest',lambda path:'new'),\
+                 patch('replay_conversion.ENGINE_SHA','new'),patch('replay_conversion.SAME_OUTPUT_ENGINES',('old',)):
+                return runner.document(db,rows,{},None)
+        self.assertEqual(made('old','new')['deployment'],dict(engine_sha256='new',ticks_per_second=60))
+        with self.assertRaises(ValueError):made('new','other')
+
+    def test_one_base_faction_keeps_only_its_players(self):
+        def entry(key,split,*factions):
+            return dict(match_key=key,split=split,episodes=[dict(player=2+i,faction=f) for i,f in enumerate(factions)])
+        doc=dict(entries=[entry('a','train','FactionChina','FactionGLA'),entry('b','train','FactionAmerica'),
+                          entry('c','validation','FactionChinaTankGeneral','FactionChinaNukeGeneral')])
+        report=runner.keep_base(doc,'China')
+        self.assertEqual([(e['match_key'],e.get('excluded_players')) for e in doc['entries']],[('a',['3']),('c',None)])
+        self.assertEqual((report['games_removed'],report['players_skipped']),(1,1))
+        with self.assertRaises(ValueError):runner.keep_base(doc,'USA')
 
 
 class SplitTests(unittest.TestCase):

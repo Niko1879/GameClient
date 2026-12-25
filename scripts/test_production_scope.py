@@ -5,15 +5,16 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 from event_ingest import check_vocabulary
-from event_policy import default_config
+from event_policy import EventActor, default_config
 from event_dataset import EventDataset
 from event_store import feature_identity, write_shard
 from generals_identity import hierarchy_config, every_production
-from generals_policy import NeuralPolicy, Unrepresentable
+from generals_policy import KINDS, NeuralPolicy, Unrepresentable
 from prepared_io import _write_json
 from replay_events import decisions, encoded_events
 from test_fixtures import RECORDING, SMALL, observation_fixture
@@ -91,6 +92,41 @@ class ProductionScopeTests(unittest.TestCase):
             self.assertEqual(sorted(row['frame'] for row in loaded),[0,30,60])
             teacher=next(row for row in loaded if row['frame']==30)
             self.assertEqual(self.config['templates'][teacher['target']['template']],'GLATankScorpion')
+
+    def test_sciences_that_are_not_for_sale_are_never_offered(self):
+        """The exporter's list held the MOAB (cost 0, "not purchasable") for every USA player: read or seen live, a row
+        equals that of an engine that leaves it out."""
+        from test_event_training_batches import assert_same
+        sale,fake=self.config['sciences'][:2]
+        def rows(*offers):
+            result=[self.row(30*i,[dict(kind='stop',units=[10])]) for i in range(len(offers))]
+            for row,offer in zip(result,offers): row['observation']['player'].update(purchasable_sciences=list(offer))
+            result.append(self.row(30*len(offers),[dict(kind='science',science=sale)]))
+            result[-1]['observation']['player'].update(purchasable_sciences=[*offers[-1]],science_points=1)
+            return result
+        def loaded(root,games):
+            result=write_shard(root/'shards/a.zip',[dict(rows=games,map=self.terrain,source_ticks_per_second=60,player=2,
+                replay_sha256=RECORDING)],self.policy,dict(match_key='test:scope'))
+            _write_json(root/'dataset.json',dict(schema=1,kind='generals_event_dataset',config=self.config,
+                entries=[dict(result,path='shards/a.zip',match_key='test:scope',split='train')]))
+            return sorted((row for batch,_ in EventDataset(root/'dataset.json').batches('train',seed=3,epoch=0) for row in batch),
+                          key=lambda row:row['frame'])
+        listed,fixed=rows([],[fake],[sale,fake]),rows([],[],[sale])
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            as_stored=loaded(root/'before',listed)
+            with patch('generals_policy.UNBUYABLE_SCIENCES',(fake,)):
+                repaired,expected=loaded(root/'listed',listed),loaded(root/'fixed',fixed)
+                actor=EventActor(self.policy)
+                live=[actor._encode(row['observation'],self.terrain,row['frame']) for row in listed]
+        science=KINDS.index('science')
+        self.assertEqual([bool(row['encoded']['_training_legality']['verb'][science]) for row in as_stored],[False,True,True,True])
+        self.assertEqual([bool(row['encoded']['_training_legality']['verb'][science]) for row in repaired],[False,False,True,True])
+        assert_same(self,repaired,expected)
+        for row,encoded in zip(repaired,live):
+            for name in ('purchasable_sciences','player_flags'):
+                np.testing.assert_array_equal(encoded[name],row['encoded'][name])
+            np.testing.assert_array_equal(self.policy.live_mask(encoded),row['encoded']['_training_legality']['action'])
 
     def test_science_rows_train_the_selected_action_only(self):
         from train_events import EventLearner

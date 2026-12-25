@@ -35,6 +35,8 @@ def shard_source(bundle):
     source = Path(json.loads((bundle/'bundle.json').read_text(encoding='utf-8'))['shard_source'])
     doc = json.loads((bundle/'data/dataset.json').read_text(encoding='utf-8'))
     for entry in doc['entries']:
+        if 'offloaded' in entry:
+            continue
         path = source/entry['path']
         if not path.is_file():
             raise SystemExit(f"Shard missing from {source}: {entry['path']}")
@@ -73,6 +75,12 @@ def parts(bundle, part_files, present=frozenset()):
     shards = sorted(e['path'] for e in doc['entries'] if e['path'] not in present)
     for start in range(0, len(shards), part_files):
         yield shards[start:start+part_files]
+
+
+def ground_tables(bundle):
+    """The bundle's ground-distance tables (relative to it), which relative positions read: ~32 MB a map, ~16 GB in all.
+    Named by their content's key, so the names identify the set. They extract into the bundle itself, not data/."""
+    return sorted(p.relative_to(bundle).as_posix() for p in (bundle/'replay-runtime/ground-distance').glob('*.gd'))
 
 
 def part_id(names):
@@ -141,6 +149,8 @@ def main():
     disable_power_throttling()
     bundle = Path(args.bundle).resolve()
     source = shard_source(bundle)
+    if any('offloaded' in e for e in json.loads((bundle/'data/dataset.json').read_text(encoding='utf-8'))['entries']):
+        raise SystemExit('Some shards are only in object storage: use cloud_storage.py pack and pull')
     ssh = ['ssh', '-i', str(Path(args.identity).expanduser()), '-p', str(args.port),
            '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'Compression=no',
            '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=6', args.host]
@@ -153,10 +163,13 @@ def main():
         print(json.dumps({'shards_already_present': len(present)}), flush=True)
     manifest, *shard_parts = parts(bundle, args.part_files, present)
     markers = {tuple(manifest): manifest_id(bundle, manifest)}
-    markers.update((tuple(names), part_id(names)) for names in shard_parts)
+    tables = ground_tables(bundle)
+    step = max(1, args.part_files//10)  # ~32 MB each: a tenth of the files a part of shards has.
+    table_parts = [tables[start:start+step] for start in range(0, len(tables), step)]
+    markers.update((tuple(names), part_id(names)) for names in table_parts+shard_parts)
     pending = [list(names) for names, marker in markers.items() if marker not in done]
     def place(names):
-        return (bundle, '') if names == manifest else (source, 'data')
+        return (bundle, '') if names == manifest or names in table_parts else (source, 'data')
 
     total = sum(size(place(names)[0], names) for names in pending)
     sent = 0

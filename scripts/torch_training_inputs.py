@@ -38,9 +38,10 @@ class TensorStager:
             self.reap()
         groups = defaultdict(list)
         dtypes = {torch.float32: np.float32, torch.float64: np.float64,
-                  torch.int64: np.int64, torch.bool: np.bool_, torch.uint8: np.uint8}
+                  torch.int64: np.int64, torch.int32: np.int32, torch.bool: np.bool_, torch.uint8: np.uint8}
         # Preparation tags arrays; 'float' follows the learner's precision.
-        tags = {'float': self.model.dtype, 'int64': torch.int64, 'bool': torch.bool}
+        tags = {'float': self.model.dtype, 'int64': torch.int64, 'int32': torch.int32, 'bool': torch.bool,
+                'uint8': torch.uint8}
         for name, (value, dtype) in values.items():
             array = np.asarray(value)
             groups[tags.get(dtype, dtype)].append((name, array))
@@ -380,16 +381,17 @@ def paced_decision(model, core, logits, inputs, plan, loss_only):
     """network='paced': (log p, entropy, prediction, p(no-op)) of the decision, over the orders (its rows are
     orders only; no-op is never trained). p(no-op) is what the pace head implies for a row of the stored data:
     snapshots at the policy's rate against orders at the row's own rate x exp(pace)."""
-    batch, command = plan['batch'], inputs['command_rows']
+    # Not command_rows, the orders with units: until 24 Dec 2026 that left a science purchase without any loss.
+    batch, order = plan['batch'], inputs['order_rows']
     mask = inputs['decision_mask'] & (model.action_kinds != 0)[None]
     timing = torch.zeros(batch, dtype=logits.dtype, device=logits.device)
     entropy = torch.zeros_like(timing)
-    if plan['command_count']:
-        lp, ent, _ = categorical(logits[command], mask[command], inputs['decision_choices'][command], details=not loss_only,
+    if plan['order_count']:
+        lp, ent, _ = categorical(logits[order], mask[order], inputs['decision_choices'][order], details=not loss_only,
                                  predict=False)
-        timing = timing.index_add(0, command, lp)
+        timing = timing.index_add(0, order, lp)
         if ent is not None:
-            entropy = entropy.index_add(0, command, ent)
+            entropy = entropy.index_add(0, order, ent)
     with torch.no_grad():
         decision = logits.masked_fill(~mask, -torch.inf).argmax(dim=1)
         orders = inputs['order_rate']*model.pace(core).float().exp()

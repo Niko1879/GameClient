@@ -4,11 +4,13 @@
   # reads are primary-key/indexed lookups only, so the converter can keep
   # running; shards stay in training-data/ (cloud_upload.py streams them).
   python -B scripts/learner_bench.py bundle --checkpoint .cache/cloud-runs/v9-10k/best.npz \\
-      --training 600 --output .cache/cloud-bundles/bench-v9 --baseline fd3eeed36
+      --training 2500 --output .cache/cloud-bundles/bench-v9 --baseline fd3eeed36
   # Instance, after setup.sh: the whole matrix (bench.sh), or one condition.
   .venv/bin/python -B code/learner_bench.py run --dataset data/dataset.json --precision bf16 --compile
   # A checkpoint's match split, for cloud_bundle.py --validation-from.
   python -B scripts/learner_bench.py splits --checkpoint .cache/cloud-runs/v9-10k/best.npz --output split.json
+
+train.sh's own bundle works too: `run` with its dataset times the first updates of that run.
 
 `run --code DIR` imports the learner from DIR (sources with the same lane API)
 instead of this directory, so two versions are timed on the same instance, data
@@ -43,7 +45,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p results
 export TORCHINDUCTOR_COMPILE_THREADS=1  # One ~0.5 GB compile worker per CPU thread otherwise (11 Nov).
-# Readers each load the dataset index (~3.3 GB at 112.7k matches): cap by the memory limit.
+# Readers, their indices, caches and shared memory: ~4 GB each (train.sh). Cap them by the memory limit.
 MEM_LIMIT=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
 [ "$MEM_LIMIT" = max ] && MEM_LIMIT=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) * 1024 ))
 MEM_READERS=$(( (MEM_LIMIT / 1048576 - 12288) / 3584 ))
@@ -62,8 +64,8 @@ run() {
 }
 run eager --warmup "$WARMUP"
 run compile --compile --warmup "$WARMUP"
-# Half the lanes: the update's fixed costs (the LSTM's 64 sequential steps) against its size.
-run compile-lanes120 --compile --lanes 120 --warmup "$WARMUP"
+# Half the lanes: the update's fixed costs against its size.
+run compile-lanes480 --compile --lanes 480 --warmup "$WARMUP"
 run compile-repeat --compile --warmup "$WARMUP"
 .venv/bin/python -B code/learner_bench.py summary results/*.json | tee results/summary.txt
 """
@@ -164,8 +166,8 @@ def model_widths(config, widths=None):
     from event_store import model_only
     if widths is None:
         return {}
-    from cloud_bundle import WIDTHS
-    chosen = WIDTHS[widths] if widths in WIDTHS else json.loads(widths)
+    from cloud_bundle import SIZES
+    chosen = SIZES[widths] if widths in SIZES else json.loads(widths)
     if not isinstance(chosen, dict) or not model_only(chosen):
         raise ValueError('Widths must be model-only settings')
     return chosen
@@ -402,7 +404,7 @@ def summary(args):
               f'mean loss over the timed updates {timed[a]["mean_loss"]:.4f} vs {timed[b]["mean_loss"]:.4f}')
 
 
-def main():
+def make_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='command', required=True)
     split = sub.add_parser('splits', help="Write a checkpoint's match split (for cloud_bundle --validation-from)")
@@ -411,7 +413,7 @@ def main():
     pack = sub.add_parser('bundle', help='Bench bundle from a checkpoint split; live-catalogue safe')
     pack.add_argument('--checkpoint', required=True)
     pack.add_argument('--output', required=True)
-    pack.add_argument('--training', type=int, default=600)
+    pack.add_argument('--training', type=int, default=2500, help='Matches: 960 lanes need well over 960 players')
     pack.add_argument('--validation', type=int, default=0)
     pack.add_argument('--baseline', required=True, help='Git commit whose scripts/ are the timing baseline')
     timing = sub.add_parser('run', help='Time steady-state training updates')
@@ -425,20 +427,26 @@ def main():
     timing.add_argument('--warmup', type=int, default=60)
     timing.add_argument('--updates', type=int, default=400)
     timing.add_argument('--profile', type=int, default=0, help='Updates to profile after the timed ones')
-    timing.add_argument('--lanes', type=int, default=240, help='Episodes per update (train_events --lanes)')
-    timing.add_argument('--unroll', type=int, default=64, help='Decisions per lane and update')
-    timing.add_argument('--part-lanes', type=int, default=8, help='Lanes per reader part')
+    # train.sh's settings (test_learner_bench keeps the two equal): what is timed is what a run will do.
+    timing.add_argument('--lanes', type=int, default=960, help='Episodes per update (train_events --lanes)')
+    timing.add_argument('--unroll', type=int, default=16, help='Decisions per lane and update')
+    timing.add_argument('--part-lanes', type=int, default=60, help='Lanes per reader part')
     timing.add_argument('--widths', help="Model-only widths: cloud_bundle preset ('default', 'big') or JSON")
-    timing.add_argument('--pair-budget', type=int, default=8_000_000)
-    timing.add_argument('--cache-mib', type=int, default=256)
+    timing.add_argument('--pair-budget', type=int, default=16_000_000)
+    timing.add_argument('--cache-mib', type=int, default=1020, help="Per reader; train.sh's for 8 readers")
     timing.add_argument('--prefetch', type=int, default=2)
-    timing.add_argument('--readers', type=int, default=4)
+    timing.add_argument('--readers', type=int, default=8)
     timing.add_argument('--seed', type=int, default=123)
     timing.add_argument('--world-size', type=int, default=1, help='Data-parallel ranks (train_events --world-size)')
     timing.add_argument('--ranks-per-gpu', type=int, default=1,
                         help='Ranks sharing each GPU (gloo gradient sums): tests a CPU-bound learner on one card')
     report = sub.add_parser('summary', help='Compare run reports')
     report.add_argument('reports', nargs='+')
+    return parser
+
+
+def main():
+    parser = make_parser()
     args = parser.parse_args()
     if args.command == 'run' and args.world_size > 1:
         if args.code:

@@ -1,6 +1,7 @@
 """Small vanilla China fixtures shared by the policy, learner and pipeline tests."""
 import atexit
 import copy
+import gc
 import os
 import shutil
 import tempfile
@@ -71,7 +72,16 @@ def entity(identifier, name, own, position, visible=True, **changes):
 
 # Ground-distance tables (ground_distance.py) for the fixture maps, in a temporary cache the tests read.
 GROUND_CACHE = tempfile.mkdtemp(prefix='ground-distance-test-')
-atexit.register(shutil.rmtree, GROUND_CACHE, True)
+
+
+@atexit.register
+def _remove_ground_cache():
+    import ground_distance
+    ground_distance._TABLES.clear()  # Windows keeps a file while it is mapped.
+    gc.collect()
+    shutil.rmtree(GROUND_CACHE, True)
+
+
 os.environ['GENERALS_GROUND_CACHE'] = GROUND_CACHE
 
 

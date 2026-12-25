@@ -80,6 +80,8 @@ CHINA_GENERALS = ROOT/'replays/china-generals'
 # Generals Online matches the crawler never collected, fetched by ID from the Strata API (scripts/strata_fetch.py,
 # 29 Nov 2026: any China side incl. Infantry, China player 1500+): crawler-format sidecars, so they scan like CORPUS.
 STRATA = ROOT/'replays/strata-1500'
+# Games without a China side, and one-sided USA/GLA ones (strata_fetch.py --sides usa-gla; Dec 2026): same sidecars.
+STRATA_USA_GLA = ROOT/'replays/strata-usa-gla'
 GENTOOL_RATING = None
 # Expert players' own folders (retail_conversion.SPECIAL): special/<download>/<player>/*.rep; _screened/ is never
 # scanned. Rated like the archive here; real ratings come from expert-accounts.csv where the user confirmed them.
@@ -340,7 +342,8 @@ def scan(args):
     paths = sorted(Path(args.corpus).glob('*/*.rep'))
     if Path(args.corpus).resolve() == CORPUS.resolve() and ARCHIVE.is_dir():
         paths += (sorted(ARCHIVE.glob('*.rep')) + sorted(ARCHIVE3.glob('*.rep')) + sorted(GENTOOL.glob('*/*.rep'))
-                  + sorted(CHINA_GENERALS.glob('*/*.rep')) + sorted(STRATA.glob('*/*.rep')) + special_files())
+                  + sorted(CHINA_GENERALS.glob('*/*.rep')) + sorted(STRATA.glob('*/*.rep'))
+                  + sorted(STRATA_USA_GLA.glob('*/*.rep')) + special_files())
     if args.limit:
         paths = paths[:args.limit]
     output = Path(args.output)
@@ -487,7 +490,8 @@ DEFAULTS = dict(checks='afk,early_end,opening_dozers,map,slots,cash', starting_c
 
 
 def evaluate(metrics, opts):
-    """Yield (row, China player, flags) per China player; (row, None, None) if unreadable."""
+    """Yield (row, player, flags) per player of any faction; (row, None, None) if unreadable. The build-order checks
+    (player_flags) are China's own."""
     names = tracked_templates()
     verified = verified_revisions(metrics, names)
     allowed = ranked_map_crcs() | ladder_map_crcs(metrics)
@@ -500,17 +504,15 @@ def evaluate(metrics, opts):
                 continue
             shared = game_flags(row, opts, allowed, slot_table)
             for player in row['players']:
-                if is_china(player):
-                    own = player_flags(row, player, opts, names) if row['ini_crc'] in verified else []
-                    yield row, player, shared+own
+                own = player_flags(row, player, opts, names) if row['ini_crc'] in verified else []
+                yield row, player, shared+own
 
 
 def selection_filter(metrics=METRICS, **overrides):
     """(match key -> flags to drop, scanned match keys, provenance) for training selection.
 
-    Shards hold whole matches, so a match is dropped when any China player in
-    it is flagged by an applied check (in a mirror this also drops the clean
-    side). Thresholds are applied here, so any setting works on one scan.
+    Shards hold whole matches, so a match is dropped when any player in it is
+    flagged by an applied check (this also drops the clean side). Thresholds are applied here, so any setting works on one scan.
     """
     opts = argparse.Namespace(**{**DEFAULTS, **overrides})
     applied = set(opts.checks.split(',')) if opts.checks else set()
@@ -594,6 +596,8 @@ def report(args):
     for row, player, flags in evaluate(args.metrics, args):
         if player is None:
             unreadable += 1
+            continue
+        if not is_china(player):
             continue
         games.add(row['match_key'])
         china_players += 1

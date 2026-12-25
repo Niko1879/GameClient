@@ -2,6 +2,7 @@
 head; the flat action covers every stored target; the LSTM steps the same live and in training;
 the lane sampler visits every decision once, in order; checkpoints round-trip; old checkpoints play."""
 import copy
+import math
 import os
 os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 from pathlib import Path
@@ -43,7 +44,7 @@ def observations():
 def rows_for(policy, observation, terrain):
     """One teacher row per action of the command and basic fixtures that this observation can express."""
     rows = []
-    for actions in ([], *COMMAND_ACTIONS, *BASIC_ACTIONS[1:]):
+    for actions in ([], *COMMAND_ACTIONS, *BASIC_ACTIONS[1:], [{'kind': 'science', 'science': 'SCIENCE_Frenzy1'}]):
         encoded = policy.encoder.encode(observation, terrain, 6)
         try:
             target = policy.target(encoded, actions)
@@ -51,6 +52,45 @@ def rows_for(policy, observation, terrain):
             continue
         rows.append({'encoded': encoded, 'target': target})
     return rows
+
+
+def one_lane(rows, model, pair_budget):
+    """An update of one lane through every row in order."""
+    from training_preparation import prepare_update
+    update = prepare_update(model, [{**row, 'lane': 0, 'step': step} for step, row in enumerate(rows)], pair_budget)
+    resets = np.zeros((1, len(rows)), dtype=bool); resets[0, 0] = True
+    return {**update, 'lanes': 1, 'steps': len(rows), 'resets': resets, 'present': np.ones((1, len(rows)), dtype=bool)}
+
+
+def check_update_is_one_backward_pass(case, policy, rows):
+    """EventLearner.run cuts an update into microbatches: its gradients are those of one backward pass over all rows."""
+    from torch_training_inputs import head_losses, loss_factors, teacher_heads
+    from training_preparation import head_counts
+    learner = EventLearner(policy)
+    model = learner.model.double()
+    whole = one_lane(rows, model, learner.pair_budget)
+    part, = whole['microbatches']
+    # Two backward passes start from the same weights: the reference first, then the learner's own (it takes a step).
+    staged, plan = model.stager.stage(part['values']), part['plan']
+    plan['staged'] = model.stager.stage(plan['values'])
+    out = model.encode_inputs(staged, tuple(plan['staged'][name] for name in ('command_rows', 'selected_indices', 'selected_lengths')))
+    order = torch.as_tensor(np.argsort(part['steps']))
+    core = torch.zeros_like(model.core(out['core_input'][order][None], torch.as_tensor(whole['resets']), model.initial_state(1))[0][0])
+    core = core.index_copy(0, order, model.core(out['core_input'][order][None], torch.as_tensor(whole['resets']),
+                                                model.initial_state(1))[0][0])
+    by_head = teacher_heads(model, core, {'keys': out['keys'], 'summary': out['summary'], 'map': out['map'],
+                                          'pixels': staged['scatter_pixels'], 'real': staged['real']}, plan, loss_only=True)['by_head']
+    factors = model.stager.stage(loss_factors(model.config, part['rows'], head_counts(plan), by_head))
+    (head_losses(model, part['rows'], by_head, None, factors).sum()/len(rows)+model.regularization_loss()).backward()
+    expected = {name: parameter.grad for name, parameter in model.weights.items() if parameter.grad is not None}
+    norm = math.sqrt(sum(float(value.square().sum()) for value in expected.values()))
+    cut = one_lane(rows, model, part['entity_count']**2*5)
+    case.assertGreater(len(cut['microbatches']), 2)
+    totals = learner.run(cut, train=True)
+    case.assertAlmostEqual(totals['gradient_norm'], norm, delta=1e-5*norm)
+    for name, value in expected.items():
+        np.testing.assert_allclose(model.weights[name].grad.numpy(), (value*min(1, 5/(norm+1e-6))).numpy(),
+                                   rtol=1e-7, atol=1e-10*norm, err_msg=name)
 
 
 def numpy_logp(policy, row, memory=None):
@@ -156,8 +196,8 @@ class LSTMTests(unittest.TestCase):
             logp, memory = numpy_logp(self.policy, row, memory)
             expected.append(logp)
         model, encoded = self.model, [row['encoded'] for row in self.rows]
-        values, numeric = encode_values(model, encoded)
-        plan = teacher_plan(model, encoded, [row['target'] for row in self.rows], numeric.shape[1])
+        values, count = encode_values(model, encoded)
+        plan = teacher_plan(model, encoded, [row['target'] for row in self.rows], count)
         plan['staged'] = staged = model.stager.stage(plan['values'])
         bundle = model.encode_inputs(model.stager.stage(values), (staged['command_rows'], staged['selected_indices'],
                                                                  staged['selected_lengths']))
@@ -263,8 +303,8 @@ class LaneSamplerTests(unittest.TestCase):
 
     def test_validation_matches_never_appear_in_training(self):
         dataset = self.dataset
-        train = {dataset.entries[chunks[0][0]]['match_key'] for chunks, _ in dataset.episodes('train')}
-        validation = {dataset.entries[chunks[0][0]]['match_key'] for chunks, _ in dataset.episodes('validation')}
+        train = {dataset.entries[source]['match_key'] for (source, _), _ in dataset.episodes('train')}
+        validation = {dataset.entries[source]['match_key'] for (source, _), _ in dataset.episodes('validation')}
         self.assertEqual(validation, {'test:4', 'test:5'})
         self.assertFalse(train & validation)
         for schedule in dataset.lane_schedule('train', seed=2, epoch=0, lanes=2, steps=5):
@@ -272,6 +312,11 @@ class LaneSamplerTests(unittest.TestCase):
 
 
 class GradientAndCheckpointTests(unittest.TestCase):
+    def test_an_update_is_one_backward_pass_over_its_rows(self):
+        name, config, observation, terrain = observations()[2]
+        policy = NeuralPolicy(config, 3)
+        check_update_is_one_backward_pass(self, policy, rows_for(policy, observation, terrain))
+
     def test_every_parameter_learns_and_checkpoints_round_trip(self):
         name, config, observation, terrain = observations()[2]
         # Choices that carry gradient: a charging button, two queued items (two legal slots).

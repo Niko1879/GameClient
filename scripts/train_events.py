@@ -46,10 +46,8 @@ WEIGHT_DECAY = .1
 
 
 # Validation scores that early stopping, LR decay and best.npz can follow: every
-# decision, only decisions by players rated 1400+ (by_rating bands), or only
-# vanilla-general players' decisions (by_general; three-faction China pilot, 14 Nov
-# 2026: the vanilla perspective is what a vanilla-only baseline is compared on).
-SELECT_ON = {'all': None, '1400+': ('by_rating', ('1400-1700', '1700+')), 'vanilla': ('by_general', ('vanilla',))}
+# decision, or only decisions by players rated 1400+ (by_rating bands).
+SELECT_ON = {'all': None, '1400+': ('by_rating', ('1400-1700', '1700+'))}
 
 
 class RowWeights:
@@ -486,12 +484,25 @@ class EventLearner:
         torch = self.torch
         reference = self.kl_model if which == 'kl' else self.old_model
         from torch_training_inputs import teacher_heads
+
+        def encode(staged, selection):
+            with torch.autocast('cuda', dtype=self.autocast or torch.float16, enabled=self.autocast is not None):
+                return reference.encode_inputs(staged, selection)
+
+        def score(core, out, part, position):
+            by_head = teacher_heads(reference, core, {'keys': out['keys'], 'summary': out['summary'], 'map': out['map'],
+                                                      **position}, part['plan'], loss_only=True)['by_head']
+            return ({name: value.float() for name, value in by_head.items()} if heads else sum(by_head.values()).float())
         with torch.no_grad():
+            if reference.memory_free:
+                result = []
+                for part, staged, selection, position in zip(parts, staged_parts, selections, positions):
+                    out = encode(staged, selection)
+                    result.append(score(reference.rows_core(out['core_input']), out, part, position))
+                return result
             encoded, places = [], []
             for part, staged, selection in zip(parts, staged_parts, selections):
-                with torch.autocast('cuda', dtype=self.autocast or torch.float16, enabled=self.autocast is not None):
-                    out = reference.encode_inputs(staged, selection)
-                encoded.append(out)
+                encoded.append(encode(staged, selection))
                 places.append((reference.indices(part['lanes']), reference.indices(part['steps'])))
             lane_index, step_index = (torch.cat(values) for values in zip(*places))
             inputs = torch.cat([out['core_input'] for out in encoded]).to(reference.dtype)
@@ -503,14 +514,8 @@ class EventLearner:
             core, state = reference.core(grid, reference.indices(prepared['resets']).bool(), state)
             if split is not None:
                 self.frozen_states[(which, split)] = state
-            result = []
-            for part, (lane, step), out, position in zip(parts, places, encoded, positions):
-                heads_out = teacher_heads(reference, core[lane, step], {'keys': out['keys'], 'summary': out['summary'],
-                                                                     'map': out['map'], **position}, part['plan'],
-                                      loss_only=True)
-                result.append({name: value.float() for name, value in heads_out['by_head'].items()} if heads
-                              else sum(heads_out['by_head'].values()).float())
-            return result
+            return [score(core[lane, step], out, part, position)
+                    for part, (lane, step), out, position in zip(parts, places, encoded, positions)]
 
     def ppo_loss(self, rows, losses, by_head, old, factors, sums):
         """Per row: a game row's negated clipped surrogate (RowWeights 'ppo'), a human row its weighted NLL."""
@@ -535,11 +540,12 @@ class EventLearner:
     def run(self, prepared, *, train, split='train'):
         """One update from event_training_batches.assemble's lanes (training_preparation arrays).
 
-        Stages, so the LSTM runs every lane at once within bounded memory, each microbatch's graph
-        freed before the next: the encoder without autograd; the core over (lanes, steps); the
-        heads, each microbatch backpropagated at once into gradients of its inputs; the core's
-        backward; then each encoder microbatch again, with autograd, driven by the gradients its
-        outputs received. The gradients of one backward pass over the whole update.
+        A memory-free core reads each row alone, so every microbatch is one forward and one backward pass, its graph
+        freed before the next (24 Dec 2026; until then it took the LSTM's stages and ran the encoder twice).
+        With an LSTM, stages, so that it runs every lane at once within bounded memory: the encoder without autograd;
+        the core over (lanes, steps); the heads, each microbatch backpropagated at once into gradients of its inputs;
+        the core's backward; then each encoder microbatch again, with autograd, driven by the gradients its outputs
+        received. Either way the gradients of one backward pass over the whole update.
         split names the carried lane state (None: start every lane from zero, carry nothing)."""
         torch, model = self.torch, self.model
         from torch_training_inputs import head_losses, loss_factors, teacher_heads
@@ -557,11 +563,9 @@ class EventLearner:
         rows_total = prepared.get('global_rows', prepared['rows'])
         if train:
             self.optimizer.zero_grad(set_to_none=True)
-        state = self.states.get(split) if split is not None else None
-        if state is None or state[0][0].shape[0] != lanes:
-            state = model.initial_state(lanes)
+        memory_free = model.memory_free
         parts = prepared['microbatches']
-        decisions, losses_by_part, heads_by_part, counts_by_part = [], [], [], []
+        decisions, losses_by_part, heads_by_part, counts_by_part, factors_by_part = [], [], [], [], []
         position_errors, wait_sums = [], []  # Validation only.
         norm = None
         with torch.set_grad_enabled(train):
@@ -581,24 +585,30 @@ class EventLearner:
                     with torch.autocast('cuda', dtype=self.autocast or torch.float16, enabled=self.autocast is not None):
                         out = model.encode_inputs(staged, selection)
                     return out['core_input'], out['keys'], out['summary'], out['map']
+                encoders.append(encode)
+                # Entity positions, read by the movement network's location head (network_alphastar.movement_context).
+                positions.append({'pixels': staged['scatter_pixels'], 'real': staged['real']})
+                if memory_free:
+                    continue
                 with torch.no_grad():
                     out = encode()
                 if train:  # Leaves: the heads and the core leave their gradients here.
                     out = tuple(value.requires_grad_() for value in out)
-                    encoders.append(encode)
                 encoded.append(out)
-                # Entity positions, read by the movement network's location head (network_alphastar.movement_context).
-                positions.append({'pixels': staged['scatter_pixels'], 'real': staged['real']})
                 places.append((model.indices(part['lanes']), model.indices(part['steps'])))
-            if parts:
+            if not memory_free:
+                state = self.states.get(split) if split is not None else None
+                if state is None or state[0][0].shape[0] != lanes:
+                    state = model.initial_state(lanes)
+            if parts and not memory_free:
                 lane_index, step_index = (torch.cat(values) for values in zip(*places))
                 inputs = torch.cat([item[0] for item in encoded]).to(model.dtype)
                 grid = inputs.new_zeros((lanes, steps, inputs.shape[-1])).index_put((lane_index, step_index), inputs)
                 core, state = model.core(grid, model.indices(prepared['resets']).bool(),
                                          [(h.detach(), c.detach()) for h, c in state])
-            if split is not None:
+                core_values = core.detach()
+            if split is not None and not memory_free:
                 self.states[split] = [(h.detach(), c.detach()) for h, c in state]
-            core_values = core.detach() if parts else None
             kl = train and parts and self.kl_model is not None and self.row_weights is not None
             reference_logp = self.reference_logp(parts, staged_parts, selections, positions, prepared,
                                                  split=split, heads=True) if kl else None
@@ -606,16 +616,21 @@ class EventLearner:
             old_logp = self.reference_logp(parts, staged_parts, selections, positions, prepared, which='old',
                                            split=split, heads=True) if ppo else None
             kl_sums, ppo_sums, kl_rows_by_part = [], [], []
-            for index, (part, (lane, step), (_, keys, summary, spatial), position) in enumerate(
-                    zip(parts, places, encoded, positions)):
+            for index, (part, position) in enumerate(zip(parts, positions)):
                 rows, plan = part['rows'], part['plan']
-                rows_core = core_values[lane, step]
+                if memory_free:
+                    core_input, keys, summary, spatial = encoders[index]()
+                    rows_core = model.rows_core(core_input)
+                else:
+                    (lane, step), (_, keys, summary, spatial) = places[index], encoded[index]
+                    rows_core = core_values[lane, step]
+                    if train:
+                        rows_core.requires_grad_()
                 counts = head_counts(plan)
                 names = ['decision']+[name for name in ('unit', 'slot', 'target', 'angle', 'cell', 'offset', 'pace')
                                       if name in plan['categories']]
                 factors = model.stager.stage(loss_factors(model.config, rows, counts, names))
                 if train:
-                    rows_core.requires_grad_()
                     output = teacher_heads(model, rows_core, {'keys': keys, 'summary': summary, 'map': spatial, **position}, plan,
                                            loss_only=True)
                     losses = head_losses(model, rows, output['by_head'], None, factors)
@@ -645,7 +660,8 @@ class EventLearner:
                             [penalty.detach(), games]+[(reference[name]-output['by_head'][name].detach().float())*games
                                                        for name in heads])))
                     self.scaler.scale(weighted.sum()/rows_total).backward()
-                    pieces.append(rows_core.grad)
+                    if not memory_free:
+                        pieces.append(rows_core.grad)
                 else:
                     output = teacher_heads(model, rows_core, {'keys': keys, 'summary': summary, 'map': spatial, **position}, plan,
                                            loss_only=True, position_metrics=True)
@@ -659,8 +675,9 @@ class EventLearner:
                 losses_by_part.append(losses.detach())
                 heads_by_part.append({name: value.detach() for name, value in by_head.items()})
                 counts_by_part.append(counts)
+                factors_by_part.append(factors)
             if train:
-                if parts:
+                if parts and not memory_free:
                     core.backward(torch.zeros_like(core).index_put_((lane_index, step_index), torch.cat(pieces)))
                     for encode, leaves in zip(encoders, encoded):
                         driven = [(out, leaf.grad) for out, leaf in zip(encode(), leaves) if leaf.grad is not None]
@@ -691,10 +708,11 @@ class EventLearner:
         for index, (part, row_losses) in enumerate(zip(parts, np.split(values, np.cumsum([len(p['rows']) for p in parts])))):
             rows = part['rows']
             self._count(totals, rows, guesses[start:start+len(rows)], row_losses)
-            self._outliers(totals, part, row_losses, (heads_by_part[index], counts_by_part[index]), train)
+            self._outliers(totals, part, row_losses, (heads_by_part[index], counts_by_part[index]), train, split)
             start += len(rows)
             totals['microbatches'] += 1
             totals['entity_pair_work'] += len(rows)*part['entity_count']**2
+        self._count_heads(totals, heads_by_part, factors_by_part, counts_by_part)
         if wait_sums:
             totals['expected_defers'] += float(torch.stack(wait_sums).sum())
         if train and kl_sums:  # One transfer: KL summed over the game rows, and their count.
@@ -723,7 +741,7 @@ class EventLearner:
                 totals['skipped_updates'] = 1
         return totals
 
-    def _outliers(self, totals, part, row_losses, heads, train):
+    def _outliers(self, totals, part, row_losses, heads, train, split=None):
         """Record decisions above OUTLIER_NLL with their per-head terms."""
         rows = part['rows']
         extreme = np.flatnonzero(~(row_losses[:len(rows)] <= OUTLIER_NLL))  # NaN counts as extreme
@@ -736,13 +754,24 @@ class EventLearner:
             frame = source.get('frame')
             terms = loss_terms(self.model.config, source['target'], {name: value[slot] for name, value in values.items()},
                                {name: count[row] for name, count in counts.items()})
-            self.outliers.append({'split': 'train' if train else 'validation', 'update': self.step_count,
+            self.outliers.append({'split': 'train' if train else split or 'validation', 'update': self.step_count,
                                   'match_key': source.get('match_key'), 'player': source.get('player'), 'frame': frame,
                                   'minute': None if frame is None else frame/3600,
                                   'rating': source.get('rating'), 'nll': float(row_losses[row]),
                                   'terms': terms, 'target': _plain(source['target']), 'after_update': bool(train)})
             totals['outliers'] += 1
             totals['outlier_loss_sum'] += float(row_losses[row])
+
+    def _count_heads(self, totals, heads, factors, counts):
+        """Each head's part of loss_sum, and the rows that train it (head:<name>:loss_sum, :rows). One transfer."""
+        torch, sums = self.torch, {}
+        for name in dict.fromkeys(name for part in heads for name in part):
+            sums[name] = -sum((part[name].float()*(1. if name == 'decision' else factor[name])).sum()
+                              for part, factor in zip(heads, factors) if name in part)
+            totals['head:'+name+':rows'] += sum(int(np.count_nonzero(part[name])) for part in counts if name in part)
+        if sums:
+            for name, value in zip(sums, torch.stack(list(sums.values())).cpu().tolist()):
+                totals['head:'+name+':loss_sum'] += value
 
     def _kl_breakdown(self, totals, kl_rows_by_part):
         """Diagnostic: the game rows' anchor penalty by command kind and minute band (kl_kind:<kind>:sum/rows,
@@ -919,6 +948,22 @@ def position_summary(counts, prefix):
     return result
 
 
+def memorised(validation, probe):
+    """How much higher the loss is on validation matches than on the probe's training matches, in all and by base faction.
+
+    The two sets are different games, so the level means little: what has grown since the first pass is memorised."""
+    def loss(summary, base):
+        groups = [group for name, group in summary['by_general'].items() if name.split()[0] == base]
+        decisions = sum(group['decisions'] for group in groups)
+        return sum(group['mean_nll']*group['decisions'] for group in groups)/decisions if decisions else None
+    result = {'all': validation['mean_nll']-probe['mean_nll']}
+    for base in sorted({name.split()[0] for name in (*validation['by_general'], *probe['by_general'])}):
+        held, met = loss(validation, base), loss(probe, base)
+        if held is not None and met is not None:
+            result[base] = held-met
+    return {name: round(value, 4) for name, value in result.items()}
+
+
 def summarize(counts):
     phases = sorted({key.split(':')[1] for key in counts if key.startswith('minute:')})
     by_minute = {name: {'decisions': counts['minute:'+name+':decisions'],
@@ -935,12 +980,17 @@ def summarize(counts):
                          'mean_nll': counts['general:'+name+':loss_sum']/max(1, counts['general:'+name+':decisions']),
                          'decision_accuracy': counts['general:'+name+':correct']/max(1, counts['general:'+name+':decisions'])}
                   for name in generals}
+    # Where the loss is: per_decision adds up to mean_nll, mean_nll is over the rows that train the head.
+    heads = sorted({key.split(':')[1] for key in counts if key.startswith('head:')})
+    by_head = {name: {'rows': counts['head:'+name+':rows'],
+                      'mean_nll': counts['head:'+name+':loss_sum']/max(1, counts['head:'+name+':rows']),
+                      'per_decision': counts['head:'+name+':loss_sum']/max(1, counts['decisions'])} for name in heads}
     positions = {}
     if any(key.startswith('position:') for key in counts):
         positions = {'position_error': {'by_kind': position_summary(counts, 'position'),
                                         'movement_by_order_length': position_summary(counts, 'position_length')}}
-    return {**{k: v for k, v in counts.items() if not k.startswith(('minute:', 'rating:', 'general:', 'position:', 'position_length:'))},
-            'by_minute': by_minute, 'by_rating': by_rating, 'by_general': by_general, **positions,
+    return {**{k: v for k, v in counts.items() if not k.startswith(('minute:', 'rating:', 'general:', 'head:', 'position:', 'position_length:'))},
+            'by_minute': by_minute, 'by_rating': by_rating, 'by_general': by_general, 'by_head': by_head, **positions,
             'mean_nll': counts['loss_sum']/max(1, counts['decisions']),
             'decision_accuracy': counts['correct']/max(1, counts['decisions']),
             # Validation: the model's expected wait share next to the humans' (calibration of acting vs waiting).
@@ -948,6 +998,35 @@ def summarize(counts):
                 'expected_wait_share': counts['expected_defers']/max(1, counts['decisions'])}
                if 'expected_defers' in counts else {}),
             'command_accuracy': counts['commands_correct']/max(1, counts['commands'])}
+
+
+class Progress:
+    """One line a minute while training, printed and appended to <run>/progress.jsonl: means since the line before.
+
+    Validation reports are hours apart on a full pass; a run that blows up shows here within minutes (25 Dec 2026)."""
+    def __init__(self, path, *, seconds=60, clock=time.monotonic):
+        self.path, self.seconds, self.clock = path, seconds, clock
+        self.start()
+
+    def start(self):
+        self.totals, self.norms, self.began = Counter(), [], self.clock()
+
+    def add(self, update, step, rate):
+        self.totals.update({name: update.get(name, 0) for name in ('loss_sum', 'decisions', 'updates', 'skipped_updates')})
+        if 'gradient_norm' in update:
+            self.norms.append(update['gradient_norm'])
+        seconds = self.clock()-self.began
+        if seconds < self.seconds or not self.totals['decisions']:
+            return
+        line = {'update': step, 'lr': rate, 'loss': self.totals['loss_sum']/self.totals['decisions'],
+                'gradient_norm': sum(self.norms)/len(self.norms) if self.norms else None,
+                'gradient_norm_max': max(self.norms, default=None), 'skipped_updates': self.totals['skipped_updates'],
+                'decisions_per_second': self.totals['decisions']/seconds, 'updates': self.totals['updates']}
+        line = json.dumps({k: float(f'{v:.5g}') if isinstance(v, float) else v for k, v in line.items()})
+        print(line, flush=True)
+        with open(self.path, 'a') as stream:
+            stream.write(line+'\n')
+        self.start()
 
 
 class EarlyStopping:
@@ -1072,6 +1151,16 @@ def rank_lanes(arrays, part_lanes, rank, world):
 def updates_per_epoch(dataset,seed,lanes,steps,epoch=0):
     """Training updates in an epoch: the lane schedule's length (index only, no decoding)."""
     return sum(1 for _ in dataset.lane_schedule('train',seed=seed,epoch=epoch,lanes=lanes,steps=steps))
+
+
+# Settings that only change a run's speed. The rest must be the same to resume; these may follow the machine, so that a
+# run whose rented host dies can go on with another number of cores.
+SPEED_SETTINGS = ('cache_bytes', 'prefetch_batches', 'reader_processes')
+
+
+def computed(settings):
+    """The settings that decide what a run computes."""
+    return {name: value for name, value in settings.items() if name not in SPEED_SETTINGS}
 
 
 def write_checkpoint(path, document, weights, first, second, extra=None):
@@ -1212,7 +1301,7 @@ def train(args, ranks=None):
     if args.resume:
         reference, optimizer, document = NeuralPolicy.load(args.resume)
         previous = document['metadata']
-        if previous['event_dataset_sha256'] != dataset.digest or previous['event_settings'] != settings:
+        if previous['event_dataset_sha256'] != dataset.digest or computed(previous['event_settings']) != computed(settings):
             raise ValueError('Resume requires identical data, sampler, optimizer and runtime settings')
         epoch = previous['event_cursor']['epoch']
         cursor = previous['event_cursor']['position']
@@ -1256,18 +1345,19 @@ def train(args, ranks=None):
         learner.restore_rng(previous)
         learner.restore_scaler(previous)
         learner.restore_lanes(args.resume, args.part_lanes)
-    source_proofs = [entry['index']['source'] for entry in dataset.entries]
     sources = Path(__file__).parent
     names = ('train_events.py', 'event_resources.py', 'event_training_batches.py', 'event_policy.py',
              'event_schedule.py', 'build_placement.py', 'unit_tasks.py', 'event_store.py', 'event_dataset.py', 'replay_events.py',
              'generals_policy.py', 'torch_policy_v3.py', 'torch_training_inputs.py', 'generals_identity.py',
+             'network_alphastar.py', 'relative_positions.py', 'ground_distance.py', 'construction_bearings.py', 'order_cleaning.py',
              'nn_numpy.py', 'training_legality.py', 'training_preparation.py', 'tensor_replay_store.py', 'prepared_io.py',
              'replay_sequences.py', 'replay_actions.py')
     code_hashes = {name: _digest(sources/name) for name in names}
     if previous and previous.get('event_code') != code_hashes:
         raise ValueError('Event training implementation changed; start a separately identified run')
+    # The games themselves are named by the dataset's hash: listing each one's source here was 56% of v16's checkpoints.
     metadata = {'event_dataset_sha256': dataset.digest, 'event_settings': settings,
-                'event_code': code_hashes, 'sources': source_proofs,
+                'event_code': code_hashes,
                 # Live play needs the rate after thinning (NeuralPolicy.load).
                 'event_snapshot_rate': dataset.snapshot_rate,
                 'deployment': dataset.document.get('deployment'), 'event_cursor': {}}
@@ -1335,6 +1425,7 @@ def train(args, ranks=None):
         stream reopened after validation, as a resume would leave it.
         """
         nonlocal cursor, status, checkpoint_time
+        progress = Progress(output/'progress.jsonl') if leader else None  # A rank's own share with several.
         stream = learner.staged(prepared_batches(dataset, 'train', spec=spec, pair_budget=args.pair_budget,
                 reader=reader, seed=args.seed, epoch=epoch, lanes=args.lanes, steps=args.unroll, part_lanes=args.part_lanes,
                 cache_bytes=settings['cache_bytes'], cursor=cursor, **share))
@@ -1353,7 +1444,8 @@ def train(args, ranks=None):
                 if short:
                     status = 'resource_limit'
                     return False
-                learner.set_lr(rates.at(learner.step_count))
+                rate = rates.at(learner.step_count)
+                learner.set_lr(rate)
                 try:
                     update = learner.run(update_inputs, train=True)
                 except learner.torch.OutOfMemoryError:
@@ -1367,6 +1459,8 @@ def train(args, ranks=None):
                     print('out of memory: flushed the allocator cache and retried the update', file=sys.stderr, flush=True)
                     update = learner.run(update_inputs, train=True)
                 counts.update(update); round_counts.update(update)
+                if progress:
+                    progress.add(update, learner.step_count, rate)
                 cursor = following
                 interrupted, due = ranks.any(stop_requested, time.monotonic()-checkpoint_time >= args.checkpoint_seconds)
                 if interrupted:
@@ -1381,22 +1475,12 @@ def train(args, ranks=None):
         finally:
             stream.close()
 
-    def validation_round(fraction):
-        """Validate, record the round and adjust the schedule; None when interrupted, else improved."""
-        nonlocal status, round_counts, resumed_round
-        cuda = learner.model.device.type == 'cuda'
-        if cuda:
-            torch.cuda.synchronize()
-            # Hand training's cached blocks back before validation's differently shaped batches, and validation's
-            # back after it. Windows/HIP never fails an allocation past VRAM: it spills to system RAM (up to 11 GB
-            # on the 12 GB Radeon, 16 Nov 2026), so the caching allocator never frees on its own.
-            torch.cuda.empty_cache()
-        train_seconds = time.monotonic()-round_start
-        validation_start = time.monotonic()
-        validation = Counter()
-        # Whole validation episodes in order, every lane from a zero state (plan §2).
-        learner.reset_lanes('validation')
-        stream = learner.staged(prepared_batches(dataset, 'validation', spec=spec, pair_budget=args.pair_budget,
+    def scored(split):
+        """Merged counts of a split's whole episodes in order, every lane from a zero state (plan §2); None when interrupted."""
+        nonlocal status
+        cuda, totals = learner.model.device.type == 'cuda', Counter()
+        learner.reset_lanes(split)
+        stream = learner.staged(prepared_batches(dataset, split, spec=spec, pair_budget=args.pair_budget,
                 reader=reader, seed=args.seed, epoch=0, lanes=args.lanes, steps=args.unroll, part_lanes=args.part_lanes,
                 cache_bytes=settings['cache_bytes'], shuffle=False, **share))
         try:
@@ -1407,21 +1491,43 @@ def train(args, ranks=None):
                     status = 'interrupted' if interrupted else 'resource_limit'
                     resource_log.append({'seconds': time.monotonic()-start, **resources})
                     return None
-                validation.update(learner.run(update_inputs, train=False, split='validation'))
+                totals.update(learner.run(update_inputs, train=False, split=split))
         finally:
             stream.close()
             if cuda:
                 torch.cuda.synchronize()
                 torch.cuda.empty_cache()
-        validation = ranks.merge(validation)
+        return ranks.merge(totals)
+
+    def validation_round(fraction):
+        """Validate, record the round and adjust the schedule; None when interrupted, else improved."""
+        nonlocal round_counts, resumed_round
+        if learner.model.device.type == 'cuda':
+            torch.cuda.synchronize()
+            # Hand training's cached blocks back before validation's differently shaped batches, and validation's
+            # back after it. Windows/HIP never fails an allocation past VRAM: it spills to system RAM (up to 11 GB
+            # on the 12 GB Radeon, 16 Nov 2026), so the caching allocator never frees on its own.
+            torch.cuda.empty_cache()
+        train_seconds = time.monotonic()-round_start
+        validation_start = time.monotonic()
+        validation = scored('validation')
+        if validation is None:
+            return None
+        # The round's training loss is no yardstick for memorising: an average while the weights changed, over other games.
+        probe = scored('probe') if getattr(args, 'probe', False) else {}
+        if probe is None:
+            return None
         if not validation['decisions'] and patience:
             raise ValueError('Validation split contains no supervised decisions')
         history.append({'epoch': epoch+1, 'round': len(history)+1, 'epoch_fraction': fraction,
                         'train': summarize(ranks.merge(round_counts)), 'validation': summarize(validation),
+                        **({'probe': summarize(probe)} if probe else {}),
                         'seconds': time.monotonic()-round_start, 'train_seconds': train_seconds,
                         'validation_seconds': time.monotonic()-validation_start,
                         'timing_scope': 'remaining_round_after_resume' if resumed_round else 'full_round',
                         'lr': learner.lr})
+        if probe:
+            history[-1]['memorised'] = memorised(history[-1]['validation'], history[-1]['probe'])
         score = selection_score(history[-1]['validation'], select_on)
         if select_on != 'all':
             history[-1]['selection_score'] = score
@@ -1584,10 +1690,12 @@ def main():
     run.add_argument('--advantages', help='RL: per-row loss weights (RowWeights), e.g. self-play advantages with a '
                                           'human-data anchor weight')
     run.add_argument('--select-on', choices=tuple(SELECT_ON), default='all',
-                     help='Validation score for early stopping, LR decay and best.npz: all decisions, players rated 1400+, '
-                          'or vanilla-general players only')
+                     help='Validation score for early stopping, LR decay and best.npz: all decisions, or players rated 1400+ only')
     run.add_argument('--validate-only', action='store_true',
                      help='Score the --init checkpoint on the validation split (report.json history[0]) without training')
+    run.add_argument('--probe', action='store_true',
+                     help='At every validation round also score as many training matches, always the same: "memorised" in the '
+                          'report is how much higher the validation loss is')
     run.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
     run.add_argument('--epochs', type=int, default=1,help='Epoch ceiling; 0 requires early stopping and runs until plateau')
     run.add_argument('--early-stopping-patience', type=int, default=0,

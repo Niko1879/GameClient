@@ -49,12 +49,25 @@ PILOT_BLOCKS = 6
 EFFECTS_MAP = 'map'
 # The 70M's core width (its 'hidden'); the heads read it as AlphaGenerals' heads read the LSTM output.
 WIDTHS = {'core': 3840}
+# The entity feed-forward layers' width over entity_width, as generals_policy.WIDTHS (1,024 over 256).
+ENTITY_FFN = 4
 
 
 def variant_widths(config):
     """Widths a comparison network sets over generals_policy.WIDTHS: the wide core, or the deep network's narrow one."""
-    # Config 'core_width' (model-only, unlike 'widths', which is in the feature key) sizes the deep core.
-    return {'core': config.get('core_width', DEEP_CORE)} if config.get('network') == DEEP else WIDTHS
+    if config.get('network') != DEEP:
+        return WIDTHS
+    # Model-only entries (unlike 'widths', which is in the feature key): 'core_width' sizes the deep core, the others
+    # the entity encoder (user, 23 Dec 2026). The pools' summary to the core grows with entity_heads x entity_head_width.
+    # (Not 'attention_heads': checkpoints up to v16 carry an unused entry of that name.)
+    result = {'core': config.get('core_width', DEEP_CORE)}
+    if 'entity_width' in config:
+        result.update(entity=config['entity_width'], ffn=ENTITY_FFN*config['entity_width'])
+    if 'entity_heads' in config:
+        result['heads'] = config['entity_heads']
+    if 'entity_head_width' in config:
+        result['head_width'] = config['entity_head_width']
+    return result
 ACTION_BLOCKS, ACTION_WIDTH = 16, 256
 SKIP = 32
 # Pace: the hidden width of its own small network.
@@ -135,6 +148,12 @@ def action_head(w, b, core, actions):
 class AlphaStarTorchPolicy(TorchPolicyV3):
     """TorchPolicyV3 with the 70M's core, action head and location skips; 'map' holds [1x1 map ‖ skips].
     For 'memoryfree' only the core: the head, map and location are TorchPolicyV3's."""
+
+    memory_free = True
+
+    def rows_core(self, core_input):
+        """The core's outputs for (rows, inputs), whatever games they come from."""
+        return self.core(core_input[:, None], None, None)[0][:, 0]
 
     def initial_state(self, lanes):
         # A one-wide placeholder keeps the lane-state plumbing of the LSTM network; the core never reads it.
@@ -217,7 +236,7 @@ class AlphaStarTorchPolicy(TorchPolicyV3):
             1, pixels[:, :, None].expand(-1, -1, values.shape[-1]), values)
         image = image.reshape(batch, side, side, -1).permute(0, 3, 1, 2)
         static = inputs['map_statics'][inputs['map_static_index']].permute(0, 2, 1)
-        visibility = inputs['map_visibility']
+        visibility = inputs['map_visibility'].to(static.dtype)/MAP_POOL**2
         planes = torch.zeros((batch, 5*area), dtype=static.dtype, device=self.device).scatter_add(
             1, inputs['map_channels']*area+pixels, real.to(static.dtype))
         planes = (planes[:, :4*area].reshape(batch, 4, area)+1).log()/4

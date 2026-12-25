@@ -82,12 +82,21 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
         actors = [actor_class(policy)(policy, args.seed, deterministic=args.deterministic)]
         actors[0].configure_ratings(*rating_view(args.rating, args.opponent_rating, args.rating_view))
         configure_timing(actors[0], args.apm, args.look_ms)
+        foreign = None
         if args.opponent_kind == 'policy':
-            other = load(args.opponent or args.checkpoint,
-                         args.opponent_rating_input if args.opponent else args.rating_input,
-                         getattr(args, 'opponent_inference_server', None) or getattr(args, 'inference_server', None))
-            other.constant_pace, other.pace_bias = args.opponent_constant_pace, args.opponent_pace_bias
-            actors.append(actor_class(other)(other, args.seed+1, deterministic=args.deterministic))
+            if getattr(args, 'opponent_code', None):
+                from foreign_player import ForeignActor
+                foreign = ForeignActor(args.opponent_code, args.opponent, seed=args.seed+1, faction=args.opponent_policy_faction,
+                                       deterministic=args.deterministic, rating_input=args.opponent_rating_input,
+                                       constant_pace=args.opponent_constant_pace, pace_bias=args.opponent_pace_bias,
+                                       device=device or 'cpu', server=args.opponent_inference_server)
+                actors.append(foreign)
+            else:
+                other = load(args.opponent or args.checkpoint,
+                             args.opponent_rating_input if args.opponent else args.rating_input,
+                             getattr(args, 'opponent_inference_server', None) or getattr(args, 'inference_server', None))
+                other.constant_pace, other.pace_bias = args.opponent_constant_pace, args.opponent_pace_bias
+                actors.append(actor_class(other)(other, args.seed+1, deterministic=args.deterministic))
             actors[1].configure_ratings(*rating_view(args.opponent_rating, args.rating, args.rating_view))
             configure_timing(actors[1], args.opponent_apm, args.look_ms)
             if args.learning_side == 1:
@@ -156,6 +165,9 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                               critic_interval_ms=args.critic_interval_ms if args.critic_export else None,
                               # Both sides wait on the inference server at once (one network round trip per look).
                               concurrent_sides=bool(getattr(args, 'inference_server', None)) and not args.headed)
+        if foreign:
+            foreign.close()
+            summary['opponent_code'] = str(args.opponent_code)
         summary['side_stats'] = {player: s.result() for player, s in stats.items()}
         if getattr(env, 'compared', 0):  # --observation-format both: each one equal to its JSON observation
             summary['binary_observations_checked'] = env.compared
@@ -211,13 +223,15 @@ def make_parser():
                         help='Write no episode.jsonl (~0.5 GB per 2 game minutes); summary.json still has the side stats')
     parser.add_argument('--opponent-kind', choices=('policy', 'hard_ai', 'human'), default='hard_ai')
     parser.add_argument('--opponent', help='Opponent checkpoint for policy games; defaults to the same checkpoint')
+    parser.add_argument('--opponent-code', metavar='DIR', help="The --opponent plays on this older checkout's scripts folder, "
+                        'in its own process (foreign_player.py); its --opponent-inference-server must be that code\'s too')
     parser.add_argument('--bot-faction', default='random', help='random or an engine faction name')
     parser.add_argument('--learning-side', type=int, choices=(0, 1), default=0)
-    from generals_identity import CHINA_PLAYER_FACTIONS as chinas
-    parser.add_argument('--faction', choices=chinas, default='FactionChina',
-                        help='China general of the checkpoint side')
-    parser.add_argument('--opponent-policy-faction', choices=chinas, default='FactionChina',
-                        help='China general of the --opponent side in policy games')
+    from generals_identity import PLAYER_FACTIONS
+    parser.add_argument('--faction', choices=tuple(PLAYER_FACTIONS), default='FactionChina',
+                        help='Faction of the checkpoint side')
+    parser.add_argument('--opponent-policy-faction', choices=tuple(PLAYER_FACTIONS), default='FactionChina',
+                        help='Faction of the --opponent side in policy games')
     parser.add_argument('--seed', type=int, default=123)
     parser.add_argument('--mod-ini-crc', type=int, help='Expect this live INI CRC instead of the deployment one: a '
                         'declared INI mod (play_vs_hard_ai --mod); the engine itself must still match')
@@ -270,6 +284,8 @@ def validate_args(parser, args):
         parser.error('ticks must be 1..600 and max-frames positive')
     if (args.headed and args.opponent_kind == 'policy') or (not args.headed and args.opponent_kind == 'human'):
         parser.error('Headed games support human or Hard AI opponents. Headless games support policy or Hard AI.')
+    if args.opponent_code and (args.opponent_kind != 'policy' or not args.opponent):
+        parser.error('--opponent-code needs --opponent-kind policy and an --opponent')
     if args.opponent_policy_faction != 'FactionChina' and args.opponent_kind != 'policy':
         parser.error('--opponent-policy-faction requires --opponent-kind policy')
 
