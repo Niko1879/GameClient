@@ -256,6 +256,19 @@ class ViewTests(unittest.TestCase):
             relative({'positions': 'polar'})
 
 
+class DistanceBiasTests(unittest.TestCase):
+    def test_the_lookup_and_its_gradient_equal_plain_indexing(self):
+        torch.manual_seed(0)
+        table = torch.randn(17*16, 4, dtype=torch.float64, requires_grad=True)
+        for shape in ((3, 5, 7), (2, 0, 4)):
+            buckets = torch.randint(0, len(table), shape)
+            weight = torch.randn(shape[0], 4, *shape[1:], dtype=torch.float64)
+            values = table[buckets].permute(0, 3, 1, 2), TorchPolicyV3.distance_bias(table, buckets)
+            with self.subTest(shape=shape):
+                torch.testing.assert_close(*values, rtol=0, atol=0)
+                torch.testing.assert_close(*(torch.autograd.grad((value*weight).sum(), table)[0] for value in values))
+
+
 class RelativeHeadAgreementTests(unittest.TestCase):
     def test_numpy_and_torch_agree_with_relative_positions(self):
         for starts in (True, False):
