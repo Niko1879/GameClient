@@ -145,7 +145,8 @@ class TorchPolicyV3(nn.Module):
         some: (batch, 1, 1) whether it has any, so such a row gets zeros, as the reference.
         bias: (batch, heads, queries, sources) added to the scores (relative positions' distance bias)."""
         if bias is not None:
-            mask = torch.where(mask, bias.to(q.dtype), torch.tensor(float('-inf'), dtype=q.dtype, device=q.device))
+            # A Python scalar: torch.tensor(..., device=...) is a blocking copy, which drained the GPU's queue at every call.
+            mask = torch.where(mask, bias.to(q.dtype), float('-inf'))
         return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)*some[..., None].to(q.dtype)
 
     @staticmethod
