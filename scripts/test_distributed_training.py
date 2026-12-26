@@ -116,6 +116,19 @@ class DistributedTrainingTests(unittest.TestCase):
         self.assertEqual(resumed[0]['status'], 'completed')
         self.assert_close_runs(full, resumed)
 
+    def test_resume_refuses_changed_code_unless_it_is_named(self):
+        partial = self.single('code-change', max_updates=1)
+        path = partial[0]['checkpoint']
+        policy, optimizer, metadata = weights(path)
+        metadata['event_code']['torch_policy_v3.py'] = 'another version'
+        policy.save(path, optimizer, metadata)
+        with self.assertRaisesRegex(ValueError, r'implementation changed \(torch_policy_v3.py\)'):
+            self.single('code-change', resume=path)
+        with self.assertRaisesRegex(ValueError, 'implementation changed'):
+            self.single('code-change', resume=path, accept_code_change=['train_events.py'])
+        report = self.single('code-change', resume=path, accept_code_change=['torch_policy_v3.py'])[0]
+        self.assertEqual(report['status'], 'completed')
+
     def test_resume_refuses_a_different_batch(self):
         partial = self.single('batch-change', max_updates=1)
         with self.assertRaisesRegex(ValueError, 'identical data, sampler'):

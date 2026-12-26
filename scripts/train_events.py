@@ -1356,8 +1356,12 @@ def train(args, ranks=None):
              'nn_numpy.py', 'training_legality.py', 'training_preparation.py', 'tensor_replay_store.py', 'prepared_io.py',
              'replay_sequences.py', 'replay_actions.py')
     code_hashes = {name: _digest(sources/name) for name in names}
-    if previous and previous.get('event_code') != code_hashes:
-        raise ValueError('Event training implementation changed; start a separately identified run')
+    if previous:
+        before = previous.get('event_code') or {}
+        changed = {name for name in {*before, *code_hashes} if before.get(name) != code_hashes.get(name)}
+        if changed-set(getattr(args, 'accept_code_change', None) or ()):
+            raise ValueError(f'Event training implementation changed ({", ".join(sorted(changed))}); start a separately '
+                             'identified run, or name the files whose change computes the same with --accept-code-change')
     # The games themselves are named by the dataset's hash: listing each one's source here was 56% of v16's checkpoints.
     metadata = {'event_dataset_sha256': dataset.digest, 'event_settings': settings,
                 'event_code': code_hashes,
@@ -1689,6 +1693,8 @@ def main():
     run.add_argument('--dataset', required=True)
     run.add_argument('--output', required=True)
     run.add_argument('--resume')
+    run.add_argument('--accept-code-change', nargs='+', metavar='FILE',
+                     help='With --resume: source files that may differ from the checkpoint\'s, because their change computes the same')
     run.add_argument('--init', help='Start from this checkpoint\'s weights (fine-tuning): fresh optimizer, --lr and schedule')
     run.add_argument('--advantages', help='RL: per-row loss weights (RowWeights), e.g. self-play advantages with a '
                                           'human-data anchor weight')
