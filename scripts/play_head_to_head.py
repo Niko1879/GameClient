@@ -8,12 +8,14 @@ games below 1 GiB.
 
   python -B scripts/play_head_to_head.py --a A.npz --b B.npz --output DIR
       [--a-rating 2000 --b-rating 1730 --rating-view mirror]
+  All armies: --random-armies 72 plays 72 random matchups on random maps, each twice with the armies swapped.
   An older champion as B, on its own code (foreign_player.py): --b-code replay-runtime/players/78449ead5/scripts
 """
 import argparse
 import gzip
 import json
 import os
+import random
 from pathlib import Path
 import shutil
 import subprocess
@@ -75,6 +77,40 @@ def games(seeds, maps=DEFAULT_MAPS):
             for side in (0, 1):
                 out.append(dict(name=f'm{m}-s{s}-a{side}', map=name, side=side, seed=902000+100*m+s))
     return out
+
+
+def random_army_games(matchups, armies, maps, seed=0):
+    """Random armies with a reverse game (user, 26 Dec): A's X against B's Y, then B's X against A's Y, the armies
+    keeping their player slots, map and game seed, so neither model gains from an army, matchup or slot.
+    Every 12 matchups deal each army twice; maps are drawn the same way. More matchups only add to the list."""
+    rng, out, decks = random.Random(seed), [], {}
+
+    def draw(kind, values):
+        if not decks.get(kind):
+            decks[kind] = rng.sample(sorted(values), len(values))
+        return decks[kind].pop()
+
+    for k in range(matchups):
+        x, y, name = draw('x', armies), draw('y', armies), draw('map', maps)
+        for side in (0, 1):
+            out.append(dict(name=f'r{k:03}-a{side}', map=name, side=side, seed=950000+1000*seed+k, matchup=k,
+                            a_faction=(x, y)[side], b_faction=(y, x)[side]))
+    return out
+
+
+def random_army_summary(results):
+    """Finished matchups by result (both games to one model, or shared), and each army's [wins, games] per model."""
+    pairs, armies = {}, {}
+    for r in results:
+        game = r['game']
+        pairs.setdefault(game['matchup'], []).append(r['outcome'])
+        for key in ('a', 'b'):
+            record = armies.setdefault(game[key+'_faction'], dict(a=[0, 0], b=[0, 0]))[key]
+            record[0] += r['outcome'] == key.upper()
+            record[1] += 1
+    done = [sorted(p) for p in pairs.values() if len(p) == 2]
+    a, b = done.count(['A', 'A']), done.count(['B', 'B'])
+    return dict(matchups=dict(A_both=a, B_both=b, other=len(done)-a-b), armies=dict(sorted(armies.items())))
 
 
 def side_stats(path, player):
@@ -156,8 +192,11 @@ def main():
     parser.add_argument('--output', required=True)
     parser.add_argument('--seeds', type=int, default=5, help='Seeds per map; each seed is played from both sides')
     parser.add_argument('--parallel', type=int, default=4)
-    parser.add_argument('--maps', nargs='+', choices=sorted(MAPS), default=list(DEFAULT_MAPS),
-                        help='Maps to play (default: the two Tournament Desert evaluation maps)')
+    parser.add_argument('--maps', nargs='+', choices=sorted(MAPS),
+                        help='Maps to play (default: the two Tournament Desert evaluation maps; with --random-armies all)')
+    parser.add_argument('--random-armies', type=int, metavar='N', help='Instead of --seeds and the factions: N random '
+                        'army matchups on random maps, each played twice with the armies swapped between A and B')
+    parser.add_argument('--random-armies-seed', type=int, default=0, help='Another draw of armies and maps')
     parser.add_argument('--minutes', type=float, default=20)
     parser.add_argument('--stagger', type=float, default=20,
                         help='Seconds between game starts: loading two checkpoints peaks well above a running game, '
@@ -198,6 +237,10 @@ def main():
                         help='Keep each game\'s full trajectory (games/<name>/episode.jsonl.gz, ~0.5 GB per 2 game minutes '
                              'before compression); by default the side stats are gathered during play and none is written')
     args = parser.parse_args()
+    if args.random_armies is not None and (args.random_armies < 1 or (args.a_faction, args.b_faction) != ('FactionChina',)*2):
+        raise SystemExit('--random-armies needs a positive count and no --a-faction or --b-faction')
+    if not args.maps:
+        args.maps = list(MAPS if args.random_armies else DEFAULT_MAPS)
     disable_power_throttling()
     for key in ('a', 'b'):
         marked = (Path(getattr(args, key)).parent/'RATING_INPUT').exists()
@@ -221,6 +264,7 @@ def main():
                 **({'maps': list(args.maps)} if tuple(args.maps) != DEFAULT_MAPS else {}),
                 **({'factions': dict(a=args.a_faction, b=args.b_faction)}
                    if (args.a_faction, args.b_faction) != ('FactionChina', 'FactionChina') else {}),
+                **({'random_armies_seed': args.random_armies_seed} if args.random_armies else {}),
                 ratings=dict(a=args.a_rating, b=args.b_rating, view=args.rating_view,
                              **({'a_input': True} if args.a_rating_input else {}),
                              **({'b_input': True} if args.b_rating_input else {})),
@@ -231,7 +275,7 @@ def main():
                 **({'pace_bias': dict(a=args.a_pace_bias, b=args.b_pace_bias)}
                    if args.a_pace_bias or args.b_pace_bias else {}))
     previous = cycle.load(output/'meta.json')
-    if previous and (any(previous.get(k) != meta.get(k) for k in ('a_sha256', 'b_sha256', 'b_code', 'engine_sha256', 'minutes', 'maps', 'apm', 'look_ms', 'constant_pace', 'pace_bias'))
+    if previous and (any(previous.get(k) != meta.get(k) for k in ('a_sha256', 'b_sha256', 'b_code', 'engine_sha256', 'minutes', 'maps', 'random_armies_seed', 'apm', 'look_ms', 'constant_pace', 'pace_bias'))
                      or previous.get('ratings', dict(a=None, b=None, view='true')) != meta['ratings']):
         raise SystemExit('Output directory holds a different matchup; use a new --output')
     cycle.save(output/'meta.json', meta)
@@ -255,7 +299,9 @@ def main():
 
     results_path = output/'results.json'
     results = {r['game']['name']: r for r in (cycle.load(results_path) or [])}
-    todo = [g for g in games(args.seeds, args.maps) if g['name'] not in results]
+    planned = (random_army_games(args.random_armies, PLAYER_FACTIONS, args.maps, args.random_armies_seed)
+               if args.random_armies else games(args.seeds, args.maps))
+    todo = [g for g in planned if g['name'] not in results]
     failures = {}  # game name -> failed attempts; a failed game is retried later, not fatal for the others
     running = {}  # slot -> (game, process, family, log, start)
     frames = str(round(args.minutes*60*FPS))
@@ -298,7 +344,8 @@ def main():
                            '--learning-side', str(game['side']), '--seed', str(game['seed']),
                            '--max-frames', frames, '--ticks', '6', '--output', str(folder),
                            '--rating-view', args.rating_view,
-                           '--faction', args.a_faction, '--opponent-policy-faction', args.b_faction]
+                           '--faction', game.get('a_faction', args.a_faction),
+                           '--opponent-policy-faction', game.get('b_faction', args.b_faction)]
                 if args.b_code:
                     command += ['--opponent-code', str(Path(args.b_code).resolve())]
                 if args.a_rating is not None:
@@ -378,7 +425,8 @@ def main():
     tally = {}
     for r in results.values():
         tally[r['outcome']] = tally.get(r['outcome'], 0)+1
-    print(json.dumps({'event': 'all_games_done', 'tally': tally, 'results': str(results_path)}), flush=True)
+    summary = {'random_armies': random_army_summary(results.values())} if args.random_armies else {}
+    print(json.dumps({'event': 'all_games_done', 'tally': tally, **summary, 'results': str(results_path)}), flush=True)
 
 
 if __name__ == '__main__':
