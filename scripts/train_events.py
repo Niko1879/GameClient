@@ -1156,8 +1156,9 @@ def updates_per_epoch(dataset,seed,lanes,steps,epoch=0):
 
 
 # Settings that only change a run's speed. The rest must be the same to resume; these may follow the machine, so that a
-# run whose rented host dies can go on with another number of cores.
-SPEED_SETTINGS = ('cache_bytes', 'prefetch_batches', 'reader_processes')
+# run whose rented host dies can go on with another number of cores or GPUs. How an update's rows are grouped (parts,
+# pair budget, ranks) changes no more than the order of a sum: the loss is a sum over the whole update's rows.
+SPEED_SETTINGS = ('cache_bytes', 'prefetch_batches', 'reader_processes', 'part_lanes', 'pair_budget', 'world_size')
 
 
 def computed(settings):

@@ -103,10 +103,23 @@ class DistributedTrainingTests(unittest.TestCase):
             np.testing.assert_array_equal(full[1].parameters[name].data, resumed[1].parameters[name].data)
             np.testing.assert_array_equal(full[2].m[name], resumed[2].m[name])
 
-    def test_resume_refuses_a_different_world_size(self):
-        partial = self.ranks('world-change', 2, max_updates=1)
-        with self.assertRaisesRegex(ValueError, 'identical data, sampler'), redirect_stdout(io.StringIO()):
-            train(SimpleNamespace(**settings(self.six, self.root/'world-change', resume=partial[0]['checkpoint'])))
+    def test_a_run_goes_on_with_other_gpus_and_chunks(self):
+        # One process, then three ranks from its checkpoint, and the other way round, with other parts and pair budgets.
+        full = self.single('whole')
+        self.assertGreater(full[0]['optimizer_updates'], 2)
+        partial = self.single('one-then-three', max_updates=2)
+        self.assert_same_end(full, self.ranks('one-then-three', 3, resume=partial[0]['checkpoint'], pair_budget=200))
+        partial = self.ranks('three-then-one', 3, max_updates=2)
+        self.assert_same_end(full, self.single('three-then-one', resume=partial[0]['checkpoint'], part_lanes=3))
+
+    def assert_same_end(self, full, resumed):
+        self.assertEqual(resumed[0]['status'], 'completed')
+        self.assert_close_runs(full, resumed)
+
+    def test_resume_refuses_a_different_batch(self):
+        partial = self.single('batch-change', max_updates=1)
+        with self.assertRaisesRegex(ValueError, 'identical data, sampler'):
+            self.single('batch-change', resume=partial[0]['checkpoint'], unroll=1)
 
     def test_a_failing_rank_stops_the_others(self):
         with self.assertRaisesRegex(RuntimeError, 'exited with code'):
