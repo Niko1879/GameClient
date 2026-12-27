@@ -1,12 +1,11 @@
 """Repeat-order cleaning at load (user, 30 Nov 2026): orders that do not change what the units are doing.
 
-Measured on 300 shards of the 80b222b0 export (144.5k orders), the rules below drop or merge about a third of all
-orders. Each is decided from the state before the order (the row's own observation), so no time window is needed
-where the game state already says what the units are doing:
-- same_destination: a move / attack-move to units already moving that way (same task) whose click lands within
-  max(SAME_WORLD, SAME_SHARE x remaining distance) of their current destination.
-- chain: a click in the same direction (within CHAIN_DEGREES) past the current destination: the earlier order that
-  set that destination is retargeted to this click and this one dropped (the player meant the far point).
+Each rule is decided from the state before the order (the row's own observation), so no time window is needed where the
+game state already says what the units are doing.
+
+Repeat MOVES stay (user, 28 Dec 2026; v2 dropped or merged about half of all moves): players keep a Humvee reversing with
+one close click behind it after another, two thirds of the dropped moves were near an enemy, and a policy trained
+without them started a reverse as often as players but never continued one.
 - same_target: an attack on the target every selected unit is already attacking.
 - rally_repeat: a rally point within RALLY_WORLD of the rally point every selected building already has.
 - unfinished_rally: a rally on a structure that never completes (cancelled, destroyed or still a scaffold when the
@@ -32,7 +31,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import sys
 import time
@@ -41,14 +39,8 @@ from pathlib import Path
 
 import numpy as np
 
-from unit_tasks import TASKS
-
-RULES = ('same_destination', 'chain', 'same_target', 'rally_repeat', 'unfinished_rally', 'cancelled_structure',
+RULES = ('same_target', 'rally_repeat', 'unfinished_rally', 'cancelled_structure',
          'queue_cancel', 'disarm_as_move', 'duplicate')
-SAME_WORLD, SAME_SHARE = 60.0, 0.15
-CHAIN_DEGREES = 15.0
-# The earlier order a chain extends: its click within this of the units' current destination.
-CHAIN_MATCH_WORLD = 100.0
 RALLY_WORLD = 100.0
 QUEUE_CANCEL_TICKS = 5*60
 CANCEL_QUICK_TICKS = 2*30
@@ -60,11 +52,9 @@ DUPLICATE_PIXELS = 2
 # Selected units' positions (map fractions) that count as the same selection between two rows.
 SAME_POSITION = 0.01
 NOT_DUPLICATES = ('train', 'build', 'upgrade', 'move', 'attack_move', 'attack', 'rally', 'cancel_production')
-VERSION = 'order-cleaning-v2'
+VERSION = 'order-cleaning-v3'
 DISARM = 'Command_DisarmMinesAtPosition'
 
-_DEST = len(TASKS)+2  # destination present, then its point (x, y), as unit_tasks.NUMERIC lays it out
-_TASK = {'move': TASKS.index('move'), 'attack_move': TASKS.index('attack_move')}
 _RALLY = 2  # extra columns: rally set, its x, y
 _OWN, _CONSTRUCTED = 5, 8  # generals_policy OWN_COLUMN, CONSTRUCTED_COLUMN (1: complete)
 
@@ -81,14 +71,9 @@ def _click(config, encoded, target):
     return _world(encoded, (np.asarray([target['x'], target['y']], float)+.5)/config['position_bins'])
 
 
-def _set_click(config, target, x, y):
-    fine = config['position_bins']//config['map_side']
-    target.update(x=int(x), y=int(y), cell=int((y//fine)*config['map_side']+x//fine), offset=int((y % fine)*fine+x % fine))
-
-
 class _Chunk:
-    def __init__(self, config, rows, counts, live=False, drops=None):
-        self.config, self.rows, self.counts, self.live = config, rows, counts, live
+    def __init__(self, config, rows, counts, drops=None):
+        self.config, self.rows, self.counts = config, rows, counts
         self.dropped = [False]*len(rows)
         for index, rule in (drops or {}).items():  # episode_drops' decisions for this chunk
             self.drop(index, rule)
@@ -114,8 +99,7 @@ class _Chunk:
             if kind == 'ability':
                 self.disarm_as_move(i)
                 kind = row['target']['kind']
-            rule = {'move': self.movement, 'attack_move': self.movement, 'attack': self.same_target,
-                    'rally': self.rally, 'cancel_production': self.queue_cancel}.get(kind)
+            rule = {'attack': self.same_target, 'rally': self.rally, 'cancel_production': self.queue_cancel}.get(kind)
             if rule is not None:
                 rule(i)
             elif kind not in NOT_DUPLICATES:
@@ -134,45 +118,6 @@ class _Chunk:
             del target['command']
             target['kind'] = 'move'
             self.counts['disarm_as_move'] += 1
-
-    def movement(self, i):
-        row = self.rows[i]
-        target, encoded = row['target'], row['encoded']
-        if 'x' not in target:
-            return
-        selection = target['selection']
-        tasks = np.asarray(encoded['task_numeric'])[selection]
-        if not ((tasks[:, _TASK[target['kind']]] > 0) & (tasks[:, _DEST] > 0)).all():
-            return
-        here = _world(encoded, np.asarray(encoded['numeric'])[selection, :2]).mean(0)
-        destination = _world(encoded, tasks[:, _DEST+1:_DEST+3]).mean(0)
-        click = _click(self.config, encoded, target)
-        remaining = float(np.linalg.norm(destination-here))
-        if np.linalg.norm(click-destination) < max(SAME_WORLD, SAME_SHARE*remaining):
-            self.drop(i, 'same_destination')
-            return
-        if self.live:  # live, the far click is the order to send; there is no earlier row to move
-            return
-        ahead, reach = destination-here, click-here
-        cosine = ahead@reach/max(np.linalg.norm(ahead)*np.linalg.norm(reach), 1e-9)
-        if np.linalg.norm(reach) <= remaining or math.degrees(math.acos(np.clip(cosine, -1, 1))) >= CHAIN_DEGREES:
-            return
-        # The order that set the destination: the latest kept one of this kind and size whose click is there.
-        size = len(selection)
-        j = self.previous(i, lambda j: self.rows[j]['target']['kind'] == target['kind'] and 'x' in self.rows[j]['target']
-                          and len(self.rows[j]['target']['selection']) == size)
-        if j is None:
-            return
-        earlier = self.rows[j]
-        if np.linalg.norm(_click(self.config, earlier['encoded'], earlier['target'])-destination) >= CHAIN_MATCH_WORLD:
-            return
-        legal = earlier['encoded']['_training_legality']
-        moved = dict(earlier['target'])
-        _set_click(self.config, moved, target['x'], target['y'])
-        if not (legal['cell'][moved['cell']] and legal['offset'][moved['offset']]):
-            return
-        earlier['target'].update(moved)  # the same dict as the legality mask's teacher
-        self.drop(i, 'chain')
 
     def same_target(self, i):
         target, encoded = self.rows[i]['target'], self.rows[i]['encoded']
@@ -229,8 +174,7 @@ class _Chunk:
 
 
 def clean(rows, config, counts=None, drops=None):
-    """One chunk's rows (event_dataset.chunk_rows, after no-op thinning) without the repeat orders; targets of
-    merged chains are rewritten in place. counts (a Counter) gets one entry per dropped or rewritten order.
+    """One chunk's rows (event_dataset.chunk_rows, after no-op thinning) without the repeat orders. counts (a Counter) gets one entry per dropped or rewritten order.
     drops: {row index: rule}, this chunk's part of episode_drops (from the manifest)."""
     return _Chunk(config, rows, Counter() if counts is None else counts, drops=drops).run()
 
@@ -297,7 +241,7 @@ def episode_drops(config, chunks):
     return drops
 
 
-LIVE_RULES = ('same_destination', 'same_target', 'rally_repeat', 'duplicate')
+LIVE_RULES = ('same_target', 'rally_repeat', 'duplicate')
 # Sent orders a live guard keeps for the duplicate rule (it compares with the last one only).
 LIVE_HISTORY = 2
 
@@ -307,14 +251,13 @@ def redundant(config, history, row):
 
     row = {'frame', 'target': the decide trace (kind, selection, target, x/y, command, template), 'encoded'};
     history = the last sent orders as such rows, oldest first. A model trained with cleaning never learned
-    these orders, so live play does not send them either (no chain merge, queue cancel or disarm rewrite)."""
+    these orders, so live play does not send them either (no queue cancel or disarm rewrite)."""
     kind = row['target'].get('kind')
     if kind in (None, 'wait') or not row['target'].get('selection'):
         return None
-    chunk = _Chunk(config, [*history, row], Counter(), live=True)
+    chunk = _Chunk(config, [*history, row], Counter())
     i = len(history)
-    rule = {'move': chunk.movement, 'attack_move': chunk.movement, 'attack': chunk.same_target,
-            'rally': chunk.rally}.get(kind)
+    rule = {'attack': chunk.same_target, 'rally': chunk.rally}.get(kind)
     if rule is not None:
         rule(i)
     elif kind not in NOT_DUPLICATES:

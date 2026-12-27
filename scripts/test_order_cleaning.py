@@ -40,7 +40,7 @@ def row(frame, kind, selection, *, units, x=None, y=None, **target):
             extra[i, 3:5] = np.asarray(rally)/SPAN
     goal = {'kind': kind, 'selection': list(selection), **target}
     if x is not None:
-        order_cleaning._set_click(CONFIG, goal, pixel(x), pixel(y))
+        goal.update(x=pixel(x), y=pixel(y))
     legal = {'verb': np.ones(len(KINDS), dtype=bool), 'cell': np.ones(256, dtype=bool), 'offset': np.ones(256, dtype=bool),
              'teacher': goal}
     encoded = {'numeric': numeric, 'task_numeric': task, 'task_relations': relations, 'task_relation_valid': valid,
@@ -59,48 +59,15 @@ def clean(rows):
 
 
 class MovementTests(unittest.TestCase):
-    def test_a_click_near_where_the_units_go_is_dropped_however_late(self):
+    def test_repeat_moves_stay(self):
         first = row(0, 'move', [0], units=[tank((100, 100))], x=1000, y=1000)
-        # 20 s later, still on the way to (1000, 1000): no time window.
-        again = row(1200, 'move', [0], units=[tank((500, 500), 'move', (1000, 1000))], x=1030, y=1010)
-        kept, counts = clean([first, again])
-        self.assertEqual(kept, [first])
-        self.assertEqual(counts['same_destination'], 1)
-
-    def test_a_new_direction_or_a_first_order_is_kept(self):
-        idle = row(0, 'move', [0], units=[tank((100, 100))], x=1000, y=1000)
-        turn = row(60, 'move', [0], units=[tank((200, 200), 'move', (1000, 1000))], x=200, y=1500)
-        attack_move = row(90, 'move', [0], units=[tank((200, 200), 'attack_move', (1000, 1000))], x=1000, y=1000)
-        kept, counts = clean([idle, turn, attack_move])
-        self.assertEqual(len(kept), 3)  # attack-move to the point is a different task than a move there
+        going = [tank((500, 500), 'move', (1000, 1000))]
+        same, near, further = (row(f, 'move', [0], units=going, x=x, y=x) for f, x in ((5, 1000), (30, 1030), (60, 1400)))
+        kept, counts = clean([first, same, near, further])
+        self.assertEqual(kept, [first, same, near, further])
+        self.assertEqual(first['target']['x'], pixel(1000))  # not moved to the later click
         self.assertFalse(counts)
-
-    def test_a_chain_moves_the_first_click_to_the_far_point(self):
-        first = row(0, 'move', [0, 1], units=[tank((100, 100)), tank((120, 100))], x=600, y=600)
-        further = row(60, 'move', [0, 1], units=[tank((200, 200), 'move', (590, 600)), tank((220, 200), 'move', (610, 600))],
-                      x=1400, y=1420)
-        kept, counts = clean([first, further])
-        self.assertEqual(kept, [first])
-        self.assertEqual(counts['chain'], 1)
-        self.assertEqual((first['target']['x'], first['target']['y']), (pixel(1400), pixel(1420)))
-        self.assertIs(first['encoded']['_training_legality']['teacher'], first['target'])
-        fine = CONFIG['position_bins']//CONFIG['map_side']
-        t = first['target']
-        self.assertEqual(((t['cell'] % 16)*fine+t['offset'] % fine, (t['cell']//16)*fine+t['offset']//fine), (t['x'], t['y']))
-
-    def test_a_chain_without_its_first_order_in_the_chunk_is_kept(self):
-        further = row(60, 'move', [0], units=[tank((200, 200), 'move', (600, 600))], x=1400, y=1400)
-        kept, _ = clean([further])
-        self.assertEqual(kept, [further])
-
-    def test_an_illegal_far_point_keeps_both(self):
-        first = row(0, 'move', [0], units=[tank((100, 100))], x=600, y=600)
-        first['encoded']['_training_legality']['cell'][:] = False
-        first['encoded']['_training_legality']['cell'][first['target']['cell']] = True
-        further = row(60, 'move', [0], units=[tank((200, 200), 'move', (600, 600))], x=1400, y=1400)
-        kept, _ = clean([first, further])
-        self.assertEqual(len(kept), 2)
-        self.assertEqual(first['target']['x'], pixel(600))
+        self.assertIsNone(order_cleaning.redundant(CONFIG, [first], same))
 
 
 class OtherRuleTests(unittest.TestCase):
@@ -195,12 +162,9 @@ class OtherRuleTests(unittest.TestCase):
             self.assertEqual((len(kept), sum(counts.values())), (2, 0))
             self.assertIsNone(order_cleaning.redundant(CONFIG, [bought], after))
 
-    def test_live_guard_blocks_what_training_dropped_but_sends_a_chain(self):
-        going = [tank((200, 200), 'move', (600, 600))]
-        recheck = row(60, 'move', [0], units=going, x=610, y=600)
-        further = row(60, 'move', [0], units=going, x=1400, y=1400)
-        self.assertEqual(order_cleaning.redundant(CONFIG, [], recheck), 'same_destination')
-        self.assertIsNone(order_cleaning.redundant(CONFIG, [], further))
+    def test_live_guard_blocks_what_training_dropped(self):
+        attacking = [tank((0, 0), 'attack', attacking=1), tank((500, 500))]
+        self.assertEqual(order_cleaning.redundant(CONFIG, [], row(0, 'attack', [0], units=attacking, target=1)), 'same_target')
         stop = row(0, 'stop', [0], units=[tank((100, 100))])
         self.assertEqual(order_cleaning.redundant(CONFIG, [stop], row(10, 'stop', [0], units=[tank((100, 100))])), 'duplicate')
         self.assertIsNone(order_cleaning.redundant(CONFIG, [], {'frame': 0, 'target': {'kind': 'wait'}, 'encoded': {}}))
