@@ -191,7 +191,11 @@ def main():
     parser.add_argument('--b-code', metavar='DIR', help="B plays on this older checkout's scripts folder (foreign_player.py)")
     parser.add_argument('--output', required=True)
     parser.add_argument('--seeds', type=int, default=5, help='Seeds per map; each seed is played from both sides')
-    parser.add_argument('--parallel', type=int, default=4)
+    parser.add_argument('--parallel', type=int, default=4,
+                        help='Games at once to start with. OUTPUT/parallel.txt holds the live count, reread every few '
+                             'seconds (play_vs_hard_ai.py parallel FILE N): lowering it lets running games finish')
+    parser.add_argument('--observation-format', choices=('json', 'binary', 'both'), default='json',
+                        help="The engine's observations (evaluate_events): binary costs far less CPU; both checks them equal")
     parser.add_argument('--maps', nargs='+', choices=sorted(MAPS),
                         help='Maps to play (default: the two Tournament Desert evaluation maps; with --random-armies all)')
     parser.add_argument('--random-armies', type=int, metavar='N', help='Instead of --seeds and the factions: N random '
@@ -287,15 +291,25 @@ def main():
         shutil.copytree(runner.ENGINE.parent, runtime, copy_function=cycle.clone_file, ignore=ignore)
     engine = runtime/engine_path.name
     assert cycle.digest(engine) == meta['engine_sha256']
-    profiles = []
-    for slot in range(args.parallel):
-        profile = output/f'profile-{slot}'
-        if not (profile/'Maps').is_dir():
-            isolation_profile(ROOT/'replay-runtime/gameplay-profile', profile, maps=list(args.maps))
-        for name, sha in ((n, MAPS[n]) for n in args.maps):
-            assert cycle.digest(profile/'Maps'/name/(name+'.map')) == sha
-        preflight(engine, profile, output/'logs'/f'preflight-{slot}.log', 120)
-        profiles.append(profile)
+    profiles = {}
+
+    def profile_for(slot):
+        """Slot's private profile, made when the slot first plays (the game count can rise while running)."""
+        if slot not in profiles:
+            profile = output/f'profile-{slot}'
+            if not (profile/'Maps').is_dir():
+                isolation_profile(ROOT/'replay-runtime/gameplay-profile', profile, maps=list(args.maps))
+            for name, sha in ((n, MAPS[n]) for n in args.maps):
+                assert cycle.digest(profile/'Maps'/name/(name+'.map')) == sha
+            preflight(engine, profile, output/'logs'/f'preflight-{slot}.log', 120)
+            profiles[slot] = profile
+        return profiles[slot]
+
+    from play_vs_hard_ai import read_parallel, set_parallel
+    parallel_file = output/'parallel.txt'
+    set_parallel(parallel_file, args.parallel)
+    wanted = args.parallel
+    profile_for(0)  # A broken engine or profile stops the run here, before the servers load.
 
     results_path = output/'results.json'
     results = {r['game']['name']: r for r in (cycle.load(results_path) or [])}
@@ -321,15 +335,17 @@ def main():
             available = tree().get('available_ram_bytes', 0)
             if available < STOP_RAM:
                 raise SystemExit('Under 1 GiB of RAM available; stopped. Rerun to continue.')
-            for slot in range(args.parallel):
-                if slot in running or not todo or tree().get('available_ram_bytes', 0) < START_RAM:
+            wanted = read_parallel(parallel_file, wanted)
+            for slot in range(wanted):
+                # A count, not slot numbers: after lowering it, games in higher slots finish before new ones start.
+                if slot in running or not todo or len(running) >= wanted or tree().get('available_ram_bytes', 0) < START_RAM:
                     continue
                 game = todo.pop(0)
                 folder = output/'games'/game['name']
                 if folder.exists():
                     shutil.rmtree(folder)  # an unfinished earlier attempt
                 folder.parent.mkdir(exist_ok=True)
-                profile = profiles[slot]
+                profile = profile_for(slot)
                 # A game killed mid-recording (abort, crash) leaves its Last Replay behind, and
                 # evaluate_events --record-replay then finds more than one (13 Nov): clear them first.
                 for stale in (profile/'Replays').glob('00000000*.rep'):
@@ -343,7 +359,7 @@ def main():
                            '--exe', str(engine), '--map', str(map_path), '--opponent-kind', 'policy',
                            '--learning-side', str(game['side']), '--seed', str(game['seed']),
                            '--max-frames', frames, '--ticks', '6', '--output', str(folder),
-                           '--rating-view', args.rating_view,
+                           '--rating-view', args.rating_view, '--observation-format', args.observation_format,
                            '--faction', game.get('a_faction', args.a_faction),
                            '--opponent-policy-faction', game.get('b_faction', args.b_faction)]
                 if args.b_code:
