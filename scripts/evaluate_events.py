@@ -21,10 +21,11 @@ def rating_view(own, other, view):
     return (own, other) if view == 'true' else (own, own)
 
 
-def configure_timing(actor, apm, look_ms):
-    """The policy's APM input and look interval."""
+def configure_timing(actor, apm, look_ms, longest_look_ms=None):
+    """The policy's APM input and look intervals."""
     actor.configure_apm(PLAY_APM if apm is None else apm)
-    actor.configure_look(look_ms)
+    # An older version's player (--opponent-code) takes the plain interval only.
+    actor.configure_look(look_ms, **({} if longest_look_ms is None else {'longest': longest_look_ms}))
 
 
 def evaluate(args, *, profile_source=None, write_trajectory=True):
@@ -81,7 +82,7 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
         policy.constant_pace, policy.pace_bias = args.constant_pace, args.pace_bias
         actors = [actor_class(policy)(policy, args.seed, deterministic=args.deterministic)]
         actors[0].configure_ratings(*rating_view(args.rating, args.opponent_rating, args.rating_view))
-        configure_timing(actors[0], args.apm, args.look_ms)
+        configure_timing(actors[0], args.apm, args.look_ms, args.longest_look_ms)
         foreign = None
         if args.opponent_kind == 'policy':
             if getattr(args, 'opponent_code', None):
@@ -98,7 +99,9 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                 other.constant_pace, other.pace_bias = args.opponent_constant_pace, args.opponent_pace_bias
                 actors.append(actor_class(other)(other, args.seed+1, deterministic=args.deterministic))
             actors[1].configure_ratings(*rating_view(args.opponent_rating, args.rating, args.rating_view))
-            configure_timing(actors[1], args.opponent_apm, args.look_ms)
+            configure_timing(actors[1], args.opponent_apm,
+                             args.look_ms if args.opponent_look_ms is None else args.opponent_look_ms,
+                             args.opponent_longest_look_ms)
             if args.learning_side == 1:
                 actors.reverse()
         policy_factions = None
@@ -187,6 +190,9 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                    ratings=dict(checkpoint=args.rating, opponent=args.opponent_rating, view=args.rating_view,
                                 checkpoint_input=args.rating_input, opponent_input=args.opponent_rating_input),
                    apm=dict(checkpoint=args.apm, opponent=args.opponent_apm), look_ms=args.look_ms,
+                   **({} if (args.opponent_look_ms, args.longest_look_ms, args.opponent_longest_look_ms) == (None,)*3 else
+                      {'looks': dict(opponent=args.opponent_look_ms, longest=args.longest_look_ms,
+                                     opponent_longest=args.opponent_longest_look_ms)}),
                    constant_pace=dict(checkpoint=args.constant_pace, opponent=args.opponent_constant_pace),
                    pace_bias=dict(checkpoint=args.pace_bias, opponent=args.opponent_pace_bias))
     _write_json(output/'summary.json', summary)
@@ -249,6 +255,10 @@ def make_parser():
                         'multiplying the --checkpoint side\'s order rate by exp(bias) in every state (APM input unchanged)')
     parser.add_argument('--opponent-pace-bias', type=float, default=0., help='The same for the --opponent side')
     parser.add_argument('--look-ms', type=float, default=1000*LOOK_TICKS/60, help='Game time between looks of both sides')
+    parser.add_argument('--opponent-look-ms', type=float, help='Another look interval for the --opponent side')
+    parser.add_argument('--longest-look-ms', type=float, help='The --checkpoint side keeps its look interval after an '
+                        'order only and doubles it with every look that waits, up to this')
+    parser.add_argument('--opponent-longest-look-ms', type=float, help='The same for the --opponent side')
     parser.add_argument('--rating-input', action='store_true',
                         help='The --checkpoint model was trained with the rating input (GENERALS_RATING_INPUT=1)')
     parser.add_argument('--opponent-rating-input', action='store_true',

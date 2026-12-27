@@ -205,7 +205,7 @@ class EventActor:
         # games (rated flag off) since 7 Nov 2026; models from before saw only
         # rated matches, so pass None only to a model trained with them.
         self.ratings = rating_inputs(PLAY_RATING, PLAY_RATING)
-        self.look_ticks = LOOK_TICKS
+        self.look_ticks = self.longest_look_ticks = LOOK_TICKS
         self.apm = apm_inputs(PLAY_APM)
         log = os.environ.get(DECISION_LOG_ENV)
         self.decision_log = open(log, 'a', encoding='utf-8', buffering=1) if log else None
@@ -221,6 +221,7 @@ class EventActor:
         # The last look's frame and the next look's.
         self.last_look = None
         self.next_decision_frame = 0
+        self.waits = 0  # looks without an order since the last one
         self.home_position = None
         self.rate = 60
         self.enemy_identity = (0, 0)
@@ -251,12 +252,17 @@ class EventActor:
         """The pace to play at, as the model's APM input (commands per minute); None is unknown."""
         self.apm = apm_inputs(apm)
 
-    def configure_look(self, milliseconds=1000*LOOK_TICKS/60):
-        """Game time between looks: reaction time and compute. 100-200 ms by design."""
+    def configure_look(self, milliseconds=1000*LOOK_TICKS/60, longest=None):
+        """Game time between looks: reaction time and compute. 100-200 ms by design.
+
+        longest (user, 27 Dec 2026): that interval holds after an order only and doubles with every look that waits,
+        up to this many ms: 200, 400, 800, 1000. Half of human orders come under 450 ms after the last one, so the
+        looks go where orders do; an order starts again at the short interval."""
         ticks = round(milliseconds*60/1000)
-        if not 1 <= ticks <= 60:
-            raise ValueError('The look interval must be in 17..1000 ms')
-        self.look_ticks = ticks
+        most = ticks if longest is None else round(longest*60/1000)
+        if not 1 <= ticks <= most <= 60:
+            raise ValueError('The look interval must be in 17..1000 ms, the longest one no shorter')
+        self.look_ticks, self.longest_look_ticks = ticks, most
 
     @property
     def next_deadline_native(self):
@@ -288,7 +294,9 @@ class EventActor:
         if self.dozer_disarm:
             actions = [order_cleaning.dozer_disarm(self.policy.config, encoded, action) for action in actions]
         self.last_look = frame
-        self.next_decision_frame = frame + (max(self.look_ticks, MIN_ORDER_TICKS) if actions else self.look_ticks)
+        self.waits = 0 if actions else self.waits+1
+        self.next_decision_frame = frame + (max(self.look_ticks, MIN_ORDER_TICKS) if actions else
+                                            min(self.look_ticks << min(self.waits, 6), self.longest_look_ticks))
         if actions or self.rng.random() < expected:
             self.memory = memory
             self.counters['memory_commits'] += 1

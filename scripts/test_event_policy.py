@@ -219,6 +219,22 @@ class EventTests(unittest.TestCase):
                         actor.act(self.obs, self.terrain, gap)
                         self.assertEqual(decide.call_count, 2)
 
+    def test_looks_back_off_while_waiting_and_start_again_at_an_order(self):
+        actor = EventActor(self.policy)
+        actor.configure_look(200, longest=1000)
+        values = None, Tensor(0), Tensor(0), Tensor(0)
+        order, wait = ([{'kind': 'stop', 'units': [10]}], {'kind': 'stop'}, *values), ([], {'kind': 'wait'}, *values)
+        with patch.object(self.policy, 'decide', side_effect=[order, order, wait, wait, wait, wait, order, wait]):
+            gaps = []
+            for _ in range(8):
+                frame = actor.next_decision_frame
+                actor.act(self.obs, self.terrain, frame)
+                gaps.append(actor.next_decision_frame-frame)
+        self.assertEqual(gaps, [12, 12, 24, 48, 60, 60, 12, 24])
+        for bad in (dict(longest=100), dict(longest=1100)):
+            with self.assertRaises(ValueError):
+                actor.configure_look(200, **bad)
+
     def test_event_queues_are_uncapped_and_follow_engine_availability(self):
         producer = self.obs['own_entities'][1]
         producer['production_queue'] = [{'unit_type': 'ChinaVehicleDozer', 'progress': 0,

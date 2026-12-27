@@ -217,6 +217,10 @@ def main():
                         'APM input unchanged (evaluate_events --pace-bias)')
     parser.add_argument('--b-pace-bias', type=float, default=0., help='The same for B')
     parser.add_argument('--look-ms', type=float, help='Game time between looks of both sides (evaluate_events --look-ms)')
+    parser.add_argument('--b-look-ms', type=float, help='Another look interval for B')
+    for side in 'ab':
+        parser.add_argument(f'--{side}-longest-look-ms', type=float,
+                            help='This side doubles its look interval with every wait, up to this (--longest-look-ms)')
     parser.add_argument('--a-rating-input', action='store_true',
                         help='A was trained with the rating input (its run directory holds RATING_INPUT)')
     parser.add_argument('--b-rating-input', action='store_true', help='B was trained with the rating input')
@@ -274,12 +278,14 @@ def main():
                              **({'b_input': True} if args.b_rating_input else {})),
                 **({'apm': dict(a=args.a_apm, b=args.b_apm)} if (args.a_apm, args.b_apm) != (None, None) else {}),
                 **({'look_ms': args.look_ms} if args.look_ms is not None else {}),
+                **({'looks': dict(b=args.b_look_ms, a_longest=args.a_longest_look_ms, b_longest=args.b_longest_look_ms)}
+                   if (args.b_look_ms, args.a_longest_look_ms, args.b_longest_look_ms) != (None,)*3 else {}),
                 **({'constant_pace': dict(a=args.a_constant_pace, b=args.b_constant_pace)}
                    if args.a_constant_pace or args.b_constant_pace else {}),
                 **({'pace_bias': dict(a=args.a_pace_bias, b=args.b_pace_bias)}
                    if args.a_pace_bias or args.b_pace_bias else {}))
     previous = cycle.load(output/'meta.json')
-    if previous and (any(previous.get(k) != meta.get(k) for k in ('a_sha256', 'b_sha256', 'b_code', 'engine_sha256', 'minutes', 'maps', 'random_armies_seed', 'apm', 'look_ms', 'constant_pace', 'pace_bias'))
+    if previous and (any(previous.get(k) != meta.get(k) for k in ('a_sha256', 'b_sha256', 'b_code', 'engine_sha256', 'minutes', 'maps', 'random_armies_seed', 'apm', 'look_ms', 'looks', 'constant_pace', 'pace_bias'))
                      or previous.get('ratings', dict(a=None, b=None, view='true')) != meta['ratings']):
         raise SystemExit('Output directory holds a different matchup; use a new --output')
     cycle.save(output/'meta.json', meta)
@@ -374,6 +380,10 @@ def main():
                     command += ['--opponent-apm', str(args.b_apm)]
                 if args.look_ms is not None:
                     command += ['--look-ms', str(args.look_ms)]
+                for flag, value in (('--opponent-look-ms', args.b_look_ms), ('--longest-look-ms', args.a_longest_look_ms),
+                                    ('--opponent-longest-look-ms', args.b_longest_look_ms)):
+                    if value is not None:
+                        command += [flag, str(value)]
                 if args.a_constant_pace:
                     command += ['--constant-pace']
                 if args.b_constant_pace:
