@@ -172,9 +172,11 @@ class GeneralsEnv:
         self.done = result['terminated'] or result['truncated']
         return result
 
-    def step(self, actions=None, *, ticks=6, placement=None, end_episode=False):
+    def step(self, actions=None, *, ticks=6, placement=None, end_episode=False, spawn=None, reveal=None):
         """Advance; placement carries the policy's construction execution settings. end_episode: the episode ends
-        as a truncation at this step's last tick (a stop rule; replay and live exports finish as at the limit)."""
+        as a truncation at this step's last tick (a stop rule; replay and live exports finish as at the limit).
+        spawn, reveal (a test map, no replay): units that appear at once, and players who see everything (SelfPlay.cpp
+        spawnUnits); the state's 'spawned' holds the new ids."""
         if self.done:
             raise EnvironmentError('Episode finished; reset first')
         if not isinstance(ticks, int) or not 1 <= ticks <= 600:
@@ -183,7 +185,8 @@ class GeneralsEnv:
         if not set(actions).issubset(map(str, self.controlled_players)):
             raise ValueError('Unknown controlled player')
         result = self._request('step', actions=actions, ticks=ticks, **(placement or {}),
-                               **({'end_episode': True} if end_episode else {}))
+                               **({'end_episode': True} if end_episode else {}),
+                               **({'spawn': spawn} if spawn else {}), **({'reveal': reveal} if reveal else {}))
         self._decode(result)
         self.done = result['terminated'] or result['truncated']
         return result

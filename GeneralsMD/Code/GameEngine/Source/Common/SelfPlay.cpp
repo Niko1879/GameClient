@@ -20,6 +20,8 @@
 #include "GameClient/InGameUI.h"
 #include "GameLogic/GameLogic.h"
 #include "GameLogic/Object.h"
+#include "GameLogic/Module/ContainModule.h"
+#include "GameLogic/PartitionManager.h"
 #include "GameLogic/TerrainLogic.h"
 #include "GameLogic/Module/ProductionUpdate.h"
 #include "GameNetwork/GameInfo.h"
@@ -55,7 +57,7 @@ int requestID = 0;
 int playerIndices[2] = {-1, -1};
 bool botSlots[2] = {false, false};
 Json episodeSetup;
-Json pendingReset, lastFeedback = Json::array();
+Json pendingReset, lastFeedback = Json::array(), spawned;
 std::vector<GameMessage *> pendingCRCs;
 // Per episode (reset's observation_format): "json" (TrainingObservationJSON), "binary" (TrainingObservationBinary's
 // GOBS1 stream, its bytes raw right after the state's line, "observation_stream_size" of them; headless only, as
@@ -402,6 +404,8 @@ Json state()
         pendingStream = std::move(stream);
         response["observation_stream_players"] = std::move(streamPlayers);
     }
+    if (!spawned.is_null()) response["spawned"] = std::move(spawned);
+    spawned = nullptr;
     response["controlled_players"] = Json::array();
     if (headed) response["action_frame"] = actionFrame;
     for (int slot = 0; slot < 2; ++slot)
@@ -417,8 +421,44 @@ Json state()
     }
     return response;
 }
+Object *spawnUnit(Player *owner, const std::string &name, const Coord3D &position, float angle)
+{
+    const ThingTemplate *what = TheThingFactory->findTemplate(name.c_str(), FALSE);
+    require(what, "Unknown template to spawn");
+    Object *o = TheThingFactory->newObject(what, owner->getDefaultTeam());
+    require(o, "Could not spawn the unit");
+    o->setPosition(&position);
+    o->setOrientation(angle);
+    return o;
+}
+// A step's `spawn` (user, 27 Dec 2026: a micro test map): [{player, template, position, angle, riders: [template]}]
+// appear at once, riders inside; the next state's `spawned` lists each unit's id. Headless test games only: a replay
+// would not have them. `reveal`: players who see the whole map from now on.
+void spawnUnits(const Json &request)
+{
+    if (!request.contains("spawn") && !request.contains("reveal")) return;
+    require(!headed && !recording, "Units spawn in headless games without a replay only");
+    for (const Json &player : request.value("reveal", Json::array()))
+        ThePartitionManager->revealMapForPlayerPermanently(ThePlayerList->getNthPlayer(player.get<int>())->getPlayerIndex());
+    spawned = Json::array();
+    for (const Json &unit : request.value("spawn", Json::array())) {
+        const int index = unit.at("player").get<int>();
+        require(index == playerIndices[0] || index == playerIndices[1], "Unknown player to spawn for");
+        Player *owner = ThePlayerList->getNthPlayer(index);
+        const Coord3D position = location(unit.at("position"));
+        const float angle = unit.value("angle", 0.0f);
+        Object *o = spawnUnit(owner, unit.at("template").get<std::string>(), position, angle);
+        for (const Json &name : unit.value("riders", Json::array())) {
+            Object *rider = spawnUnit(owner, name.get<std::string>(), position, angle);
+            require(o->getContain() && o->getContain()->isValidContainerFor(rider, TRUE), "The unit cannot carry this rider");
+            o->getContain()->addToContain(rider);
+        }
+        spawned.push_back(static_cast<unsigned>(o->getID()));
+    }
+}
 void step(const Json &request)
 {
+    spawnUnits(request);
     const unsigned ticks = request.at("ticks").get<unsigned>();
     require(ticks > 0 && ticks <= 600, "Step ticks must be 1..600");
     // The client ends the episode early (a curriculum's stop rule): the frame limit moves to this step's end, so the
