@@ -158,6 +158,8 @@ def placement_config(config, mode):
 LOOK_TICKS = 12
 # At most ten orders a second, whatever the look interval.
 MIN_ORDER_TICKS = 6
+# Action delay's shortest wait after an order (user, 27 Dec 2026): 0.25 s.
+MIN_DELAY_TICKS = 15
 # A file each actor appends one line per look to (play_headed --decisions); unset: no log.
 DECISION_LOG_ENV = 'GENERALS_DECISION_LOG'
 # Opt-in (order_cleaning.dozer_disarm): a dozers-only move is sent as Disarm Mines at the same point.
@@ -270,13 +272,13 @@ class EventActor:
     def configure_delay(self, longest):
         """Action delay (user, 27 Dec 2026) instead of looks that act or wait: at an order the time to the next one is
         drawn from the pace head (exponential, what it was trained on, at that same state), the actor sleeps until
-        then, looks and orders. A draw past `longest` ms (100..6000) sleeps that long, looks without ordering and draws
+        then, looks and orders. A draw past `longest` ms (250..6000) sleeps that long, looks without ordering and draws
         again from that state: an exponential has no memory, so the order rate stays the pace's. None: off.
 
         The delay is not in the log-probabilities: RL has to add it before it collects this way."""
         ticks = None if longest is None else round(longest*60/1000)
-        if ticks is not None and not MIN_ORDER_TICKS <= ticks <= 360:
-            raise ValueError('The longest action delay must be in 100..6000 ms')
+        if ticks is not None and not MIN_DELAY_TICKS <= ticks <= 360:
+            raise ValueError('The longest action delay must be in 250..6000 ms')
         self.delay_cap = ticks
 
     def _delay(self, encoded, trace):
@@ -285,7 +287,7 @@ class EventActor:
             raise ValueError('Action delay needs a live policy with a pace head')
         ticks = self.rng.exponential(60/(order_rate(encoded)*math.exp(trace['pace'])))
         self.order_due = ticks <= self.delay_cap
-        return max(MIN_ORDER_TICKS, round(ticks)) if self.order_due else self.delay_cap
+        return max(MIN_DELAY_TICKS, round(ticks)) if self.order_due else self.delay_cap
 
     @property
     def next_deadline_native(self):

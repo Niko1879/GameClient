@@ -254,11 +254,11 @@ class EventTests(unittest.TestCase):
                         self.assertEqual(actor.act(self.obs, self.terrain, frame+5), [])  # asleep
                         gaps.append(actor.next_decision_frame-frame)
                         frame = actor.next_decision_frame
-                self.assertGreaterEqual(min(gaps), 6)
+                self.assertEqual(min(gaps), 15)
                 self.assertEqual(max(gaps), cap*60//1000)
-                # Orders a second: 60 APM x exp(pace) (a hair less: never two within 100 ms), whatever the cap.
+                # Orders a second: 60 APM x exp(pace) (a hair less: never two within 250 ms), whatever the cap.
                 self.assertAlmostEqual(len(orders)/(frame/60)/np.exp(pace), 1, delta=.06)
-        for bad in (50, 6100):
+        for bad in (200, 6100):
             with self.assertRaises(ValueError):
                 actor.configure_delay(bad)
 
