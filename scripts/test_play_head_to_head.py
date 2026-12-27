@@ -3,7 +3,7 @@ from collections import Counter
 import unittest
 
 from generals_identity import PLAYER_FACTIONS
-from play_head_to_head import MAPS, random_army_games, random_army_summary
+from play_head_to_head import MAPS, game_apm, random_army_games, random_army_summary
 
 
 class RandomArmyTests(unittest.TestCase):
@@ -28,6 +28,11 @@ class RandomArmyTests(unittest.TestCase):
         self.assertEqual(set(Counter(g['a_faction'] for g in games).values()), {8})
         for first, second in zip(games[::2], games[1::2]):  # The same matchup from the other player slot.
             self.assertEqual({k for k in first if first[k] != second[k]}, {'name', 'side'})
+
+    def test_each_army_plays_at_its_factions_pace_unless_one_is_given(self):
+        self.assertEqual([game_apm(f, None, True) for f in ('FactionAmericaLaserGeneral', 'FactionGLA', 'FactionChina')],
+                         [75, 69, 63])
+        self.assertEqual((game_apm('FactionGLA', 50, True), game_apm('FactionGLA', None, False)), (50, None))
 
     def test_summary_counts_matchups_and_armies(self):
         games = random_army_games(3, PLAYER_FACTIONS, MAPS)

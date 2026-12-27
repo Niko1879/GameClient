@@ -105,6 +105,17 @@ def random_army_games(matchups, armies, maps, seed=0, base=None):
     return out
 
 
+# The APM input for each faction's armies: the mean of its confirmed 2000+ players over every order (27 Dec 2026), well
+# inside what the model met in training. One number for all (50) had USA play at two thirds of its players' pace.
+FACTION_APM = {'USA': 75, 'GLA': 69, 'China': 63}
+
+
+def game_apm(faction, given, by_faction):
+    """A side's APM input: the one given, else its faction's with --faction-apm, else None (the play default)."""
+    from generals_identity import PLAYER_FACTIONS
+    return FACTION_APM[PLAYER_FACTIONS[faction][0]] if given is None and by_faction else given
+
+
 def random_army_summary(results):
     """Finished matchups by result (both games to one model, or shared), and each army's [wins, games] per model."""
     pairs, armies = {}, {}
@@ -220,6 +231,8 @@ def main():
                         help="Opponent rating each side conditions on: the other's (true) or its own (mirror)")
     parser.add_argument('--a-apm', type=float, help='Pace of A (evaluate_events --apm)')
     parser.add_argument('--b-apm', type=float, help='Pace of B')
+    parser.add_argument('--faction-apm', action='store_true', help='A side without its own --a-apm or --b-apm plays at '
+                        'its army\'s: '+', '.join(f'{k} {v}' for k, v in FACTION_APM.items()))
     parser.add_argument('--a-constant-pace', action='store_true', help='A acts at its APM rate, never no-op (evaluate_events --constant-pace)')
     parser.add_argument('--b-constant-pace', action='store_true', help='The same for B')
     parser.add_argument('--a-pace-bias', type=float, default=0., help='Paced A: order rate x exp(bias) in every state, '
@@ -289,6 +302,7 @@ def main():
                              **({'a_input': True} if args.a_rating_input else {}),
                              **({'b_input': True} if args.b_rating_input else {})),
                 **({'apm': dict(a=args.a_apm, b=args.b_apm)} if (args.a_apm, args.b_apm) != (None, None) else {}),
+                **({'faction_apm': FACTION_APM} if args.faction_apm else {}),
                 **({'look_ms': args.look_ms} if args.look_ms is not None else {}),
                 **({'looks': dict(b=args.b_look_ms, a_longest=args.a_longest_look_ms, b_longest=args.b_longest_look_ms)}
                    if (args.b_look_ms, args.a_longest_look_ms, args.b_longest_look_ms) != (None,)*3 else {}),
@@ -297,7 +311,7 @@ def main():
                 **({'pace_bias': dict(a=args.a_pace_bias, b=args.b_pace_bias)}
                    if args.a_pace_bias or args.b_pace_bias else {}))
     previous = cycle.load(output/'meta.json')
-    if previous and (any(previous.get(k) != meta.get(k) for k in ('a_sha256', 'b_sha256', 'b_code', 'engine_sha256', 'minutes', 'maps', 'random_armies_seed', 'a_base_faction', 'apm', 'look_ms', 'looks', 'constant_pace', 'pace_bias'))
+    if previous and (any(previous.get(k) != meta.get(k) for k in ('a_sha256', 'b_sha256', 'b_code', 'engine_sha256', 'minutes', 'maps', 'random_armies_seed', 'a_base_faction', 'apm', 'faction_apm', 'look_ms', 'looks', 'constant_pace', 'pace_bias'))
                      or previous.get('ratings', dict(a=None, b=None, view='true')) != meta['ratings']):
         raise SystemExit('Output directory holds a different matchup; use a new --output')
     cycle.save(output/'meta.json', meta)
@@ -386,10 +400,11 @@ def main():
                     command += ['--rating', str(args.a_rating)]
                 if args.b_rating is not None:
                     command += ['--opponent-rating', str(args.b_rating)]
-                if args.a_apm is not None:
-                    command += ['--apm', str(args.a_apm)]
-                if args.b_apm is not None:
-                    command += ['--opponent-apm', str(args.b_apm)]
+                for flag, side in (('--apm', 'a'), ('--opponent-apm', 'b')):
+                    apm = game_apm(game.get(side+'_faction', getattr(args, side+'_faction')), getattr(args, side+'_apm'),
+                                   args.faction_apm)
+                    if apm is not None:
+                        command += [flag, str(apm)]
                 if args.look_ms is not None:
                     command += ['--look-ms', str(args.look_ms)]
                 for flag, value in (('--opponent-look-ms', args.b_look_ms), ('--longest-look-ms', args.a_longest_look_ms),
