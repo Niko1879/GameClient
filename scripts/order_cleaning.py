@@ -1,12 +1,11 @@
-"""Repeat-order cleaning at load (user, 30 Nov 2026): orders that do not change what the units are doing.
+"""Order cleaning at load (user, 30 Nov 2026): building orders that say nothing about how to play.
 
 Each rule is decided from the state before the order (the row's own observation), so no time window is needed where the
 game state already says what the units are doing.
 
-Repeat MOVES stay (user, 28 Dec 2026; v2 dropped or merged about half of all moves): players keep a Humvee reversing with
-one close click behind it after another, two thirds of the dropped moves were near an enemy, and a policy trained
-without them started a reverse as often as players but never continued one.
-- same_target: an attack on the target every selected unit is already attacking.
+Repeats of unit orders stay (user, 28 Dec 2026): moves, attacks, stops and the rest. v2 dropped or merged about half of
+all moves, two thirds of those near an enemy; players keep a Humvee reversing with one close click behind it after
+another, and a policy trained without them started a reverse as often as players but never continued one.
 - rally_repeat: a rally point within RALLY_WORLD of the rally point every selected building already has.
 - unfinished_rally: a rally on a structure that never completes (cancelled, destroyed or still a scaffold when the
   game ends): the Barracks scaffold scouting trick, ~9 rallies per scaffold. Rallies on scaffolds that complete
@@ -18,8 +17,6 @@ without them started a reverse as often as players but never continued one.
 - queue_cancel: a cancel_production within QUEUE_CANCEL_TICKS of a train at the same building: both dropped.
 - disarm_as_move: Command_DisarmMinesAtPosition by dozers only becomes a move to the same point (the user: it is used
   for its pathing, never for mines; the engine fires one shot when no mine is near).
-- duplicate: any other kind except train/build/upgrade repeated with the same selection and target within
-  DUPLICATE_TICKS (stop, scatter, evacuate, guard ... spam).
 
 Config 'order_cleaning': true switches it on (model-only, so no feature key includes it). Lanes need every chunk's
 row count before decoding, so a manifest is annotated once (`python scripts/order_cleaning.py annotate MANIFEST`):
@@ -39,20 +36,16 @@ from pathlib import Path
 
 import numpy as np
 
-RULES = ('same_target', 'rally_repeat', 'unfinished_rally', 'cancelled_structure',
-         'queue_cancel', 'disarm_as_move', 'duplicate')
+RULES = 'rally_repeat', 'unfinished_rally', 'cancelled_structure', 'queue_cancel', 'disarm_as_move'
 RALLY_WORLD = 100.0
 QUEUE_CANCEL_TICKS = 5*60
 CANCEL_QUICK_TICKS = 2*30
 CANCEL_EARLY_TICKS = 2*60*30
 # A build click and the scaffold it placed: within this many click pixels.
 BUILD_MATCH_PIXELS = 3
-DUPLICATE_TICKS = 30
-DUPLICATE_PIXELS = 2
-# Selected units' positions (map fractions) that count as the same selection between two rows.
+# Building positions (map fractions) that count as the same building between two rows.
 SAME_POSITION = 0.01
-NOT_DUPLICATES = ('train', 'build', 'upgrade', 'move', 'attack_move', 'attack', 'rally', 'cancel_production')
-VERSION = 'order-cleaning-v3'
+VERSION = 'order-cleaning-v4'
 DISARM = 'Command_DisarmMinesAtPosition'
 
 _RALLY = 2  # extra columns: rally set, its x, y
@@ -93,17 +86,12 @@ class _Chunk:
 
     def run(self):
         for i, row in enumerate(self.rows):
-            kind = row['target']['kind']
-            if kind == 'wait' or not row['target'].get('selection') or self.dropped[i]:
+            if not row['target'].get('selection') or self.dropped[i]:
                 continue
-            if kind == 'ability':
-                self.disarm_as_move(i)
-                kind = row['target']['kind']
-            rule = {'attack': self.same_target, 'rally': self.rally, 'cancel_production': self.queue_cancel}.get(kind)
+            rule = {'ability': self.disarm_as_move, 'rally': self.rally,
+                    'cancel_production': self.queue_cancel}.get(row['target']['kind'])
             if rule is not None:
                 rule(i)
-            elif kind not in NOT_DUPLICATES:
-                self.duplicate(i)
         return [row for row, dropped in zip(self.rows, self.dropped) if not dropped]
 
     def disarm_as_move(self, i):
@@ -118,16 +106,6 @@ class _Chunk:
             del target['command']
             target['kind'] = 'move'
             self.counts['disarm_as_move'] += 1
-
-    def same_target(self, i):
-        target, encoded = self.rows[i]['target'], self.rows[i]['encoded']
-        if 'target' not in target:
-            return
-        selection = target['selection']
-        relations = np.asarray(encoded['task_relations'])[selection, 0]
-        valid = np.asarray(encoded['task_relation_valid'])[selection, 0]
-        if (valid & (relations == target['target'])).all():
-            self.drop(i, 'same_target')
 
     def rally(self, i):
         target, encoded = self.rows[i]['target'], self.rows[i]['encoded']
@@ -149,32 +127,8 @@ class _Chunk:
             self.drop(j, 'queue_cancel')
             self.drop(i, 'queue_cancel')
 
-    def _signature(self, i):
-        row = self.rows[i]
-        target, encoded = row['target'], row['encoded']
-        numeric = np.asarray(encoded['numeric'])
-        place = numeric[target['selection'], :2]
-        aim = numeric[target['target'], :2] if 'target' in target else None
-        return target['kind'], target.get('command'), target.get('template'), place, aim, target.get('x'), target.get('y')
-
-    def duplicate(self, i):
-        kind, command, template, place, aim, x, y = self._signature(i)
-        frame = self.rows[i]['frame']
-        j = self.previous(i, lambda j: True)
-        if j is None or frame-self.rows[j]['frame'] > DUPLICATE_TICKS or not self.rows[j]['target'].get('selection'):
-            return  # (the last: a science purchase, which has no units to compare)
-        k2, c2, t2, p2, a2, x2, y2 = self._signature(j)
-        if (k2, c2, t2) != (kind, command, template) or p2.shape != place.shape or np.abs(p2-place).max() > SAME_POSITION:
-            return
-        if (aim is None) != (a2 is None) or (aim is not None and np.abs(aim-a2).max() > SAME_POSITION):
-            return
-        if (x is None) != (x2 is None) or (x is not None and max(abs(x-x2), abs(y-y2)) > DUPLICATE_PIXELS):
-            return
-        self.drop(i, 'duplicate')
-
-
 def clean(rows, config, counts=None, drops=None):
-    """One chunk's rows (event_dataset.chunk_rows, after no-op thinning) without the repeat orders. counts (a Counter) gets one entry per dropped or rewritten order.
+    """One chunk's rows (event_dataset.chunk_rows, after no-op thinning) without the orders the rules drop. counts (a Counter) gets one entry per dropped or rewritten order.
     drops: {row index: rule}, this chunk's part of episode_drops (from the manifest)."""
     return _Chunk(config, rows, Counter() if counts is None else counts, drops=drops).run()
 
@@ -241,28 +195,16 @@ def episode_drops(config, chunks):
     return drops
 
 
-LIVE_RULES = ('same_target', 'rally_repeat', 'duplicate')
-# Sent orders a live guard keeps for the duplicate rule (it compares with the last one only).
-LIVE_HISTORY = 2
+def redundant(config, row):
+    """Live guard: the rule that would have dropped this order from training (rally_repeat), or None.
 
-
-def redundant(config, history, row):
-    """Live guard: the rule that would have dropped this order from training (one of LIVE_RULES), or None.
-
-    row = {'frame', 'target': the decide trace (kind, selection, target, x/y, command, template), 'encoded'};
-    history = the last sent orders as such rows, oldest first. A model trained with cleaning never learned
+    row = {'target': the decide trace (kind, selection, x/y), 'encoded'}. A model trained with cleaning never learned
     these orders, so live play does not send them either (no queue cancel or disarm rewrite)."""
-    kind = row['target'].get('kind')
-    if kind in (None, 'wait') or not row['target'].get('selection'):
+    if row['target'].get('kind') != 'rally' or not row['target'].get('selection'):
         return None
-    chunk = _Chunk(config, [*history, row], Counter())
-    i = len(history)
-    rule = {'attack': chunk.same_target, 'rally': chunk.rally}.get(kind)
-    if rule is not None:
-        rule(i)
-    elif kind not in NOT_DUPLICATES:
-        chunk.duplicate(i)
-    return next(iter(chunk.counts), None) if chunk.dropped[i] else None
+    chunk = _Chunk(config, [row], Counter())
+    chunk.rally(0)
+    return 'rally_repeat' if chunk.dropped[0] else None
 
 
 def dozer_disarm(config, encoded, action):

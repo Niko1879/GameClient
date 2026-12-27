@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import zipfile
 import zlib
 
@@ -176,11 +177,18 @@ class TrainingEntryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'annotated'):
             EventDataset(self.path).episodes('train')
         order_cleaning.annotate(self.path, 1)
+        document = json.loads(self.path.read_text())
+        # The test games have nothing to clean: let each chunk's first order be a cancelled build.
+        order_cleaning._start_annotating(self.path, {**document, 'entries': []}, False)
+        with patch.object(order_cleaning, 'episode_drops',
+                          side_effect=lambda config, chunks: [{0: 'cancelled_structure'} if rows else {} for rows in chunks]):
+            document['entries'] = [order_cleaning._annotate_entry(entry)[0] for entry in document['entries']]
+        self.path.write_text(json.dumps(document))
         dataset = EventDataset(self.path)
         self.assertEqual([entry['match_key'] for entry in dataset.entries], ['test:1', 'test:2'])
         for (episode,), rows in zip((entry['episodes'] for entry in dataset.entries), self.rows(dataset)):
             self.assertEqual(sum(episode['cleaned_rows']), len(rows))
-            self.assertLess(len(rows), sum(episode['rows']), 'repeated stop orders are dropped')
+            self.assertLess(len(rows), sum(episode['rows']))
 
     def test_annotation_waits_for_shards_that_are_still_arriving(self):
         self.document['config']['order_cleaning'] = True

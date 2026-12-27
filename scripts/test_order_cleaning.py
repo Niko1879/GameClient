@@ -59,27 +59,22 @@ def clean(rows):
 
 
 class MovementTests(unittest.TestCase):
-    def test_repeat_moves_stay(self):
+    def test_repeats_of_unit_orders_stay(self):
         first = row(0, 'move', [0], units=[tank((100, 100))], x=1000, y=1000)
         going = [tank((500, 500), 'move', (1000, 1000))]
-        same, near, further = (row(f, 'move', [0], units=going, x=x, y=x) for f, x in ((5, 1000), (30, 1030), (60, 1400)))
-        kept, counts = clean([first, same, near, further])
-        self.assertEqual(kept, [first, same, near, further])
+        moves = [row(f, 'move', [0], units=going, x=x, y=x) for f, x in ((5, 1000), (30, 1030), (60, 1400))]
+        attack = row(70, 'attack', [0], units=[tank((0, 0), 'attack', attacking=1), tank((500, 500))], target=1)
+        stops = [row(f, 'stop', [0], units=[tank((100, 100))]) for f in (80, 85)]
+        rows = [first, *moves, attack, *stops]
+        kept, counts = clean(rows)
+        self.assertEqual(kept, rows)
         self.assertEqual(first['target']['x'], pixel(1000))  # not moved to the later click
         self.assertFalse(counts)
-        self.assertIsNone(order_cleaning.redundant(CONFIG, [first], same))
+        for order in rows:
+            self.assertIsNone(order_cleaning.redundant(CONFIG, order))
 
 
 class OtherRuleTests(unittest.TestCase):
-    def test_attacking_what_they_already_attack_is_dropped(self):
-        units = [tank((0, 0), 'attack', attacking=2), tank((10, 0), 'attack', attacking=2), tank((500, 500))]
-        same = row(0, 'attack', [0, 1], units=units, target=2)
-        units = [tank((0, 0), 'attack', attacking=2), tank((10, 0), 'idle'), tank((500, 500))]
-        partly = row(10, 'attack', [0, 1], units=units, target=2)
-        kept, counts = clean([same, partly])
-        self.assertEqual(kept, [partly])
-        self.assertEqual(counts['same_target'], 1)
-
     def test_repeat_rallies_are_dropped_but_scaffold_rallies_kept(self):
         building = lambda constructed, rally: [(0, (500, 500), 'idle', None, None, constructed, rally)]
         scaffold = row(0, 'rally', [0], units=building(0, None), x=2000, y=2000)
@@ -143,31 +138,18 @@ class OtherRuleTests(unittest.TestCase):
         self.assertEqual(mixed['target']['kind'], 'ability')
         self.assertEqual(counts['disarm_as_move'], 1)
 
-    def test_duplicates_within_half_a_second_but_never_trains(self):
-        units = [tank((100, 100))]
-        stop, again, later = (row(f, 'stop', [0], units=units) for f in (0, 20, 20+order_cleaning.DUPLICATE_TICKS+1))
-        trains = [row(f, 'train', [0], units=[(0, (500, 500), 'idle', None, None, 1, None)], template=3) for f in (40, 45)]
-        kept, counts = clean([stop, again, later, *trains])
-        self.assertEqual(kept, [stop, later, *trains])
-        self.assertEqual(counts['duplicate'], 1)
-
     def test_an_order_right_after_a_science_purchase_is_kept(self):
-        # 24 Dec 2026: comparing with the purchase, which has no units, raised a KeyError in annotation and live play.
+        # 24 Dec 2026: the purchase has no units.
         bought = {**row(0, 'science', [], units=[tank((100, 100))]), 'target': {'kind': 'science', 'science': 0}}
-        for kind in ('stop', 'scatter', 'ability', 'science'):
-            after = row(10, kind, [0], units=[tank((100, 100))])
-            if kind == 'science':
-                after['target'] = {'kind': 'science', 'science': 1}
-            kept, counts = clean([bought, after])
-            self.assertEqual((len(kept), sum(counts.values())), (2, 0))
-            self.assertIsNone(order_cleaning.redundant(CONFIG, [bought], after))
+        kept, counts = clean([bought, row(10, 'stop', [0], units=[tank((100, 100))])])
+        self.assertEqual((len(kept), sum(counts.values())), (2, 0))
+        self.assertIsNone(order_cleaning.redundant(CONFIG, bought))
 
-    def test_live_guard_blocks_what_training_dropped(self):
-        attacking = [tank((0, 0), 'attack', attacking=1), tank((500, 500))]
-        self.assertEqual(order_cleaning.redundant(CONFIG, [], row(0, 'attack', [0], units=attacking, target=1)), 'same_target')
-        stop = row(0, 'stop', [0], units=[tank((100, 100))])
-        self.assertEqual(order_cleaning.redundant(CONFIG, [stop], row(10, 'stop', [0], units=[tank((100, 100))])), 'duplicate')
-        self.assertIsNone(order_cleaning.redundant(CONFIG, [], {'frame': 0, 'target': {'kind': 'wait'}, 'encoded': {}}))
+    def test_live_guard_blocks_a_repeat_rally_only(self):
+        building = [(0, (500, 500), 'idle', None, None, 1, (1000, 1000))]
+        self.assertEqual(order_cleaning.redundant(CONFIG, row(0, 'rally', [0], units=building, x=1050, y=1000)), 'rally_repeat')
+        self.assertIsNone(order_cleaning.redundant(CONFIG, row(0, 'rally', [0], units=building, x=1500, y=1000)))
+        self.assertIsNone(order_cleaning.redundant(CONFIG, {'target': {'kind': 'wait'}, 'encoded': {}}))
 
     def test_live_dozer_moves_become_disarm(self):
         encoded = {'entities': [{'id': 7, 'type': 'ChinaVehicleDozer'}, {'id': 8, 'type': 'ChinaTankBattleMaster'}]}

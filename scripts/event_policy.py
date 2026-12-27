@@ -233,7 +233,6 @@ class EventActor:
         self.enemy_faction = None
         self.counters = Counter()
         self.last = {}
-        self.sent = []  # the last order_cleaning.LIVE_HISTORY sent orders, for the live guard
         # The policy's core LSTM state at this player's last committed row (None: game start).
         self.memory = None
 
@@ -322,13 +321,10 @@ class EventActor:
             actions, trace, memory, value, logp, entropy = self.policy.decide(
                 encoded, self.memory, rng=self.rng, deterministic=self.deterministic, snapshots=snapshots)
         if actions and self.cleaning:
-            row = {'frame': frame, 'target': trace, 'encoded': encoded}
-            rule = order_cleaning.redundant(self.policy.config, self.sent, row)
+            rule = order_cleaning.redundant(self.policy.config, {'target': trace, 'encoded': encoded})
             if rule is not None:  # never trained on, so never sent: this look waits
                 self.counters['suppressed:'+rule] += 1
                 actions, trace = [], {**trace, 'suppressed': rule}
-            else:
-                self.sent = [*self.sent, row][-order_cleaning.LIVE_HISTORY:]
         if self.dozer_disarm:
             actions = [order_cleaning.dozer_disarm(self.policy.config, encoded, action) for action in actions]
         self.last_look = frame
