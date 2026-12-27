@@ -21,6 +21,14 @@ class RandomArmyTests(unittest.TestCase):
         self.assertEqual(random_army_games(100, PLAYER_FACTIONS, MAPS)[:144], games)
         self.assertNotEqual(random_army_games(72, PLAYER_FACTIONS, MAPS, seed=1), games)
 
+    def test_one_factions_armies_against_the_others(self):
+        games = random_army_games(16, PLAYER_FACTIONS, MAPS, base='USA')
+        self.assertEqual({PLAYER_FACTIONS[g['a_faction']][0] for g in games}, {'USA'})
+        self.assertEqual({PLAYER_FACTIONS[g['b_faction']][0] for g in games}, {'China', 'GLA'})
+        self.assertEqual(set(Counter(g['a_faction'] for g in games).values()), {8})
+        for first, second in zip(games[::2], games[1::2]):  # The same matchup from the other player slot.
+            self.assertEqual({k for k in first if first[k] != second[k]}, {'name', 'side'})
+
     def test_summary_counts_matchups_and_armies(self):
         games = random_army_games(3, PLAYER_FACTIONS, MAPS)
         outcomes = ['A', 'A', 'A', 'B', 'time limit']
