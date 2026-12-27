@@ -209,7 +209,7 @@ class EventActor:
         # rated matches, so pass None only to a model trained with them.
         self.ratings = rating_inputs(PLAY_RATING, PLAY_RATING)
         self.look_ticks = self.longest_look_ticks = LOOK_TICKS
-        self.delay_cap = None
+        self.delay_cap, self.steadiness, self.wait_left = None, 1., None
         self.apm = apm_inputs(PLAY_APM)
         log = os.environ.get(DECISION_LOG_ENV)
         self.decision_log = open(log, 'a', encoding='utf-8', buffering=1) if log else None
@@ -269,24 +269,35 @@ class EventActor:
             raise ValueError('The look interval must be in 17..1000 ms, the longest one no shorter')
         self.look_ticks, self.longest_look_ticks = ticks, most
 
-    def configure_delay(self, longest):
+    def configure_delay(self, longest, steadiness=1.):
         """Action delay (user, 27 Dec 2026) instead of looks that act or wait: at an order the time to the next one is
         drawn from the pace head (exponential, what it was trained on, at that same state), the actor sleeps until
         then, looks and orders. A draw past `longest` ms (250..6000) sleeps that long, looks without ordering and draws
         again from that state: an exponential has no memory, so the order rate stays the pace's. None: off.
 
+        steadiness: the delays are gamma with this shape: the same mean, less random the higher (1: exponential). In a
+        kiting test the randomness of the delays cost more Humvees than their mean (micro_map.py). Such a draw does have
+        a memory: what is left of it at `longest` carries over, at the pace of the new state.
+
         The delay is not in the log-probabilities: RL has to add it before it collects this way."""
         ticks = None if longest is None else round(longest*60/1000)
         if ticks is not None and not MIN_DELAY_TICKS <= ticks <= 360:
             raise ValueError('The longest action delay must be in 250..6000 ms')
-        self.delay_cap = ticks
+        if not 1 <= steadiness <= 100:
+            raise ValueError('Delay steadiness must be in 1..100')
+        self.delay_cap, self.steadiness, self.wait_left = ticks, steadiness, None
 
     def _delay(self, encoded, trace):
         """Ticks to the next look; order_due: whether it orders."""
         if trace.get('pace') is None:
             raise ValueError('Action delay needs a live policy with a pace head')
-        ticks = self.rng.exponential(60/(order_rate(encoded)*math.exp(trace['pace'])))
+        # The wait in mean delays: used up at the pace of each state it passes through.
+        if self.wait_left is None:
+            self.wait_left = self.rng.gamma(self.steadiness, 1/self.steadiness)
+        mean = 60/(order_rate(encoded)*math.exp(trace['pace']))
+        ticks = self.wait_left*mean
         self.order_due = ticks <= self.delay_cap
+        self.wait_left = None if self.order_due else self.wait_left-self.delay_cap/mean
         return max(MIN_DELAY_TICKS, round(ticks)) if self.order_due else self.delay_cap
 
     @property

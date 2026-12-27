@@ -240,11 +240,11 @@ class EventTests(unittest.TestCase):
             acts = snapshots > 1
             return ([{'kind': 'stop', 'units': [10]}] if acts else [], {'kind': 'stop' if acts else 'wait', 'pace': pace},
                     None, Tensor(0), Tensor(0), Tensor(0))
-        for pace, cap in ((0., 1000), (0., 6000), (-1., 500)):
-            with self.subTest(pace=pace, cap=cap):
+        for pace, cap, steadiness in ((0., 1000, 1), (0., 6000, 1), (-1., 500, 1), (0., 1000, 4), (-1., 500, 16)):
+            with self.subTest(pace=pace, cap=cap, steadiness=steadiness):
                 actor = EventActor(self.policy, seed=4)
                 actor.configure_apm(60)
-                actor.configure_delay(cap)
+                actor.configure_delay(cap, steadiness)
                 orders, gaps, frame = [], [], 0
                 with patch.object(self.policy, 'decide', side_effect=decide), \
                         patch.object(actor, '_encode', return_value={'apm': actor.apm}), patch.object(actor, '_decided'):
@@ -254,8 +254,12 @@ class EventTests(unittest.TestCase):
                         self.assertEqual(actor.act(self.obs, self.terrain, frame+5), [])  # asleep
                         gaps.append(actor.next_decision_frame-frame)
                         frame = actor.next_decision_frame
-                self.assertEqual(min(gaps), 15)
+                if steadiness == 1:
+                    self.assertEqual(min(gaps), 15)
                 self.assertEqual(max(gaps), cap*60//1000)
+                # Gamma: its spread is the mean over the root of the shape, also across the looks without an order.
+                between = np.diff(orders)
+                self.assertAlmostEqual(between.std()/between.mean()*steadiness**.5, 1, delta=.15)
                 # Orders a second: 60 APM x exp(pace) (a hair less: never two within 250 ms), whatever the cap.
                 self.assertAlmostEqual(len(orders)/(frame/60)/np.exp(pace), 1, delta=.06)
         for bad in (200, 6100):

@@ -102,7 +102,8 @@ def army_apm(faction, given=None):
     return game_apm(faction, given, True)
 
 
-def skirmish_worker(checkpoint, rating, device, apm, look_ms, pace_bias=0., longest_look_ms=None, delay_cap_ms=None):
+def skirmish_worker(checkpoint, rating, device, apm, look_ms, pace_bias=0., longest_look_ms=None, delay_cap_ms=None,
+                    steadiness=1.):
     """The engine owns the process and sends one observation at a time, of one slot or (AI against AI) of both."""
     from evaluate_events import configure_timing
     from policy_checkpoints import actor_class, live_policy, load_policy
@@ -134,7 +135,7 @@ def skirmish_worker(checkpoint, rating, device, apm, look_ms, pace_bias=0., long
 
     def player_actor(number, own, enemy):
         actor = actor_class(policy)(live, seed+number)
-        configure_timing(actor, army_apm(own, apm), look_ms, longest_look_ms, delay_cap_ms)
+        configure_timing(actor, army_apm(own, apm), look_ms, longest_look_ms, delay_cap_ms, steadiness)
         actor.configure_clock(ready['ticks_per_second'])
         actor.configure_ratings(rating, rating)
         actor.configure_enemy(enemy)
@@ -215,6 +216,8 @@ def main():
     parser.add_argument('--longest-look-ms', type=float, default=1000., help='That interval doubles with each look that waits, up to this')
     parser.add_argument('--delay-cap-ms', type=float, default=1000., help='Action delay, asleep at most this long '
                         '(evaluate_events --delay-cap-ms); 0: looks that act or wait, at the look intervals')
+    parser.add_argument('--delay-steadiness', type=float, default=1., help='The same mean delays, less random the higher '
+                        '(evaluate_events --delay-steadiness)')
     parser.add_argument('--windowed', action='store_true', help='--skirmish: run in a window (default fullscreen)')
     parser.add_argument('--mod', type=Path, help="--skirmish: a script AI mod folder (INI/ + SkirmishScripts.scb), e.g. "
                                                   "'advanced AI/community-patch-port': the skirmish AI is the mod's")
@@ -229,7 +232,7 @@ def main():
         configure_gpu_cache()
     if args.worker:
         skirmish_worker(args.checkpoint.resolve(), args.rating, args.device, args.apm, args.look_ms, args.pace_bias,
-                        args.longest_look_ms, args.delay_cap_ms)
+                        args.longest_look_ms, args.delay_cap_ms, args.delay_steadiness)
         return
     if args.replay:
         session = args.replay.resolve()
@@ -254,7 +257,7 @@ def main():
                 sys.executable, '-B', str(Path(__file__).resolve()), '--worker',
                 '--checkpoint', str(args.checkpoint.resolve()), '--rating', str(args.rating), '--device', args.device,
                 '--look-ms', str(args.look_ms), '--longest-look-ms', str(args.longest_look_ms),
-                '--delay-cap-ms', str(args.delay_cap_ms), '--pace-bias', str(args.pace_bias),
+                '--delay-cap-ms', str(args.delay_cap_ms), '--delay-steadiness', str(args.delay_steadiness), '--pace-bias', str(args.pace_bias),
                 *([] if args.apm is None else ['--apm', str(args.apm)])])
         else:
             if not args.map.is_file() or not 1 <= args.max_frames <= 3600000:
@@ -268,7 +271,7 @@ def main():
                 '--opponent-kind', 'hard_ai' if args.watch else 'human'])
             match.device, match.look_ms, match.pace_bias = args.device, args.look_ms, args.pace_bias
             match.apm, match.longest_look_ms = army_apm(args.model_faction, args.apm), args.longest_look_ms
-            match.delay_cap_ms = args.delay_cap_ms
+            match.delay_cap_ms, match.delay_steadiness = args.delay_cap_ms, args.delay_steadiness
             match.rating_input = (args.checkpoint.resolve().parent/'RATING_INPUT').is_file()
             try:
                 evaluate(match, profile_source=PROFILE, write_trajectory=args.trajectory)
