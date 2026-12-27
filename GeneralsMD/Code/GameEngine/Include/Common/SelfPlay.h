@@ -7,7 +7,8 @@ void SelfPlayUpdate();
 Bool SelfPlayHasSkirmishActor();
 Bool SelfPlayIsSkirmishActorActive();
 Bool SelfPlayWaitingForActor();
-Bool SelfPlayStartSkirmish(Int modelSlot, Int opponentSlot);
+// opponentIsModel: the model plays both slots (one worker process), for the user to observe.
+Bool SelfPlayStartSkirmish(Int modelSlot, Int opponentSlot, Bool opponentIsModel);
 void SelfPlayShutdown();
 // Runs at the same observation boundary as TrainingExporterCapturePreCommands.
 void SelfPlayPreCommands(Bool endOnly = FALSE);

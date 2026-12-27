@@ -15,9 +15,10 @@ import subprocess
 import sys
 from datetime import datetime
 
+import ground_distance
 from engine_runtime import PROFILE_ENV, disable_power_throttling, isolation_profile
 from evaluate_events import evaluate, make_parser
-from event_policy import DECISION_LOG_ENV, LOOK_TICKS
+from event_policy import DECISION_LOG_ENV
 from event_schedule import step_ticks
 from generals_env import EngineClosed, placement_options
 from generals_policy import OBSERVATION_VERSION
@@ -28,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT/'.cache'
 GAME = ROOT/'replay-runtime/game'
 PROFILE = ROOT/'replay-runtime/gameplay-profile'
-CHECKPOINT = CACHE/'cloud-runs/v11-1500/best.npz'
+CHECKPOINT = CACHE/'cloud-runs/v18-large-more/final/best.npz'
 BUILD = ROOT/'build/win32-vcpkg/GeneralsMD/Release/GeneralsOnlineZH.exe'
 PLAYTEST_BUILD = ROOT/'build/win32-vcpkg-playtest/GeneralsMD/Release/GeneralsOnlineZH.exe'
 PLAYTEST_GAME = ROOT/'replay-runtime/playtest'
@@ -95,8 +96,14 @@ def staged_engine(build, game=GAME):
     return target
 
 
-def skirmish_worker(checkpoint, rating, device, apm, look_ms, pace_bias=0.):
-    """The engine owns the process and sends one observation at a time."""
+def army_apm(faction, given=None):
+    """The APM input: the one given, else the army's (play_head_to_head.FACTION_APM)."""
+    from play_head_to_head import game_apm
+    return game_apm(faction, given, True)
+
+
+def skirmish_worker(checkpoint, rating, device, apm, look_ms, pace_bias=0., longest_look_ms=None):
+    """The engine owns the process and sends one observation at a time, of one slot or (AI against AI) of both."""
     from evaluate_events import configure_timing
     from policy_checkpoints import actor_class, live_policy, load_policy
 
@@ -123,13 +130,18 @@ def skirmish_worker(checkpoint, rating, device, apm, look_ms, pace_bias=0.):
         raise ValueError('Neural AI requires the current observation contract and fast build placement')
     live = live_policy(policy, device=device)
     live.constant_pace, live.pace_bias = False, pace_bias
-    actor = actor_class(policy)(live)
-    configure_timing(actor, apm, look_ms)
-    actor.configure_clock(ready['ticks_per_second'])
-    actor.configure_ratings(rating, rating)
-    placement = placement_options([actor])
+    seed = int.from_bytes(os.urandom(4), 'little')  # another game each time, as in a lobby
+
+    def player_actor(number, own, enemy):
+        actor = actor_class(policy)(live, seed+number)
+        configure_timing(actor, army_apm(own, apm), look_ms, longest_look_ms)
+        actor.configure_clock(ready['ticks_per_second'])
+        actor.configure_ratings(rating, rating)
+        actor.configure_enemy(enemy)
+        return actor
+
     send('start')
-    terrain = None
+    actors = {}
     # The first two minutes of what the model saw, one file per game (the newest 5 kept),
     # so an odd opening can be compared against headless games afterwards.
     traces = Path(os.environ[PROFILE_ENV])/'neural-ai-traces'
@@ -144,15 +156,20 @@ def skirmish_worker(checkpoint, rating, device, apm, look_ms, pace_bias=0.):
             raise RuntimeError(state['message'])
         if state['terminated'] or state['truncated']:
             return
-        player, = state['controlled_players']
-        if terrain is None:
-            terrain = state['map']
-            actor.configure_enemy(state['setup']['opponent_faction'])
-            actor.policy.warm_up(actor, state['observations'][str(player)], terrain, state['frame'])
-        actor.feedback(state['action_feedback'])
-        actions = actor.act(state['observations'][str(player)], terrain, state['frame'])
-        ticks = step_ticks([actor], state['frame'], 6, ready['ticks_per_second'])
-        send('step', ticks=ticks, actions={str(player): actions}, **placement)
+        if not actors:
+            terrain, armies = state['map'], state['setup']['resolved_factions']
+            # Both sides ours: each is told the other's army. A person's or script AI's random pick stays unknown.
+            enemies = [armies[1] if len(state['controlled_players']) == 2 else state['setup']['opponent_faction'], armies[0]]
+            actors = {p: player_actor(i, armies[i], enemies[i]) for i, p in enumerate(state['controlled_players'])}
+            placement = placement_options(list(actors.values()))
+            for p, actor in actors.items():
+                live.warm_up(actor, state['observations'][str(p)], terrain, state['frame'])
+        actions = {}
+        for p, actor in actors.items():
+            actor.feedback([f for f in state['action_feedback'] if f['player'] == p])
+            actions[str(p)] = actor.act(state['observations'][str(p)], terrain, state['frame'])
+        ticks = step_ticks(list(actors.values()), state['frame'], 6, ready['ticks_per_second'])
+        send('step', ticks=ticks, actions=actions, **placement)
         if state['frame'] <= 7200:
             trace.write(json.dumps(dict(state=state, actions=actions))+'\n')
             trace.flush()
@@ -175,7 +192,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--watch', action='store_true', help='Observe the model against Hard AI')
-    modes.add_argument('--skirmish', action='store_true', help='Open the game with Neural AI available in Skirmish')
+    modes.add_argument('--skirmish', action='store_true', help='Open the game with Neural AI available in Skirmish: '
+                       'against you, or in two slots with yourself as observer')
     modes.add_argument('--replay', type=Path, metavar='SESSION', help='Open a recorded session with its game data')
     modes.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--build', type=Path, help='Locally built engine executable (default: the playtest build)')
@@ -185,15 +203,16 @@ def main():
     parser.add_argument('--map', type=Path, default=DEFAULT_MAP)
     parser.add_argument('--faction', default='FactionChina', help='Human or Hard AI faction. Use an engine name or random.')
     parser.add_argument('--model-faction', default='FactionChina', help='Model faction in a direct match')
-    parser.add_argument('--rating', type=float, default=1900)
+    parser.add_argument('--rating', type=float, default=2000, help='Both sides\' rating input (as in the head to heads)')
     parser.add_argument('--seed', type=int, default=123)
     parser.add_argument('--max-frames', type=int, default=3600000)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--device', default='cpu', help='Inference device: cpu, or cuda for the ROCm/CUDA build')
-    parser.add_argument('--apm', type=float, help='Playing pace (evaluate_events --apm)')
+    parser.add_argument('--apm', type=float, help="The model's APM input (default: its army's, play_head_to_head.FACTION_APM)")
     parser.add_argument('--pace-bias', type=float, default=0.,
                         help='Order rate x exp(bias) in every state (evaluate_events --pace-bias)')
-    parser.add_argument('--look-ms', type=float, default=1000*LOOK_TICKS/60, help='Game time between the model\'s looks')
+    parser.add_argument('--look-ms', type=float, default=200., help='Game time from an order to the next look')
+    parser.add_argument('--longest-look-ms', type=float, default=1000., help='That interval doubles with each look that waits, up to this')
     parser.add_argument('--windowed', action='store_true', help='--skirmish: run in a window (default fullscreen)')
     parser.add_argument('--mod', type=Path, help="--skirmish: a script AI mod folder (INI/ + SkirmishScripts.scb), e.g. "
                                                   "'advanced AI/community-patch-port': the skirmish AI is the mod's")
@@ -207,7 +226,8 @@ def main():
     if args.device != 'cpu':
         configure_gpu_cache()
     if args.worker:
-        skirmish_worker(args.checkpoint.resolve(), args.rating, args.device, args.apm, args.look_ms, args.pace_bias)
+        skirmish_worker(args.checkpoint.resolve(), args.rating, args.device, args.apm, args.look_ms, args.pace_bias,
+                        args.longest_look_ms)
         return
     if args.replay:
         session = args.replay.resolve()
@@ -231,7 +251,7 @@ def main():
             os.environ['GENERALS_NEURAL_ACTOR'] = subprocess.list2cmdline([
                 sys.executable, '-B', str(Path(__file__).resolve()), '--worker',
                 '--checkpoint', str(args.checkpoint.resolve()), '--rating', str(args.rating), '--device', args.device,
-                '--look-ms', str(args.look_ms), '--pace-bias', str(args.pace_bias),
+                '--look-ms', str(args.look_ms), '--longest-look-ms', str(args.longest_look_ms), '--pace-bias', str(args.pace_bias),
                 *([] if args.apm is None else ['--apm', str(args.apm)])])
         else:
             if not args.map.is_file() or not 1 <= args.max_frames <= 3600000:
@@ -243,7 +263,8 @@ def main():
                 '--max-frames', str(args.max_frames), '--rating', str(args.rating), '--opponent-rating', str(args.rating),
                 '--faction', args.model_faction, '--bot-faction', args.faction,
                 '--opponent-kind', 'hard_ai' if args.watch else 'human'])
-            match.device, match.apm, match.look_ms, match.pace_bias = args.device, args.apm, args.look_ms, args.pace_bias
+            match.device, match.look_ms, match.pace_bias = args.device, args.look_ms, args.pace_bias
+            match.apm, match.longest_look_ms = army_apm(args.model_faction, args.apm), args.longest_look_ms
             match.rating_input = (args.checkpoint.resolve().parent/'RATING_INPUT').is_file()
             try:
                 evaluate(match, profile_source=PROFILE, write_trajectory=args.trajectory)
@@ -251,7 +272,8 @@ def main():
                 # The window can also close before an initial state is available.
                 print(f'Game closed. Session files are in {output.resolve()}', flush=True)
             return
-    subprocess.run([str(engine), *(['-win'] if args.windowed else []), '-quickstart', '-noshellmap'],
+    subprocess.run([str(engine), *(['-win'] if args.windowed else []), '-quickstart', '-noshellmap',
+                    *ground_distance.engine_arguments()],
                    cwd=engine.parent, env={**os.environ, PROFILE_ENV: str(profile)}, check=True)
 
 

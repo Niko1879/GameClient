@@ -464,14 +464,11 @@ void reallyDoStart()
 }
 
 Bool sandboxOk = FALSE;
-static Int neuralSlot = -1;
-// The model plays the China generals the exporter observes and it was trained on.
-static Bool neuralFaction(Int playerTemplate)
+// The slots set to Neural AI: one against the user or a script AI, or two against each other. Any army, or random.
+static Bool neuralSlots[MAX_SLOTS] = {};
+static Bool isNeuralSlot(Int slot)
 {
-	if (playerTemplate < 0 || playerTemplate >= ThePlayerTemplateStore->getPlayerTemplateCount())
-		return FALSE;
-	const AsciiString name = ThePlayerTemplateStore->getNthPlayerTemplate(playerTemplate)->getName();
-	return name == "FactionChina" || name == "FactionChinaTankGeneral" || name == "FactionChinaNukeGeneral";
+	return neuralSlots[slot] && TheSkirmishGameInfo->getConstSlot(slot)->isAI();
 }
 static constexpr Int neuralChoice = 5;
 
@@ -519,6 +516,10 @@ static void startPressed()
 
 	if(isReady)
 	{
+		Int neuralSlot = -1;
+		for (Int slot = MAX_SLOTS - 1; slot >= 0; --slot)
+			if (isNeuralSlot(slot))
+				neuralSlot = slot;
 		if (neuralSlot >= 0)
 		{
 			Int rival = -1;
@@ -528,15 +529,8 @@ static void startPressed()
 				if (slot != neuralSlot && other->isOccupied() && other->getPlayerTemplate() != PLAYERTEMPLATE_OBSERVER)
 					rival = slot;
 			}
-			GameSlot* model = TheSkirmishGameInfo->getSlot(neuralSlot);
-			if (!neuralFaction(model->getPlayerTemplate()))
-			{
-				buttonPushed = FALSE;
-				MessageBoxOk(TheGameText->fetch("GUI:ErrorStartingGame"),
-					UnicodeString(L"Neural AI plays China, Tank General or Nuke General."), nullptr);
-				return;
-			}
-			if (!mmd.m_isMultiplayer || playerCount != 2 || rival < 0 ||
+			const GameSlot* model = TheSkirmishGameInfo->getConstSlot(neuralSlot);
+			if (model->getPlayerTemplate() == PLAYERTEMPLATE_OBSERVER || !mmd.m_isMultiplayer || playerCount != 2 || rival < 0 ||
 				(model->getTeamNumber() >= 0 && model->getTeamNumber() == TheSkirmishGameInfo->getConstSlot(rival)->getTeamNumber()))
 			{
 				buttonPushed = FALSE;
@@ -544,7 +538,8 @@ static void startPressed()
 					UnicodeString(L"Neural AI requires two opposing players on a skirmish map."), nullptr);
 				return;
 			}
-			if (!SelfPlayStartSkirmish(neuralSlot, rival))
+			const Bool rivalIsNeural = isNeuralSlot(rival);
+			if (!SelfPlayStartSkirmish(neuralSlot, rival, rivalIsNeural))
 			{
 				buttonPushed = FALSE;
 				MessageBoxOk(TheGameText->fetch("GUI:ErrorStartingGame"),
@@ -552,15 +547,21 @@ static void startPressed()
 				return;
 			}
 			// Represent the model in a replay using the standard human command stream.
-			const Int color = model->getColor(), position = model->getStartPos();
-			const Int team = model->getTeamNumber(), faction = model->getPlayerTemplate();
-			model->setState(SLOT_PLAYER, UnicodeString(L"Neural AI"), neuralSlot + 1);
-			model->setColor(color);
-			model->setStartPos(position);
-			model->setTeamNumber(team);
-			model->setPlayerTemplate(faction);
-			model->setAccept();
-			model->setMapAvailability(TRUE);
+			for (Int index : {neuralSlot, rival})
+			{
+				if (index == rival && !rivalIsNeural)
+					continue;
+				GameSlot* slot = TheSkirmishGameInfo->getSlot(index);
+				const Int color = slot->getColor(), position = slot->getStartPos();
+				const Int team = slot->getTeamNumber(), faction = slot->getPlayerTemplate();
+				slot->setState(SLOT_PLAYER, UnicodeString(index == neuralSlot ? L"Neural AI" : L"Neural AI 2"), index + 1);
+				slot->setColor(color);
+				slot->setStartPos(position);
+				slot->setTeamNumber(team);
+				slot->setPlayerTemplate(faction);
+				slot->setAccept();
+				slot->setMapAvailability(TRUE);
+			}
 			TheSkirmishGameInfo->setUseStats(FALSE);
 		}
 		reallyDoStart();
@@ -959,19 +960,12 @@ static void handlePlayerSelection(int index)
       return;
 		if (playerType == neuralChoice)
 		{
-			if (neuralSlot >= 0 && neuralSlot != index)
-				myGame->getSlot(neuralSlot)->setState(SLOT_BRUTAL_AI, TheGameText->fetch("GUI:HardAI"));
-			neuralSlot = index;
+			neuralSlots[index] = TRUE;
 			slot->setState(SLOT_BRUTAL_AI, title);
-			// Vanilla China by default; China, Tank and Nuke General stay selectable.
-			if (!neuralFaction(slot->getPlayerTemplate()))
-				for (Int i = 0; i < ThePlayerTemplateStore->getPlayerTemplateCount(); ++i)
-					if (ThePlayerTemplateStore->getNthPlayerTemplate(i)->getName() == AsciiString("FactionChina"))
-						slot->setPlayerTemplate(i);
 		}
 		else
 		{
-			if (neuralSlot == index) neuralSlot = -1;
+			neuralSlots[index] = FALSE;
 			slot->setState(SlotState(playerType), title);
 		}
 
@@ -1280,10 +1274,9 @@ void skirmishUpdateSlotList()
     UpdateSlotList( TheSkirmishGameInfo, comboBoxPlayer,
 										comboBoxColor, comboBoxPlayerTemplate,
 									  comboBoxTeam, nullptr, buttonStart, buttonMapStartPosition );
-		if (neuralSlot >= 0)
-		{
-			GadgetComboBoxSetSelectedPos(comboBoxPlayer[neuralSlot], neuralChoice, TRUE);
-		}
+		for (Int slot = 1; slot < MAX_SLOTS; ++slot)
+			if (isNeuralSlot(slot))
+				GadgetComboBoxSetSelectedPos(comboBoxPlayer[slot], neuralChoice, TRUE);
 		updateMapStartSpots(TheSkirmishGameInfo, buttonMapStartPosition, FALSE);
     doUpdateSlotList = TRUE;
   }
@@ -1384,7 +1377,8 @@ void SkirmishGameOptionsMenuInit( WindowLayout *layout, void *userData )
 	sliderGameSpeedID = TheNameKeyGenerator->nameToKey( "SkirmishGameOptionsMenu.wnd:SliderGameSpeed" );
 
 	sandboxOk = FALSE;
-	neuralSlot = -1;
+	for (Bool& neural : neuralSlots)
+		neural = FALSE;
   doUpdateSlotList = FALSE;
   if( !TheSkirmishGameInfo )
 	{

@@ -658,7 +658,7 @@ Bool SelfPlayWaitingForActor()
         || (headed && firstStepPending && waitingForStep && headedRequest.is_null());
 }
 
-Bool SelfPlayStartSkirmish(Int modelSlot, Int opponentSlot)
+Bool SelfPlayStartSkirmish(Int modelSlot, Int opponentSlot, Bool opponentIsModel)
 {
     const DWORD length = GetEnvironmentVariableW(L"GENERALS_NEURAL_ACTOR", nullptr, 0);
     if (length <= 1 || length > 32767) return FALSE;
@@ -712,9 +712,9 @@ Bool SelfPlayStartSkirmish(Int modelSlot, Int opponentSlot)
     matchSlots[0] = modelSlot;
     matchSlots[1] = opponentSlot;
     const GameSlot *opponent = TheSkirmishGameInfo->getConstSlot(opponentSlot);
-    humanSlot = opponent->isHuman() ? 1 : -1;
+    humanSlot = !opponentIsModel && opponent->isHuman() ? 1 : -1;
     botSlots[0] = false;
-    botSlots[1] = humanSlot < 0;
+    botSlots[1] = !opponentIsModel && humanSlot < 0;
     maxFrames = 3600000;
     nextDecision = 1;
     requestID = 0;
@@ -722,7 +722,7 @@ Bool SelfPlayStartSkirmish(Int modelSlot, Int opponentSlot)
     actionFrame = nullptr;
     const PlayerTemplate *faction = opponent->getPlayerTemplate() >= 0 ?
         ThePlayerTemplateStore->getNthPlayerTemplate(opponent->getPlayerTemplate()) : nullptr;
-    episodeSetup = {{"opponent_kind", humanSlot < 0 ? "hard_ai" : "human"}, {"learning_side", 0},
+    episodeSetup = {{"opponent_kind", opponentIsModel ? "policy" : humanSlot < 0 ? "hard_ai" : "human"}, {"learning_side", 0},
                     {"opponent_faction", faction ? faction->getName().str() : "random"}};
     TrainingObservationReset();
     try {
