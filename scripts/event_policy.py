@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 import json
+import math
 import os
 from pathlib import Path
 
@@ -12,7 +13,7 @@ import order_cleaning
 from event_schedule import canonical_frame, native_deadline
 from generals_identity import every_production
 from generals_policy import (ARCHITECTURE, OBSERVATION_VERSION, PLAY_APM, PLAY_RATING, UNRATED, apm_inputs, drop_unbuyable,
-                             initial_home, rating_inputs, unbuyable_sciences)
+                             initial_home, order_rate, rating_inputs, unbuyable_sciences)
 from nn_numpy import no_grad
 from replay_sequences import normalize_demonstration
 
@@ -206,6 +207,7 @@ class EventActor:
         # rated matches, so pass None only to a model trained with them.
         self.ratings = rating_inputs(PLAY_RATING, PLAY_RATING)
         self.look_ticks = self.longest_look_ticks = LOOK_TICKS
+        self.delay_cap = None
         self.apm = apm_inputs(PLAY_APM)
         log = os.environ.get(DECISION_LOG_ENV)
         self.decision_log = open(log, 'a', encoding='utf-8', buffering=1) if log else None
@@ -222,6 +224,7 @@ class EventActor:
         self.last_look = None
         self.next_decision_frame = 0
         self.waits = 0  # looks without an order since the last one
+        self.order_due = False  # action delay: the next look is where the drawn delay ends
         self.home_position = None
         self.rate = 60
         self.enemy_identity = (0, 0)
@@ -264,6 +267,26 @@ class EventActor:
             raise ValueError('The look interval must be in 17..1000 ms, the longest one no shorter')
         self.look_ticks, self.longest_look_ticks = ticks, most
 
+    def configure_delay(self, longest):
+        """Action delay (user, 27 Dec 2026) instead of looks that act or wait: at an order the time to the next one is
+        drawn from the pace head (exponential, what it was trained on, at that same state), the actor sleeps until
+        then, looks and orders. A draw past `longest` ms (100..6000) sleeps that long, looks without ordering and draws
+        again from that state: an exponential has no memory, so the order rate stays the pace's. None: off.
+
+        The delay is not in the log-probabilities: RL has to add it before it collects this way."""
+        ticks = None if longest is None else round(longest*60/1000)
+        if ticks is not None and not MIN_ORDER_TICKS <= ticks <= 360:
+            raise ValueError('The longest action delay must be in 100..6000 ms')
+        self.delay_cap = ticks
+
+    def _delay(self, encoded, trace):
+        """Ticks to the next look; order_due: whether it orders."""
+        if trace.get('pace') is None:
+            raise ValueError('Action delay needs a live policy with a pace head')
+        ticks = self.rng.exponential(60/(order_rate(encoded)*math.exp(trace['pace'])))
+        self.order_due = ticks <= self.delay_cap
+        return max(MIN_ORDER_TICKS, round(ticks)) if self.order_due else self.delay_cap
+
     @property
     def next_deadline_native(self):
         return native_deadline(self.next_decision_frame, self.rate)
@@ -280,9 +303,11 @@ class EventActor:
         elapsed = self.look_ticks if self.last_look is None else frame-self.last_look
         # Snapshots the training rows would hold in this time: the action rate, and the memory's commit rate.
         expected = self.policy.snapshot_rate*elapsed/60
+        # Action delay: this look orders for certain, or not at all.
+        snapshots = expected if self.delay_cap is None else 1e9 if self.order_due else 1e-9
         with no_grad():
             actions, trace, memory, value, logp, entropy = self.policy.decide(
-                encoded, self.memory, rng=self.rng, deterministic=self.deterministic, snapshots=expected)
+                encoded, self.memory, rng=self.rng, deterministic=self.deterministic, snapshots=snapshots)
         if actions and self.cleaning:
             row = {'frame': frame, 'target': trace, 'encoded': encoded}
             rule = order_cleaning.redundant(self.policy.config, self.sent, row)
@@ -295,7 +320,8 @@ class EventActor:
             actions = [order_cleaning.dozer_disarm(self.policy.config, encoded, action) for action in actions]
         self.last_look = frame
         self.waits = 0 if actions else self.waits+1
-        self.next_decision_frame = frame + (max(self.look_ticks, MIN_ORDER_TICKS) if actions else
+        self.next_decision_frame = frame + (self._delay(encoded, trace) if self.delay_cap is not None else
+                                            max(self.look_ticks, MIN_ORDER_TICKS) if actions else
                                             min(self.look_ticks << min(self.waits, 6), self.longest_look_ticks))
         if actions or self.rng.random() < expected:
             self.memory = memory

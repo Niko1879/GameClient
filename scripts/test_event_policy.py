@@ -235,6 +235,33 @@ class EventTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 actor.configure_look(200, **bad)
 
+    def test_action_delay_sleeps_to_the_drawn_order_and_keeps_the_pace(self):
+        def decide(encoded, memory=None, *, snapshots, **_):
+            acts = snapshots > 1
+            return ([{'kind': 'stop', 'units': [10]}] if acts else [], {'kind': 'stop' if acts else 'wait', 'pace': pace},
+                    None, Tensor(0), Tensor(0), Tensor(0))
+        for pace, cap in ((0., 1000), (0., 6000), (-1., 500)):
+            with self.subTest(pace=pace, cap=cap):
+                actor = EventActor(self.policy, seed=4)
+                actor.configure_apm(60)
+                actor.configure_delay(cap)
+                orders, gaps, frame = [], [], 0
+                with patch.object(self.policy, 'decide', side_effect=decide), \
+                        patch.object(actor, '_encode', return_value={'apm': actor.apm}), patch.object(actor, '_decided'):
+                    for _ in range(6000):
+                        if actor.act(self.obs, self.terrain, frame):
+                            orders.append(frame)
+                        self.assertEqual(actor.act(self.obs, self.terrain, frame+5), [])  # asleep
+                        gaps.append(actor.next_decision_frame-frame)
+                        frame = actor.next_decision_frame
+                self.assertGreaterEqual(min(gaps), 6)
+                self.assertEqual(max(gaps), cap*60//1000)
+                # Orders a second: 60 APM x exp(pace) (a hair less: never two within 100 ms), whatever the cap.
+                self.assertAlmostEqual(len(orders)/(frame/60)/np.exp(pace), 1, delta=.06)
+        for bad in (50, 6100):
+            with self.assertRaises(ValueError):
+                actor.configure_delay(bad)
+
     def test_event_queues_are_uncapped_and_follow_engine_availability(self):
         producer = self.obs['own_entities'][1]
         producer['production_queue'] = [{'unit_type': 'ChinaVehicleDozer', 'progress': 0,

@@ -23,6 +23,7 @@ class Actor:
 
     def configure_apm(self, apm): self.apm = apm
     def configure_look(self, ms, longest=None): self.look = ms, longest
+    def configure_delay(self, longest): self.delay = longest
     def configure_clock(self, rate): self.rate = rate
     def configure_ratings(self, own, other): self.ratings = own, other
     def configure_enemy(self, faction): self.enemy = faction
@@ -54,7 +55,7 @@ def play(controlled, kind, opponent):
             mock.patch('policy_checkpoints.live_policy', return_value=SimpleNamespace(warm_up=lambda *a: None)), \
             mock.patch('policy_checkpoints.actor_class', return_value=Actor):
         try:
-            play_headed.skirmish_worker(Path(folder)/'best.npz', 2000, 'cpu', None, 200, 0., 1000)
+            play_headed.skirmish_worker(Path(folder)/'best.npz', 2000, 'cpu', None, 200, 0., 1000, 1500)
         finally:
             import gc
             gc.collect()  # the trace file closes before its folder goes
@@ -67,6 +68,7 @@ class SkirmishWorkerTests(unittest.TestCase):
         self.assertEqual([(a.apm, a.enemy, a.look, a.seen) for a in actors],
                          [(75, 'FactionGLA', (200, 1000), ['view2']),
                           (69, 'FactionAmericaAirForceGeneral', (200, 1000), ['view3'])])
+        self.assertEqual([a.delay for a in actors], [1500, 1500])
         self.assertNotEqual(actors[0].seed, actors[1].seed)
         self.assertEqual([[f['player'] for f in a.heard] for a in actors], [[2], [3]])
         self.assertEqual([m['command'] for m in sent], ['start', 'step'])

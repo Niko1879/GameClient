@@ -64,13 +64,15 @@ class TorchLivePolicy(NeuralPolicy):
         # constant_pace (evaluate_events --constant-pace): act at the APM input's own rate whatever the state, no-op
         # never drawn: pace switched off for network='paced', a forced constant rate for any other policy.
         if getattr(self, 'constant_pace', False):
+            self._look_pace = 0.
             return 0.
         if trunk['pace'] is None:  # not a paced network
             return None
         # pace_bias (evaluate_events --pace-bias): a play-time shift of log(orders/s); multiplies the order rate by
         # exp(bias) in every state, keeping the pace head's rises and falls (user, 2 Dec 2026: the APM input is a
         # weak pace control and an out-of-range input changes what the model does).
-        return trunk['pace']+getattr(self, 'pace_bias', 0.)
+        self._look_pace = trunk['pace']+getattr(self, 'pace_bias', 0.)
+        return self._look_pace
 
     def _action_logits(self, trunk):
         return trunk['action_logits']
@@ -119,6 +121,27 @@ class TorchLivePolicy(NeuralPolicy):
         context = movement_context(self.model, trunk, self.model.indices([0]), trunk['keys'],
                                    self.model.indices([selected or [0]]), self.model.indices([len(selected)]))
         return self.model.location(trunk['map'], trunk['core'], self._action(action), summary, build, context)[0]
+
+    def decide_steps(self, *args, **kwargs):
+        """NeuralPolicy.decide_steps, with the look's pace (bias included) in the trace: action delay draws from it."""
+        def annotated(result):
+            if pace is not None:
+                result[1]['pace'] = pace
+            return result
+        self._look_pace = pace = None
+        steps = super().decide_steps(*args, **kwargs)
+        try:
+            request = next(steps)
+        except StopIteration as done:
+            pace = self._look_pace
+            return annotated(done.value)
+        pace = self._look_pace  # Read at the first yield: after it the server interleaves other looks.
+        while True:
+            answer = yield request
+            try:
+                request = steps.send(answer)
+            except StopIteration as done:
+                return annotated(done.value)
 
     @torch.inference_mode()
     def decide(self, *args, **kwargs):

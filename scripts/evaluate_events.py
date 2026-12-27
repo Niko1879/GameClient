@@ -21,11 +21,13 @@ def rating_view(own, other, view):
     return (own, other) if view == 'true' else (own, own)
 
 
-def configure_timing(actor, apm, look_ms, longest_look_ms=None):
-    """The policy's APM input and look intervals."""
+def configure_timing(actor, apm, look_ms, longest_look_ms=None, delay_cap_ms=None):
+    """The policy's APM input and look intervals, or (delay_cap_ms) its action delay."""
     actor.configure_apm(PLAY_APM if apm is None else apm)
     # An older version's player (--opponent-code) takes the plain interval only.
     actor.configure_look(look_ms, **({} if longest_look_ms is None else {'longest': longest_look_ms}))
+    if delay_cap_ms:
+        actor.configure_delay(delay_cap_ms)
 
 
 def evaluate(args, *, profile_source=None, write_trajectory=True):
@@ -82,7 +84,7 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
         policy.constant_pace, policy.pace_bias = args.constant_pace, args.pace_bias
         actors = [actor_class(policy)(policy, args.seed, deterministic=args.deterministic)]
         actors[0].configure_ratings(*rating_view(args.rating, args.opponent_rating, args.rating_view))
-        configure_timing(actors[0], args.apm, args.look_ms, args.longest_look_ms)
+        configure_timing(actors[0], args.apm, args.look_ms, args.longest_look_ms, args.delay_cap_ms)
         foreign = None
         if args.opponent_kind == 'policy':
             if getattr(args, 'opponent_code', None):
@@ -101,7 +103,7 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
             actors[1].configure_ratings(*rating_view(args.opponent_rating, args.rating, args.rating_view))
             configure_timing(actors[1], args.opponent_apm,
                              args.look_ms if args.opponent_look_ms is None else args.opponent_look_ms,
-                             args.opponent_longest_look_ms)
+                             args.opponent_longest_look_ms, args.opponent_delay_cap_ms)
             if args.learning_side == 1:
                 actors.reverse()
         policy_factions = None
@@ -193,6 +195,8 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                    **({} if (args.opponent_look_ms, args.longest_look_ms, args.opponent_longest_look_ms) == (None,)*3 else
                       {'looks': dict(opponent=args.opponent_look_ms, longest=args.longest_look_ms,
                                      opponent_longest=args.opponent_longest_look_ms)}),
+                   **({} if not (args.delay_cap_ms or args.opponent_delay_cap_ms) else
+                      {'delay_cap_ms': dict(checkpoint=args.delay_cap_ms, opponent=args.opponent_delay_cap_ms)}),
                    constant_pace=dict(checkpoint=args.constant_pace, opponent=args.opponent_constant_pace),
                    pace_bias=dict(checkpoint=args.pace_bias, opponent=args.opponent_pace_bias))
     _write_json(output/'summary.json', summary)
@@ -259,6 +263,10 @@ def make_parser():
     parser.add_argument('--longest-look-ms', type=float, help='The --checkpoint side keeps its look interval after an '
                         'order only and doubles it with every look that waits, up to this')
     parser.add_argument('--opponent-longest-look-ms', type=float, help='The same for the --opponent side')
+    parser.add_argument('--delay-cap-ms', type=float, help='Action delay: the --checkpoint side draws the time to its '
+                        'next order from the pace head and sleeps until then, at most this long before it looks and draws '
+                        'again (EventActor.configure_delay); the look intervals are not used')
+    parser.add_argument('--opponent-delay-cap-ms', type=float, help='The same for the --opponent side')
     parser.add_argument('--rating-input', action='store_true',
                         help='The --checkpoint model was trained with the rating input (GENERALS_RATING_INPUT=1)')
     parser.add_argument('--opponent-rating-input', action='store_true',
