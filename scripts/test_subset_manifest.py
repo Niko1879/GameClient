@@ -46,6 +46,19 @@ class SubsetTests(unittest.TestCase):
         self.assertEqual([e['match_key'] for e in result['entries']], ['v-low', 't-high'])
         self.assertEqual(len(self.document['entries']), 6)
 
+    def test_elite_keeps_only_players_with_a_confirmed_rating_at_the_floor(self):
+        self.document['entries'] += [
+            entry('v-elite', 'validation', {'1': rated(2100), '2': rated(1900)}, players=(1, 2)),
+            entry('t-both', 'train', {'1': rated(2000), '2': rated(2300)}, players=(1, 2)),
+            entry('t-guess', 'train', {'1': rated(2500, True), '2': rated(2000)}, players=(1, 2)),
+            entry('t-none', 'train', {'1': rated(None), '2': rated(2400)})]
+        result = subset(self.document, elite=2000)
+        self.assertEqual({e['match_key']: e.get('excluded_players') for e in result['entries']},
+                         {'v-elite': ['2'], 't-both': None, 't-guess': ['1']})
+        self.assertEqual(result['selection']['subset']['counts']['elite'],
+                         {'validation': {'games': 1, 'players': 1}, 'train': {'games': 2, 'players': 3}})
+        self.assertNotIn('excluded_players', self.document['entries'][-2])
+
     def test_top_fractions_are_nested_cuts_of_the_training_matches(self):
         # Rated training matches, best first: 1500, 1450, 1100, 900.
         self.assertEqual([top_fraction_rating(self.document, f) for f in (.25, .5, .75, 1)], [1500, 1450, 1100, 900])

@@ -21,6 +21,8 @@ own directory.
   # then RUN=run-medium DATASET=data/medium.json EPOCHS=1 bash train.sh
   python -B code/subset_manifest.py subset --source data/dataset.json --output data/medium.json --size medium
   python -B code/subset_manifest.py subset --source data/dataset.json --output data/china.json --base-faction China
+  # elite play only, for a fine-tune: each player's own confirmed rating, in the validation games too
+  python -B code/subset_manifest.py subset --source data/dataset.json --output data/elite.json --elite 2000
   # the games that have arrived so far, to try speed and memory while the rest is still being pulled
   python -B code/subset_manifest.py subset --source data/dataset.json --output data/first.json --present
 """
@@ -62,11 +64,32 @@ def top_fraction_rating(document, fraction):
     return ratings[max(1, round(fraction*len(ratings)))-1]
 
 
+def elite_players(document, floor):
+    """The document with only the players whose own confirmed (not estimated) rating is at least `floor`, in every split.
+
+    Below-floor players of a kept game are listed in excluded_players, which the reader skips, so the shards and the
+    order-cleaning annotation stay valid. Validation is filtered too: best.npz follows its loss, and over all players
+    that would favour the checkpoint the fine-tune changed least."""
+    entries, counts = [], {}
+    for entry in document['entries']:
+        excluded = set(entry.get('excluded_players', ()))
+        players = {str(episode['player']) for episode in entry['episodes']}-excluded
+        kept = {player for player in players if (rating := entry.get('ratings', {}).get(player)) is not None
+                and rating['rating'] is not None and not rating['estimated'] and rating['rating'] >= floor}
+        if not kept:
+            continue
+        out = sorted(excluded | (players-kept))
+        entries.append({**entry, 'excluded_players': out} if out else entry)
+        count = counts.setdefault(entry['split'], {'games': 0, 'players': 0})
+        count['games'] += 1; count['players'] += len(kept)
+    return {**document, 'entries': entries}, counts
+
+
 def subset(document, *, min_rating=None, top_fraction=None, include=(), widths=None, snapshot_rate=None, base_faction=None,
-           present=None):
+           present=None, elite=None):
     """A new dataset document: every validation entry, the training entries that pass. base_faction keeps only that
     faction's players, in the validation games too (the shared model's by_general scores the same decisions). present:
-    the shard names there are; other games go, in validation too."""
+    the shard names there are; other games go, in validation too. elite: elite_players' floor."""
     include = set(include)
     if present is not None:
         document = {**document, 'entries': [entry for entry in document['entries'] if entry['path'] in present]}
@@ -93,8 +116,10 @@ def subset(document, *, min_rating=None, top_fraction=None, include=(), widths=N
         from run_prepared_training import keep_base
         result['entries'] = [dict(entry) for entry in kept]
         counts['base_faction'] = keep_base(result, base_faction)
+    if elite is not None:
+        result, counts['elite'] = elite_players(result, elite)
     result['selection'] = {**document.get('selection', {}),
-                           'subset': dict(min_rating=min_rating, top_fraction=top_fraction, include_sha256=hashlib.sha256(
+                           'subset': dict(min_rating=min_rating, top_fraction=top_fraction, elite=elite, include_sha256=hashlib.sha256(
                                json.dumps(sorted(include)).encode()).hexdigest(), widths=widths or {}, counts=counts)}
     return result
 
@@ -130,6 +155,8 @@ def main():
     make.add_argument('--size', choices=('medium', 'large'), help='The network of this size (cloud_bundle.SIZES)')
     make.add_argument('--base-faction', choices=('China', 'USA', 'GLA'), help="Only this faction's players (a fine-tune)")
     make.add_argument('--snapshot-rate', type=float, help='Thin the no-op rows to this many per second of game time')
+    make.add_argument('--elite', type=float,
+                      help='Only players whose own confirmed rating is at least this, in validation too (a fine-tune)')
     make.add_argument('--present', action='store_true', help='Only games whose shard is already next to the source')
     args = parser.parse_args()
     if args.command == 'curated-keys':
@@ -146,7 +173,7 @@ def main():
     result = subset(document, min_rating=args.min_rating, top_fraction=args.top_fraction,
                     include=json.loads(Path(args.include).read_text()) if args.include else (),
                     widths=widths, snapshot_rate=args.snapshot_rate, base_faction=args.base_faction,
-                    present=set(os.listdir(source.parent)) if args.present else None)
+                    present=set(os.listdir(source.parent)) if args.present else None, elite=args.elite)
     output.write_text(json.dumps(result))
     print(json.dumps(result['selection']['subset']))
 
