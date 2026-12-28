@@ -146,23 +146,28 @@ def training_games(start, count=100_000, weights=None, ranked=False):
     return out
 
 
-def matchup_games(rounds, seed=0):
+def matchup_games(rounds, seed=0, self_play=False):
     """Every one of our 12 armies against every AI army, `rounds` times (user, 28 Dec 2026: 144 matchups, one deck, no
     random draw): any prefix is balanced, each 12 games in a row holding every army once on each side. Start positions
     alternate between rounds, maps are dealt from shuffled ROOMY_MAPS. The same seed is the same list, and more rounds
-    only add to it."""
-    rng, out, deck = random.Random(f'matchups {seed}'), [], []
+    only add to it.
+
+    self_play: the same deal for games of the checkpoint against itself ('faction' is then the other side's army), on
+    all RANKED_MAPS and with match IDs and seeds of their own."""
+    rng, out, deck = random.Random(f"{'self-play ' if self_play else ''}matchups {seed}"), [], []
+    maps, base = (RANKED_MAPS, 50_000_000) if self_play else (ROOMY_MAPS, 0)
     first = {(own, ai): rng.randrange(2) for own in range(12) for ai in range(12)}
     for k in range(rounds):
         for shift in rng.sample(range(12), 12):
             for own in rng.sample(range(12), 12):
                 ai, i = (own+shift) % 12, len(out)
                 if not deck:
-                    deck = rng.sample(ROOMY_MAPS, len(ROOMY_MAPS))
+                    deck = rng.sample(maps, len(maps))
                 side = (first[own, ai]+k) % 2
                 out.append(dict(name=f'{FACTIONS[own][7:]}-v-{FACTIONS[ai][7:]}-g{k}', map=deck.pop(), side=side,
-                                faction=FACTIONS[ai], own=FACTIONS[own], seed=MATCHUP_SEED+100_000*seed+i,
-                                match_id=TRAINING_MATCH_ID+500_000_000+100_000*seed+i))
+                                faction=FACTIONS[ai], own=FACTIONS[own], seed=MATCHUP_SEED+base+100_000*seed+i,
+                                match_id=TRAINING_MATCH_ID+500_000_000+base+100_000*seed+i,
+                                **({'self_play': True} if self_play else {})))
     return out
 
 
@@ -304,15 +309,17 @@ def export_rows(folder, game, profile, output, meta):
                          action_catalog=dict(path=str(catalog), sha256=file_sha256(catalog))))
     manifest = prepare_batch(native, output/'shards', rc.POLICY, action_catalog=catalog, workers=1,
                              manifest_name=f'.rl-{folder.name}.json', flat=True,
-                             type_aliases=mod_type_aliases(game['faction']))
+                             type_aliases=None if game.get('self_play') else mod_type_aliases(game['faction']))
     verify_prepared(manifest)
     prepared = json.loads(Path(manifest).read_text())['entries'][0]
-    ours = json.loads((folder/'summary.json').read_text(encoding='utf-8'))['controlled_players'][0]
-    exported = [e['player'] for e in prepared['index']['episodes']]
-    if exported != [ours]:
-        raise SystemExit(f'export holds players {exported}; expected only ours ({ours})')
-    ai = next(p['slot']+2 for p in header['players'] if p.get('ai'))
-    return dict(match_key=key, manifest=str(manifest), ai_player=ai, rows=prepared['index']['episodes'][0]['length'],
+    summary = json.loads((folder/'summary.json').read_text(encoding='utf-8'))
+    ours = summary['controlled_players']  # self-play: both sides
+    exported = sorted(e['player'] for e in prepared['index']['episodes'])
+    if exported != sorted(ours) or len(ours) != (2 if game.get('self_play') else 1):
+        raise SystemExit(f'export holds players {exported}; expected ours ({ours})')
+    other = (next(p for p in ours if p != our_player(game, summary)) if game.get('self_play') else
+             next(p['slot']+2 for p in header['players'] if p.get('ai')))
+    return dict(match_key=key, manifest=str(manifest), ai_player=other, rows=sum(e['length'] for e in prepared['index']['episodes']),
                 export_seconds=round(time.time()-started, 1), **checked)
 
 
@@ -374,9 +381,14 @@ def restat(output, mod, workers):
     print(json.dumps({'games': len(folders), 'failed': failed}))
 
 
-def outcome(folder):
+def our_player(game, summary):
+    """The engine player of the game's 'own' army: the only controlled one, or in self-play the learning side's."""
+    return summary['controlled_players'][game['side'] if game.get('self_play') else 0]
+
+
+def outcome(folder, game):
     summary = json.loads((folder/'summary.json').read_text(encoding='utf-8'))
-    reward = summary['rewards'][str(summary['controlled_players'][0])]
+    reward = summary['rewards'][str(our_player(game, summary))]
     if summary.get('ended') == 'hunted':  # the dozer curriculum's stop rule (evaluate_events --end-on-hunt)
         return summary, 'hunted'
     if summary['truncated']:
@@ -449,6 +461,8 @@ def main():
                         help='RL training games from index START (fresh seeds) instead of the fixed set')
     parser.add_argument('--matchups', type=int, metavar='ROUNDS',
                         help='Every army of ours against every AI army, ROUNDS times (matchup_games), instead of the fixed set')
+    parser.add_argument('--self-play', action='store_true',
+                        help='With --matchups: the checkpoint plays both sides (same settings, no script AI), on every ranked map')
     parser.add_argument('--matchups-seed', type=int, default=0, help='Another deal of maps, order and game seeds')
     parser.add_argument('--faction-apm', action='store_true',
                         help="The APM input of the army we play (play_head_to_head.FACTION_APM) instead of --apm")
@@ -503,6 +517,8 @@ def main():
     if (args.live_export and (not args.export or args.observation_format != 'binary')) or (
             args.check_live_export and not args.live_export):
         raise SystemExit('--live-export needs --export and binary observations; --check-live-export needs --live-export')
+    if args.self_play and (args.matchups is None or args.mod or args.end_on_hunt or args.max_dozers or args.no_cc_before):
+        raise SystemExit('--self-play goes with --matchups, without --mod or the dozer curriculum')
     if args.matchups is not None and args.training is not None:
         raise SystemExit('--matchups and --training are two lists of games: pass one')
     if (args.export or args.critic_snapshots) and args.training is None and args.matchups is None:
@@ -528,6 +544,7 @@ def main():
                 **({'mod_ini_sha256': {p.relative_to(mod).as_posix(): cycle.digest(p) for p in mod_files}} if mod else {}),
                 **({'training': args.training, 'export': args.export} if args.training is not None else {}),
                 **({'matchups_seed': args.matchups_seed, 'export': args.export} if args.matchups is not None else {}),
+                **({'self_play': True} if args.self_play else {}),
                 **({'faction_apm': True} if args.faction_apm else {}),
                 **({'delay_cap_ms': args.delay_cap_ms} if args.delay_cap_ms else {}),
                 **({'live_export': True} if args.live_export else {}),
@@ -583,7 +600,7 @@ def main():
     results_path = output/'results.json'
     results = {r['game']['name']: r for r in (cycle.load(results_path) or [])}
     weights = json.loads(Path(args.faction_weights).read_text(encoding='utf-8')) if args.faction_weights else None
-    pool = (matchup_games(args.matchups, args.matchups_seed) if args.matchups is not None else
+    pool = (matchup_games(args.matchups, args.matchups_seed, args.self_play) if args.matchups is not None else
             training_games(args.training, weights=weights, ranked=args.ranked_maps) if args.training is not None else games())
     if args.money_scales:  # fixed per collection, so a restarted collector draws the same scales
         scales = json.loads(Path(args.money_scales).read_text(encoding='utf-8'))
@@ -660,7 +677,11 @@ def main():
                            '--checkpoint', str(frozen), '--exe', str(live_engine),
                            '--observation-format', args.observation_format,
                            '--map', str(profile/'Maps'/game['map']/(game['map']+'.map')),
-                           '--opponent-kind', 'hard_ai', '--bot-faction', game['faction'],
+                           *(['--opponent-kind', 'policy', '--opponent-policy-faction', game['faction'],
+                              '--opponent-apm', str(game_apm(game['faction'], None if args.faction_apm else args.apm, args.faction_apm)),
+                              '--opponent-pace-bias', str(args.pace_bias),
+                              *(['--opponent-delay-cap-ms', str(args.delay_cap_ms)] if args.delay_cap_ms else [])]
+                             if args.self_play else ['--opponent-kind', 'hard_ai', '--bot-faction', game['faction']]),
                            '--learning-side', str(game['side']), '--seed', str(game['seed']),
                            '--max-frames', frames, '--ticks', '6', '--output', str(folder),
                            '--rating', str(args.rating), '--opponent-rating', str(args.opponent_rating),
@@ -700,7 +721,7 @@ def main():
                         todo.append(game)
                     continue
                 (folder/'game.json').write_text(json.dumps(game))
-                summary, engine_outcome = outcome(folder)
+                summary, engine_outcome = outcome(folder, game)
                 if engine_outcome == 'time limit' or args.export:
                     waiting.append(game)
                 else:
@@ -721,7 +742,7 @@ def main():
                 log.close()
                 del posting[name]
                 folder = output/'games'/name
-                summary, engine_outcome = outcome(folder)
+                summary, engine_outcome = outcome(folder, game)
                 if process.returncode or not (folder/'post.json').exists():
                     print(json.dumps({'event': 'post_failed', 'game': name, 'log': log.name}), flush=True)
                     record(game, folder, summary, engine_outcome)  # a time limit's verdict stays 'time limit'

@@ -2,7 +2,7 @@
 from collections import Counter
 import unittest
 
-from play_vs_hard_ai import FACTIONS, ROOMY_MAPS, matchup_games, tally
+from play_vs_hard_ai import FACTIONS, RANKED_MAPS, ROOMY_MAPS, matchup_games, our_player, tally
 
 
 class MatchupTests(unittest.TestCase):
@@ -25,6 +25,16 @@ class MatchupTests(unittest.TestCase):
             block = games[start:start+12]
             self.assertEqual(len({g['own'] for g in block}), 12)
             self.assertEqual(len({g['faction'] for g in block}), 12)
+
+    def test_self_play_has_games_of_its_own_on_every_ranked_map(self):
+        ours, against = matchup_games(4, self_play=True), matchup_games(4)
+        self.assertEqual({g['map'] for g in ours}, set(RANKED_MAPS))
+        self.assertEqual(set(Counter((g['own'], g['faction']) for g in ours).values()), {4})
+        for field in ('seed', 'match_id'):
+            self.assertFalse({g[field] for g in ours} & {g[field] for g in against})
+        # The 'own' army sits on the learning side's slot; against the script AI ours is the only controlled player.
+        self.assertEqual(our_player({'side': 1, 'self_play': True}, {'controlled_players': [2, 3]}), 3)
+        self.assertEqual(our_player({'side': 1}, {'controlled_players': [3]}), 3)
 
     def test_tally_counts_our_army_too(self):
         games = matchup_games(1)[:2]
