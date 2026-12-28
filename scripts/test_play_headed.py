@@ -80,5 +80,40 @@ class SkirmishWorkerTests(unittest.TestCase):
         self.assertEqual(sent[1]['actions'], {'2': [{'kind': 'view2'}]})
 
 
+class KeepReplaysTests(unittest.TestCase):
+    def test_each_game_is_kept_whole_and_an_old_one_is_not(self):
+        with tempfile.TemporaryDirectory() as folder:
+            replays, kept = Path(folder)/'Replays', Path(folder)/'kept'
+            replays.mkdir()
+            last = replays/'00000000.rep'
+            last.write_bytes(b'old'*900)
+            game = lambda name, size: bytes(96)+name*600+b'x'*size
+            # Each poll finds the next state of the file: game 1 growing, then game 2 over it.
+            states, stamp = [game(b'1', 0), game(b'1', 500), game(b'2', 0), game(b'2', 900)], [10**18]
+
+            def poll():
+                if not states:
+                    return 0
+                last.write_bytes(states.pop(0))
+                stamp[0] += 10**10
+                os.utime(last, ns=(stamp[0], stamp[0]))
+
+            class Clock:
+                tick = 0
+
+                @classmethod
+                def now(cls):
+                    cls.tick += 1
+                    return cls
+
+                @classmethod
+                def strftime(cls, form):
+                    return f'AI {cls.tick}.rep'
+            with mock.patch.object(play_headed.time, 'sleep'), mock.patch.object(play_headed, 'datetime', Clock):
+                names = play_headed.keep_replays(SimpleNamespace(poll=poll), replays, kept)
+            self.assertEqual(len(names), 2)
+            self.assertEqual(sorted((kept/n).read_bytes() for n in names), [game(b'1', 500), game(b'2', 900)])
+
+
 if __name__ == '__main__':
     unittest.main()

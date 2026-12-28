@@ -7,12 +7,14 @@ stub). Playtesting only: exports and simulations never use either. --training-en
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 
 import ground_distance
@@ -33,6 +35,12 @@ CHECKPOINT = CACHE/'cloud-runs/v18-loose/final/best.npz'
 BUILD = ROOT/'build/win32-vcpkg/GeneralsMD/Release/GeneralsOnlineZH.exe'
 PLAYTEST_BUILD = ROOT/'build/win32-vcpkg-playtest/GeneralsMD/Release/GeneralsOnlineZH.exe'
 PLAYTEST_GAME = ROOT/'replay-runtime/playtest'
+# Generals Online's current official release with our AI (branch ai-genonline-play, 28 Dec 2026): its game logic is that
+# release's, so its recordings play back on the official client. A new release that changes the logic needs a new port.
+OFFICIAL_RELEASE = '366BD4F4'  # genonline_conversion.RELEASES: v2026.12.5
+OFFICIAL_BUILD = ROOT.parent/'genonline-play/build/win32-vcpkg-playtest/GeneralsMD/Release/genonline_zerohour.exe'
+OFFICIAL_GAME = ROOT/'replay-runtime/genonline-play'
+OFFICIAL_REPLAYS = ROOT/'replay-watch/official'
 # The retail install's Miles Sound System DLL (the shared runtime ships a silent stub).
 REAL_MSS = Path(r'C:\Program Files\EA Games\Command and Conquer Generals Zero Hour\Command and Conquer Generals Zero Hour\mss32.dll')
 DEFAULT_MAP = PROFILE/'Maps/Tournament Desert/Tournament Desert.map'
@@ -58,6 +66,39 @@ def playtest_runtime():
         shutil.copyfile(REAL_MSS, target)
         marker.write_text('Playtest runtime (scripts/play_headed.py): headed play only, never exports or simulations.' + chr(10))
     return PLAYTEST_GAME
+
+
+def official_runtime():
+    """replay-runtime/genonline-play: the official release's data packs and libraries, with sound. Headed play only."""
+    import genonline_conversion as go
+    source = go.engine_path(OFFICIAL_RELEASE).parent
+    if not (OFFICIAL_GAME/'PLAYTEST_ONLY.txt').exists():
+        shutil.copytree(source, OFFICIAL_GAME, dirs_exist_ok=True, ignore=lambda d, names: [n for n in names if n.endswith('.exe')])
+        shutil.copyfile(REAL_MSS, OFFICIAL_GAME/'mss32.dll')
+        (OFFICIAL_GAME/'PLAYTEST_ONLY.txt').write_text('scripts/play_headed.py --official: headed play only.' + chr(10))
+    return OFFICIAL_GAME
+
+
+def keep_replays(process, folder, kept=OFFICIAL_REPLAYS):
+    """Copy each game's Last Replay to `kept` while the game runs (the next game overwrites it), under the time it began."""
+    kept.mkdir(parents=True, exist_ok=True)
+    names, sizes = {}, {p: p.stat().st_mtime_ns for p in folder.glob('00000000*.rep')}  # left by an earlier session
+    while True:
+        running = process.poll() is None
+        for path in folder.glob('00000000*.rep'):
+            try:
+                stamp, data = path.stat().st_mtime_ns, path.read_bytes()
+            except OSError:
+                continue  # being written
+            if sizes.get(path) == stamp or len(data) < 1024:
+                continue
+            sizes[path] = stamp
+            game = hashlib.sha256(data[96:600]).hexdigest()  # past the fields filled in at the end: date, map, seed, players
+            name = names.setdefault(game, datetime.now().strftime('AI %Y-%m-%d %H.%M.%S.rep'))
+            (kept/name).write_bytes(data)
+        if not running:
+            return sorted(names.values())
+        time.sleep(5)
 
 
 def mod_runtime(base, mod):
@@ -103,7 +144,7 @@ def army_apm(faction, given=None):
 
 
 def skirmish_worker(checkpoint, rating, device, apm, look_ms, pace_bias=0., longest_look_ms=None, delay_cap_ms=None,
-                    steadiness=None):
+                    steadiness=None, ini_crc=None):
     """The engine owns the process and sends one observation at a time, of one slot or (AI against AI) of both."""
     from evaluate_events import configure_timing
     from policy_checkpoints import actor_class, live_policy, load_policy
@@ -126,6 +167,8 @@ def skirmish_worker(checkpoint, rating, device, apm, look_ms, pace_bias=0., long
     policy, _, document = load_policy(checkpoint)
     policy.rating_input = (checkpoint.parent/'RATING_INPUT').is_file()
     deployment = document['metadata']['deployment']
+    if ini_crc is not None:  # another release's rules, declared by the launcher (--official)
+        deployment = {**deployment, 'engine_ini_crc': ini_crc}
     check_live_rules(ready, deployment)
     if ready['observation_policy']['version'] != OBSERVATION_VERSION or policy.config['placement_mode'] != 'fast':
         raise ValueError('Neural AI requires the current observation contract and fast build placement')
@@ -221,6 +264,9 @@ def main():
     parser.add_argument('--windowed', action='store_true', help='--skirmish: run in a window (default fullscreen)')
     parser.add_argument('--mod', type=Path, help="--skirmish: a script AI mod folder (INI/ + SkirmishScripts.scb), e.g. "
                                                   "'advanced AI/community-patch-port': the skirmish AI is the mod's")
+    parser.add_argument('--official', action='store_true', help="--skirmish: on Generals Online's current official release "
+                        '(its rules and balance), so that the recordings, kept in replay-watch/official, play in its client')
+    parser.add_argument('--ini-crc', type=int, help=argparse.SUPPRESS)
     parser.add_argument('--trajectory', action='store_true', help='Save the full observation and action log')
     parser.add_argument('--decisions', action='store_true',
                         help='Open a console that prints each look: game time, P(act), no-op or the order, '
@@ -232,7 +278,7 @@ def main():
         configure_gpu_cache()
     if args.worker:
         skirmish_worker(args.checkpoint.resolve(), args.rating, args.device, args.apm, args.look_ms, args.pace_bias,
-                        args.longest_look_ms, args.delay_cap_ms, args.delay_steadiness)
+                        args.longest_look_ms, args.delay_cap_ms, args.delay_steadiness, args.ini_crc)
         return
     if args.replay:
         session = args.replay.resolve()
@@ -244,21 +290,28 @@ def main():
         profile = session/'profile'
         shutil.copy2(session/'episode.rep', profile/'Replays/episode.rep')
     else:
-        args.build = args.build or (BUILD if args.training_engine else PLAYTEST_BUILD)
+        if args.official and (not args.skirmish or args.mod or args.training_engine):
+            parser.error('--official is for --skirmish, without --mod or --training-engine')
+        args.build = args.build or (OFFICIAL_BUILD if args.official else BUILD if args.training_engine else PLAYTEST_BUILD)
         if not args.build.is_file() or not args.checkpoint.is_file():
             parser.error(f'Expected a local engine at {args.build} and a checkpoint at {args.checkpoint}')
         if args.mod and not args.skirmish:
             parser.error('--mod applies to --skirmish')
-        runtime = GAME if args.training_engine else playtest_runtime()
+        runtime = official_runtime() if args.official else GAME if args.training_engine else playtest_runtime()
         engine = staged_engine(args.build.resolve(), mod_runtime(runtime, args.mod) if args.mod else runtime)
         if args.skirmish:
-            profile = isolation_profile(PROFILE, CACHE/'headed-play/skirmish-profile')
+            profile = isolation_profile(PROFILE, CACHE/('headed-play/official-profile' if args.official else 'headed-play/skirmish-profile'))
+            rules = []
+            if args.official:
+                import genonline_conversion as go
+                go.write_settings(OFFICIAL_RELEASE, profile)
+                rules = ['--ini-crc', str(int(go.RELEASES[OFFICIAL_RELEASE]['ini_crc'], 16))]
             os.environ['GENERALS_NEURAL_ACTOR'] = subprocess.list2cmdline([
                 sys.executable, '-B', str(Path(__file__).resolve()), '--worker',
                 '--checkpoint', str(args.checkpoint.resolve()), '--rating', str(args.rating), '--device', args.device,
                 '--look-ms', str(args.look_ms), '--longest-look-ms', str(args.longest_look_ms),
                 '--delay-cap-ms', str(args.delay_cap_ms), *([] if args.delay_steadiness is None else ['--delay-steadiness', str(args.delay_steadiness)]), '--pace-bias', str(args.pace_bias),
-                *([] if args.apm is None else ['--apm', str(args.apm)])])
+                *([] if args.apm is None else ['--apm', str(args.apm)]), *rules])
         else:
             if not args.map.is_file() or not 1 <= args.max_frames <= 3600000:
                 parser.error('A map file and a frame limit in 1..3600000 are required')
@@ -279,9 +332,14 @@ def main():
                 # The window can also close before an initial state is available.
                 print(f'Game closed. Session files are in {output.resolve()}', flush=True)
             return
-    subprocess.run([str(engine), *(['-win'] if args.windowed else []), '-quickstart', '-noshellmap',
-                    *ground_distance.engine_arguments()],
-                   cwd=engine.parent, env={**os.environ, PROFILE_ENV: str(profile)}, check=True)
+    command = [str(engine), *(['-win'] if args.windowed else []), '-quickstart', '-noshellmap',
+               *ground_distance.engine_arguments()]
+    if args.official:
+        process = subprocess.Popen(command, cwd=engine.parent, env={**os.environ, PROFILE_ENV: str(profile)})
+        for name in keep_replays(process, profile/'Replays'):
+            print(f'Replay kept: {OFFICIAL_REPLAYS/name}')
+        return
+    subprocess.run(command, cwd=engine.parent, env={**os.environ, PROFILE_ENV: str(profile)}, check=True)
 
 
 if __name__ == '__main__':
