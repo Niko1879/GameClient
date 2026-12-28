@@ -476,6 +476,9 @@ def main():
                         help="Also both players' 10 s snapshots for the learned critic (OUTPUT/critic)")
     parser.add_argument('--inference-address', action='append', metavar='HOST:PORT',
                         help='Use these inference servers (repeatable; key in GENERALS_INFERENCE_KEY) instead of a local one')
+    parser.add_argument('--servers', type=int, default=1,
+                        help='Local inference servers sharing the GPU, the games split between them. A server is one '
+                             'busy Python thread, the GPU mostly idle (28 Dec: 154 looks/s with 1, 246 with 2, 279 with 3)')
     parser.add_argument('--end-on-hunt', type=float, default=0.0, metavar='MINUTES',
                         help='RL dozer curriculum: a game whose player is locked out (no dozer, no Command Center) '
                              "before this minute ends there, outcome 'hunted' (evaluate_events --end-on-hunt); 0: never")
@@ -517,6 +520,8 @@ def main():
     if (args.live_export and (not args.export or args.observation_format != 'binary')) or (
             args.check_live_export and not args.live_export):
         raise SystemExit('--live-export needs --export and binary observations; --check-live-export needs --live-export')
+    if args.servers < 1:
+        raise SystemExit('--servers: at least 1')
     if args.self_play and (args.matchups is None or args.mod or args.end_on_hunt or args.max_dozers or args.no_cc_before):
         raise SystemExit('--self-play goes with --matchups, without --mod or the dozer curriculum')
     if args.matchups is not None and args.training is not None:
@@ -615,15 +620,21 @@ def main():
             waiting.append(json.loads((folder/'game.json').read_text(encoding='utf-8')))
             todo = [g for g in todo if g['name'] != folder.name]
     frames = str(round(args.minutes*60*FPS))
-    server = None
+    servers = []
     if args.inference_address:
         addresses = args.inference_address
     elif todo:
         import secrets
         from inference_server import KEY_ENV
         os.environ[KEY_ENV] = secrets.token_hex(16)
-        server = start_inference_server(args, output, [frozen], 'a')
-        addresses = [server[2]]
+        try:
+            for index in range(args.servers):
+                servers.append(start_inference_server(args, output, [frozen], f'a{index or ""}'))
+        except BaseException:
+            for process, *_ in servers:
+                process.kill()
+            raise
+        addresses = [address for *_, address in servers]
 
     def hunt_rule(game):
         """The game's --end-on-hunt minute (0: plays to the end)."""
@@ -760,8 +771,8 @@ def main():
             if process.poll() is None:
                 process.kill()
             log.close()
-        if server is not None:
-            server[0].kill(); server[0].wait(); server[1].close()
+        for process, log, _ in servers:
+            process.kill(); process.wait(); log.close()
     (output/'DONE').touch()
     print(json.dumps({'event': 'all_games_done', **tally(results), 'results': str(results_path)}), flush=True)
 

@@ -44,12 +44,52 @@ def entity_count(encoded):
     return len(encoded['ids'])
 
 
+class UnitPointer:
+    """The unit head's loop (TorchPolicyV3's unit_keys, unit_query, unit_step, unit_logits, unit_add) for one look on the
+    CPU. An order picks its units one at a time, each pick waiting for the last: on the GPU that was two calls and a
+    transfer per unit, for a 32-wide LSTM and pointer that NumPy finishes sooner (28 Dec 2026)."""
+
+    def __init__(self, model):
+        from torch_policy_v3 import SELECTED_UNIT_DIVISOR
+        names = ('query_w', 'query_b', 'lstm_input_w', 'lstm_hidden_w', 'lstm_b', 'score_q_w', 'score_k_w', 'score_b',
+                 'end_key', 'action_embedding', 'ar_w', 'ar_b')
+        self.weights = {name: self.array(model.weights['unit_'+name].detach()) for name in names}
+        self.divisor = SELECTED_UNIT_DIVISOR
+
+    @staticmethod
+    def array(tensor):
+        """In the model's own precision (single for a half-precision model, which NumPy has no fast arithmetic for)."""
+        return (tensor.float() if tensor.element_size() < 4 else tensor).cpu().numpy()
+
+    def begin(self, context, keys, action):
+        p = self.weights
+        zeros = np.zeros(len(p['query_b']), dtype=p['query_b'].dtype)
+        return {'context': context, 'keys': keys, 'state': (zeros, zeros), 'action': p['action_embedding'][action],
+                'projected': np.concatenate([keys, p['end_key'].reshape(1, -1)]) @ p['score_k_w']+p['score_b']}
+
+    def scores(self, unit):
+        import torch
+        p, (h, c) = self.weights, unit['state']
+        query = np.maximum(unit['context'], 0) @ p['query_w']+p['query_b']
+        i, f, g, o = np.split(query @ p['lstm_input_w']+h @ p['lstm_hidden_w']+p['lstm_b'], 4)
+        sigmoid = lambda x: 1/(1+np.exp(-x))
+        c = sigmoid(f)*c+sigmoid(i)*np.tanh(g)
+        h = sigmoid(o)*np.tanh(c)
+        logits = np.tanh(unit['projected']+h @ p['score_q_w']) @ unit['action']
+        return torch.from_numpy(logits), {**unit, 'state': (h, c)}
+
+    def add(self, unit, index):
+        p = self.weights
+        return {**unit, 'context': unit['context']+(unit['keys'][index]/self.divisor) @ p['ar_w']+p['ar_b']}
+
+
 class Batched:
     """A TorchLivePolicy whose network body runs for many looks at once."""
 
     def __init__(self, live):
         self.live = live
         self.memories, self.next_token = {}, 1
+        self.units = UnitPointer(live.model)
 
     def bodies(self, encoded, memories):
         """Per look, what the policy's _trunk would return for it alone."""
@@ -93,6 +133,15 @@ class Batched:
         while True:
             waiting = {}
             for run in runs:
+                # Picking units one by one: small steps, here and now (UnitPointer), not a GPU round trip each.
+                while 'request' in run and run['request'][0] in ('_unit_scores', '_unit_add'):
+                    name, call = run.pop('request')
+                    try:
+                        answer = self.units.scores(call[1]) if name == '_unit_scores' else self.units.add(*call[1:])
+                    except Exception:
+                        run['error'] = traceback.format_exc()
+                    else:
+                        self._advance(run, answer)
                 if 'request' in run:
                     waiting.setdefault(run['request'][0], []).append(run)
             if not waiting:
@@ -105,7 +154,7 @@ class Batched:
                     replies = []
                     for call in calls:
                         try:
-                            replies.append((True, getattr(live, name)(*call)))
+                            replies.append((True, self.head_batch(name, [call])[0]))
                         except Exception:
                             replies.append((False, traceback.format_exc()))
                 else:
@@ -160,27 +209,12 @@ class Batched:
         def actions(index=1):
             return model.indices([call[index] for call in calls])
         if name == '_unit_begin':
+            # What UnitPointer needs of each look, in one transfer.
             context = model.unit_context(cores, actions())
-            projected = model.unit_keys(padded([t['keys'] for t in trunks]))  # (looks, longest+1, a): end token last
-            zeros = cores.new_zeros((1, model.widths['unit_query']))
-            return [{'context': context[i:i+1], 'state': (zeros, zeros), 'action': model.indices([call[1]]),
-                     'keys': torch.cat([projected[i:i+1, :n], projected[i:i+1, longest:]], dim=1)}
-                    for i, (call, n) in enumerate(zip(calls, counts))]
-        if name == '_unit_scores':
-            units = [call[1] for call in calls]
-            state = model.unit_step(model.unit_query(torch.cat([u['context'] for u in units])),
-                                    tuple(torch.cat([u['state'][k] for u in units]) for k in range(2)))
-            keys = cores.new_zeros((len(units), longest+1, units[0]['keys'].shape[-1]))
-            for i, (u, n) in enumerate(zip(units, counts)):
-                keys[i, :n], keys[i, longest] = u['keys'][0, :n], u['keys'][0, n]
-            logits = model.unit_logits(state[0], keys, torch.cat([u['action'] for u in units])).cpu()
-            return [(torch.cat([logits[i, :n], logits[i, longest:]]),
-                     {**u, 'state': (state[0][i:i+1], state[1][i:i+1])}) for i, (u, n) in enumerate(zip(units, counts))]
-        if name == '_unit_add':
-            units = [call[1] for call in calls]
-            context = model.unit_add(torch.cat([u['context'] for u in units]),
-                                     torch.cat([t['keys'][:, index] for t, (_, _, index) in zip(trunks, calls)]))
-            return [{**u, 'context': context[i:i+1]} for i, u in enumerate(units)]
+            flat = self.units.array(torch.cat([context.reshape(-1)]+[t['keys'][0].reshape(-1) for t in trunks]))
+            width, size = context.shape[1], trunks[0]['keys'].shape[-1]
+            keys = np.split(flat[len(calls)*width:].reshape(-1, size), np.cumsum(counts)[:-1])
+            return [self.units.begin(flat[i*width:(i+1)*width], keys[i], call[1]) for i, call in enumerate(calls)]
         if name == '_selection_summary':
             chosen = [call[1] or [0] for call in calls]
             width = max(len(c) for c in chosen)
