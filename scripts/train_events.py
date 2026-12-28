@@ -87,7 +87,12 @@ class RowWeights:
     row's advantage normalised over the update's snapshots ((A-mean)/std); term min(rho A, clip(rho, 1-e, 1+e) A),
     and for A < 0 at least ppo_dual x A (dual-clip PPO, Ye et al. 2020: a negative advantage on an action already
     far more likely than before cannot drive an unbounded step). Human rows keep their weighted NLL; the KL term is
-    unchanged."""
+    unchanged.
+
+    Waits (28 Dec 2026; dataset entries with 'drawn_waits'): the delay head is one more head, on the bins the policy
+    drew. "delay_into_core" true lets its gradient shape the shared core. "rate_weight" w > 0 (needs kl_reference) holds
+    the order rate: per microbatch, w x its orders x log(mean expected wait / the reference's mean on the same
+    orders)^2. The mean over many orders is held, not each wait: quicker in a fight is paid for in a quiet moment."""
 
     KL_HUBER = 4.0
 
@@ -107,6 +112,10 @@ class RowWeights:
         self.ppo_clip = float(document.get('ppo_clip', 0.2))
         self.ppo_dual = float(document.get('ppo_dual', 3.0))
         self.ppo_old = document.get('ppo_old')
+        self.delay_into_core = bool(document.get('delay_into_core', False))
+        self.rate_weight = float(document.get('rate_weight', 0.))
+        if self.rate_weight > 0 and not (self.kl_weight > 0 and self.weighting == 'ppo'):
+            raise ValueError('rate_weight needs ppo and kl_weight')
         if self.weighting == 'ppo' and not self.ppo_old:
             raise ValueError('ppo needs ppo_old')
         self.games = {key: {str(player): self.advantages(float(side['reward']), side['frames'], side['values'],
@@ -487,6 +496,8 @@ class EventLearner:
         the model's own weights gives the model's own log-probabilities (PPO's ratio starts at 1)."""
         torch = self.torch
         reference = self.kl_model if which == 'kl' else self.old_model
+        if which == 'kl':
+            self.reference_waits = []  # Per microbatch: the mean waits the reference expects (rate_weight).
         from torch_training_inputs import teacher_heads
 
         def encode(staged, selection):
@@ -494,8 +505,11 @@ class EventLearner:
                 return reference.encode_inputs(staged, selection)
 
         def score(core, out, part, position):
-            by_head = teacher_heads(reference, core, {'keys': out['keys'], 'summary': out['summary'], 'map': out['map'],
-                                                      **position}, part['plan'], loss_only=True)['by_head']
+            output = teacher_heads(reference, core, {'keys': out['keys'], 'summary': out['summary'], 'map': out['map'],
+                                                      **position}, part['plan'], loss_only=True)
+            by_head = output['by_head']
+            if which == 'kl':
+                self.reference_waits.append(output.get('expected_waits'))
             return ({name: value.float() for name, value in by_head.items()} if heads else sum(by_head.values()).float())
         with torch.no_grad():
             if reference.memory_free:
@@ -619,7 +633,7 @@ class EventLearner:
             ppo = train and parts and self.old_model is not None and self.row_weights is not None
             old_logp = self.reference_logp(parts, staged_parts, selections, positions, prepared, which='old',
                                            split=split, heads=True) if ppo else None
-            kl_sums, ppo_sums, kl_rows_by_part = [], [], []
+            kl_sums, ppo_sums, kl_rows_by_part, rate_sums = [], [], [], []
             for index, (part, position) in enumerate(zip(parts, positions)):
                 rows, plan = part['rows'], part['plan']
                 if memory_free:
@@ -663,7 +677,13 @@ class EventLearner:
                         kl_rows_by_part.append((rows, heads, torch.stack(
                             [penalty.detach(), games]+[(reference[name]-output['by_head'][name].detach().float())*games
                                                        for name in heads])))
-                    self.scaler.scale(weighted.sum()/rows_total).backward()
+                    objective = weighted.sum()
+                    if kl and output.get('expected_waits') is not None:
+                        waits, usual = output['expected_waits'], self.reference_waits[index]
+                        drift = (waits.mean()/usual.mean()).log()
+                        objective = objective+self.row_weights.rate_weight*len(waits)*drift**2
+                        rate_sums.append(torch.stack([waits.detach().sum(), usual.sum()]))
+                    self.scaler.scale(objective/rows_total).backward()
                     if not memory_free:
                         pieces.append(rows_core.grad)
                 else:
@@ -727,6 +747,8 @@ class EventLearner:
             totals['kl_rows'] += int(kl_rows)
         if train and kl_rows_by_part:
             self._kl_breakdown(totals, kl_rows_by_part)
+        if train and rate_sums:  # Mean expected wait, here and the reference's: their ratio is the order rate's drift.
+            totals['expected_wait'], totals['reference_wait'] = torch.stack(rate_sums).sum(dim=0).cpu().tolist()
         if train and ppo_sums:  # One transfer: game rows, rows any head clipped, decision |log ratio|, objective.
             rows_, clipped, drift, objective = torch.stack(ppo_sums).sum(dim=0).cpu().tolist()
             totals['ppo_rows'] += int(rows_)
@@ -1345,6 +1367,7 @@ def train(args, ranks=None):
             learner.set_kl_reference(learner.row_weights.kl_reference)
         if learner.row_weights.weighting == 'ppo':
             learner.set_old_policy(learner.row_weights.ppo_old)
+        learner.model.delay_shapes_core = learner.row_weights.delay_into_core
     if ranks.world > 1:  # Same seed or checkpoint: every rank must start from identical weights.
         weights = hashlib.sha256()
         for name in sorted(reference.parameters):

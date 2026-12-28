@@ -198,9 +198,11 @@ class AlphaStarTorchPolicy(TorchPolicyV3):
         return (hidden @ p['pace_w']+p['pace_b'])[..., 0]
 
     def delay_logits(self, core, actions):
-        """Per row, over delay_edges' bins: the time to the next order after this one. Segregated, as pace."""
+        """Per row, over delay_edges' bins: the time to the next order after this one. Segregated, as pace, but in RL
+        (delay_shapes_core, train_events.RowWeights 'delay_into_core'), where when to act is learnt with what to do."""
         p = self.weights
-        hidden = F.relu(core.detach() @ p['delay_hidden_w']+p['delay_hidden_b']+p['delay_action_embedding'][actions])
+        core = core if getattr(self, 'delay_shapes_core', False) else core.detach()
+        hidden = F.relu(core @ p['delay_hidden_w']+p['delay_hidden_b']+p['delay_action_embedding'][actions])
         return hidden @ p['delay_w']+p['delay_b']
 
     def action_logits(self, core):

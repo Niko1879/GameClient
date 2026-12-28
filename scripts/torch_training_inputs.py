@@ -295,6 +295,10 @@ def teacher_heads(model, core, bundle, plan, *, loss_only=False, position_metric
         outputs['by_head']['pace'] = pace_loglikelihood(model, core, inputs, batch)
         if config.get('delay_bins'):
             outputs['by_head']['delay'] = delay_loglikelihood(model, core, actions, inputs, batch)
+    if paced and 'drawn_rows' in plan['values']:
+        logp, waits = drawn_wait_loglikelihood(model, core, actions, inputs, batch)
+        outputs['by_head']['delay'] = outputs['by_head'].get('delay', 0)+logp
+        outputs['expected_waits'] = waits
     if (position_metrics or not loss_only) and not paced:
         with torch.no_grad():
             wait = cap_logits(logits, inputs['decision_mask']).masked_fill(
@@ -431,6 +435,21 @@ def delay_loglikelihood(model, core, actions, inputs, batch):
         1, chosen[:, None], share.log()[:, None])
     loglik = torch.where(inputs['pace_observed'].float() > 0, observed, (logp+weights).logsumexp(dim=1))
     return torch.zeros(batch, dtype=loglik.dtype, device=loglik.device).index_add(0, rows, loglik)
+
+
+def drawn_wait_loglikelihood(model, core, actions, inputs, batch):
+    """(per row, zero off RL games' orders: log p of the wait drawn after the order; per such order: the mean wait the
+    head expects, in the player's mean orders, for the order-rate budget). Bins as live play draws from them
+    (event_policy._delay): even in log time, the open end bins half and one and a half times their edge."""
+    from network_alphastar import DELAY_LOW, delay_edges
+    rows = inputs['drawn_rows']
+    logp = model.delay_logits(core[rows], actions[rows]).float().log_softmax(dim=1)
+    edges = delay_edges(model.config['delay_bins'])
+    edges = torch.tensor([DELAY_LOW/2, *edges, edges[-1]*1.5], dtype=torch.float32, device=core.device)
+    centres = (edges[1:]-edges[:-1])/(edges[1:]/edges[:-1]).log()
+    chosen = logp.gather(1, inputs['drawn_bins'][:, None])[:, 0]
+    return (torch.zeros(batch, dtype=chosen.dtype, device=chosen.device).index_add(0, rows, chosen),
+            logp.exp() @ centres)
 
 
 def head_losses(model, rows, by_head, counts, factors=None):

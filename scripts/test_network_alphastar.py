@@ -229,6 +229,86 @@ class PacedNetworkTests(AlphaStarNetworkTests):
         self.assertIsNone(core.grad)  # never shapes the core
         self.assertGreater(float(model.weights['delay_action_embedding'].grad.abs().sum()), 0)
 
+    def rl_learner(self, folder, waits, **document):
+        """(learner, rows) for a PPO update on this fixture's rows as one RL game, the delay head on the drawn waits."""
+        from train_events import RowWeights
+        import json
+        from pathlib import Path
+        policy = NeuralPolicy({**self.config, 'delay_bins': 32}, self.seed)
+        policy.parameters['delay_w'].data[:] = np.random.default_rng(3).normal(0, .1, policy.parameters['delay_w'].data.shape)
+        rows = [{**{k: v for k, v in row.items() if k != 'delay'}, 'match_key': 'g', 'player': 2, 'frame': 100*i, 'apm': None,
+                 **({'drawn_wait': waits} if row['target']['kind'] != 'wait' else {})} for i, row in enumerate(self.rows)]
+        path = Path(folder)/'rl.json'
+        path.write_text(json.dumps({'human_weight': 0., 'weighting': 'ppo', 'ppo_old': 'old', 'kl_weight': 1e-6, 'kl_reference': 'ref',
+                                    **document, 'games': {'g': {'2': {'reward': 1., 'frames': [150, 250], 'values': [.9, .2]}}}}))
+        learner = EventLearner(policy)
+        learner.row_weights = RowWeights(path)
+        learner.row_weights.mean, learner.row_weights.scale = 0., 1.
+        learner.row_weights.games = {'g': {'2': (np.array([0]), np.array([1., 1.]))}}  # every order was a good one
+        learner.model.delay_shapes_core = learner.row_weights.delay_into_core
+        from torch_policy_v3 import torch_policy
+        learner.old_model, learner.kl_model = (
+            torch_policy(policy, device='cpu', dtype=learner.model.dtype) for _ in range(2))
+        return learner, rows
+
+    def test_rl_makes_the_waits_it_drew_likelier(self):
+        from training_preparation import prepare_update
+        with tempfile.TemporaryDirectory() as folder:
+            learner, rows = self.rl_learner(folder, 20)
+            prepared = lambda: prepare_update(learner.model, rows, learner.pair_budget)
+            part, = prepared()['microbatches']
+            self.assertNotIn('pace', part['plan']['categories'])  # it draws nothing in play: no term in RL
+            orders = [i for i, row in enumerate(part['rows']) if row['target']['kind'] != 'wait']
+            self.assertEqual(sorted(part['plan']['categories']['delay']), orders)
+            # Ratio 1, every advantage +1: the drawn bin's bias rises and the rest fall. (The odds themselves also move
+            # with the core, which the other heads' terms step at the same time.)
+            def step(advantage):
+                learner, rows = self.rl_learner(folder, 20)
+                learner.row_weights.games['g']['2'] = (np.array([0]), np.array([advantage, advantage]))
+                before = learner.model.weights['delay_b'].detach().clone()
+                learner.run(prepare_update(learner.model, rows, learner.pair_budget), train=True)
+                return (learner.model.weights['delay_b'].detach()-before).numpy()
+            for sign in (1., -1.):
+                moved = step(sign)*sign
+                self.assertGreater(moved[20], 0)
+                self.assertTrue((np.delete(moved, 20) < 0).all())
+            # And with the core held still, the drawn waits themselves.
+            learner, rows = self.rl_learner(folder, 20)
+            core = torch.randn((3, self.config['widths']['core']), dtype=learner.model.dtype)
+            actions = torch.arange(3)
+            odds = lambda: float(learner.model.delay_logits(core, actions).log_softmax(dim=1)[:, 20].detach().sum())
+            before = odds()
+            for _ in range(5):
+                learner.run(prepare_update(learner.model, rows, learner.pair_budget), train=True)
+            self.assertGreater(odds(), before)
+
+    def test_waits_shape_the_core_only_when_asked(self):
+        from training_preparation import prepare_update
+        gradients = {}
+        for into_core in (False, True):
+            with tempfile.TemporaryDirectory() as folder:
+                learner, rows = self.rl_learner(folder, 20, delay_into_core=into_core)
+                part, = prepare_update(learner.model, rows, learner.pair_budget)['microbatches']
+                output = learner.model.teacher_heads(None, None, *learner.model.events(prepared=part), plan=part['plan'])
+                output['by_head']['delay'].sum().backward()
+                gradient = learner.model.weights['core_hidden_w'].grad if 'core_hidden_w' in learner.model.weights else \
+                    learner.model.weights['core_in_w'].grad
+                gradients[into_core] = 0. if gradient is None else float(gradient.abs().sum())
+        self.assertEqual(gradients[False], 0)
+        self.assertGreater(gradients[True], 0)
+
+    def test_the_rate_budget_pulls_the_mean_wait_back(self):
+        from training_preparation import prepare_update
+        ratios = {}
+        for weight in (0., 50.):
+            with tempfile.TemporaryDirectory() as folder:
+                learner, rows = self.rl_learner(folder, 28, rate_weight=weight)  # long waits are rewarded
+                for _ in range(12):
+                    totals = learner.run(prepare_update(learner.model, rows, learner.pair_budget), train=True)
+                ratios[weight] = totals['expected_wait']/totals['reference_wait']
+        self.assertGreater(ratios[0.], 1)
+        self.assertLess(abs(math.log(ratios[50.])), abs(math.log(ratios[0.])))
+
     def test_the_delay_head_leaves_every_other_weight_alone(self):
         from training_preparation import prepare_update
         plain = NeuralPolicy(self.config, self.seed)

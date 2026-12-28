@@ -408,7 +408,8 @@ MIN_DELAY_TICKS = 1
 def pace_plan(plan, rows, delay=False):
     """network='paced': each row's own order rate (per second; the play default when unknown) and the pace head's
     rows (orders with a known own pace) with their delay to the next order in seconds and whether it was observed
-    (False: at least that long; event_dataset.delay_targets). delay: the delay head trains on the same rows."""
+    (False: at least that long; event_dataset.delay_targets). delay: the delay head trains on the same rows, and on the
+    waits RL games drew (row 'drawn_wait')."""
     from generals_policy import PLAY_APM
     rate = np.asarray([(row.get('apm') or PLAY_APM)/60 for row in rows])
     scored = [i for i, row in enumerate(rows) if row.get('delay') and row.get('apm')]
@@ -420,6 +421,11 @@ def pace_plan(plan, rows, delay=False):
         plan['categories']['pace'] = np.asarray(scored, dtype=np.int64)
         if delay:
             plan['categories']['delay'] = plan['categories']['pace']
+    drawn = [i for i, row in enumerate(rows) if row.get('drawn_wait') is not None] if delay else []
+    if drawn:  # RL games' orders: the bin the policy drew. Never the pace head's rows: it draws nothing in play.
+        plan['values'].update(drawn_rows=(np.asarray(drawn, dtype=np.int64), 'int64'),
+                              drawn_bins=(np.asarray([rows[i]['drawn_wait'] for i in drawn], dtype=np.int64), 'int64'))
+        plan['categories']['delay'] = np.asarray(sorted(scored+drawn), dtype=np.int64)
 
 
 def prepare_update(spec, rows, pair_budget):
