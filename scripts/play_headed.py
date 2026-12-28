@@ -76,6 +76,8 @@ def official_runtime():
         shutil.copytree(source, OFFICIAL_GAME, dirs_exist_ok=True, ignore=lambda d, names: [n for n in names if n.endswith('.exe')])
         shutil.copyfile(REAL_MSS, OFFICIAL_GAME/'mss32.dll')
         (OFFICIAL_GAME/'PLAYTEST_ONLY.txt').write_text('scripts/play_headed.py --official: headed play only.' + chr(10))
+    if not (OFFICIAL_GAME/'MSS').exists():  # Miles' decoders and 3D providers: without them the game is silent
+        shutil.copytree(GAME/'MSS', OFFICIAL_GAME/'MSS')
     return OFFICIAL_GAME
 
 
