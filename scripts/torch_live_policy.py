@@ -15,6 +15,8 @@ from torch_policy_v3 import torch_policy
 class TorchLivePolicy(NeuralPolicy):
     """NeuralPolicy.decide with every network step on PyTorch (batch 1), via TorchPolicyV3's
     batched functions: the training equations, so live play and the learner cannot drift apart."""
+    mask_cache_rows = 32  # An inference server's batch.
+
     def __init__(self, reference, *, device='cuda', dtype=torch.float32):
         if torch.device(device).type == 'cuda' and not torch.cuda.is_available():
             raise RuntimeError('GPU inference requires a PyTorch installation with a working ROCm or CUDA device')
@@ -24,6 +26,7 @@ class TorchLivePolicy(NeuralPolicy):
         # (torch) copy of the model (28 Nov: the float64 copy was ~0.75 GB of a deep game's RAM).
         self.model.reference = NeuralPolicy(reference.config, parameters=False)
         self.model.reference.snapshot_rate = reference.snapshot_rate
+        self.model.reference.mask_cache_rows = self.mask_cache_rows
         # The live actor applies the checkpoint's rating switch when it prepares the row.
         self.model.config = {**self.config, 'rating_input': True}
         self.parameters = self.model.weights

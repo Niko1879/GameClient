@@ -302,7 +302,7 @@ class EventActor:
                 steadiness = self.steadiness or 1.
                 self.wait_left = self.rng.gamma(steadiness, 1/steadiness)
             else:
-                from network_alphastar import DELAY_LOW, delay_edges
+                from generals_policy import DELAY_LOW, delay_edges
                 edges = delay_edges(len(odds))
                 edges = [DELAY_LOW/2, *edges, edges[-1]*1.5]
                 bin_ = int(self.rng.choice(len(odds), p=np.asarray(odds)/sum(odds)))

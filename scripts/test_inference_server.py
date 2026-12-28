@@ -47,6 +47,20 @@ class BatchedInferenceTests(unittest.TestCase):
         self.encoded = looks(self.policy, self.observation, self.terrain)
         self.assertGreater(len({len(e['ids']) for e in self.encoded}), 1)
 
+    def test_live_play_keeps_only_the_looks_it_is_deciding(self):
+        # 28 Dec 2026: a game's process held its last 160 looks per side (516 MB), and torch for one list of numbers.
+        live = live_policy(self.policy, device='cpu', dtype=torch.float64)
+        for policy in (live, live.model.reference):
+            for _ in range(policy.mask_cache_rows+5):
+                policy.live_mask(dict(self.encoded[0]))
+            self.assertEqual(len(policy._masks.recent), policy.mask_cache_rows)
+        self.assertLess(live.mask_cache_rows, self.policy.mask_cache_rows)
+        import subprocess
+        import sys
+        code = ("import sys, event_policy, evaluate_events, inference_server; from generals_policy import delay_edges; "
+                "delay_edges(32); sys.exit('torch' in sys.modules)")
+        self.assertEqual(subprocess.run([sys.executable, '-B', '-c', code], cwd=Path(__file__).parent).returncode, 0)
+
     def test_a_batch_decides_each_look_as_it_would_alone(self):
         self.batch_matches_alone()
 

@@ -386,6 +386,8 @@ def remote_policy(address, checkpoint):
     from generals_policy import NeuralPolicy
 
     class RemotePolicy(NeuralPolicy):
+        mask_cache_rows = 2  # One look at a time.
+
         def __init__(self):
             super().__init__(info['config'], parameters=False)
             self.snapshot_rate = info['snapshot_rate']

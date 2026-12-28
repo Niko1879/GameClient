@@ -299,15 +299,20 @@ class PacedNetworkTests(AlphaStarNetworkTests):
 
     def test_the_rate_budget_pulls_the_mean_wait_back(self):
         from training_preparation import prepare_update
-        ratios = {}
-        for weight in (0., 50.):
+        drifts = {}
+        for weight in (0., 5.):
             with tempfile.TemporaryDirectory() as folder:
-                learner, rows = self.rl_learner(folder, 28, rate_weight=weight)  # long waits are rewarded
-                for _ in range(12):
+                learner, rows = self.rl_learner(folder, 20, rate_weight=weight, delay_into_core=True)
+                learner.row_weights.games['g']['2'] = (np.array([0]), np.array([0., 0.]))  # nothing else pulls
+                with torch.no_grad():
+                    learner.model.weights['delay_b'][24:] += .5  # waits have drifted longer than the reference's
+                drifts[weight] = []
+                for _ in range(40 if weight else 8):  # Adam overshoots before it settles
                     totals = learner.run(prepare_update(learner.model, rows, learner.pair_budget), train=True)
-                ratios[weight] = totals['expected_wait']/totals['reference_wait']
-        self.assertGreater(ratios[0.], 1)
-        self.assertLess(abs(math.log(ratios[50.])), abs(math.log(ratios[0.])))
+                    drifts[weight].append(math.log(totals['expected_wait']/totals['reference_wait']))
+        self.assertGreater(drifts[0.][0], .05)
+        self.assertGreater(drifts[0.][-1], .8*drifts[0.][0])  # stays drifted without it
+        self.assertLess(max(map(abs, drifts[5.][-4:])), .3*drifts[5.][0])
 
     def test_the_delay_head_leaves_every_other_weight_alone(self):
         from training_preparation import prepare_update

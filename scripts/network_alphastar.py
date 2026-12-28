@@ -28,6 +28,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+from generals_policy import DELAY_LOW, delay_edges  # noqa: F401 (there: a game's process draws waits without torch)
 from generals_policy import LOCATION_BLOCKS, LOGIT_CAP, MAP_POOL, MAP_RESIDUAL_BLOCKS, MAP_STAGES, SCATTER_SCALE, \
     SCATTER_VOLUME, UNDER_ATTACK_COLUMN, location_stages
 from torch_policy_v3 import TorchPolicyV3
@@ -72,17 +73,6 @@ ACTION_BLOCKS, ACTION_WIDTH = 16, 256
 SKIP = 32
 # Pace: the hidden width of its own small network.
 PACE_HIDDEN = 256
-# Config 'delay_bins' (model-only; absent: no such head): the action delay itself (user, 28 Dec 2026), a distribution
-# over the time to the player's next order, in their own mean orders (seconds x own orders/s), given the order just
-# made (AlphaStar's delay head reads its action too). Bin 0 is below DELAY_LOW, the last above DELAY_HIGH, log-even between.
-DELAY_LOW, DELAY_HIGH = .02, 10.
-
-
-def delay_edges(bins):
-    """The bins-1 inner edges."""
-    if type(bins) is not int or not 8 <= bins <= 128:
-        raise ValueError('delay_bins must be in 8..128')
-    return [DELAY_LOW*(DELAY_HIGH/DELAY_LOW)**(i/(bins-2)) for i in range(bins-1)]
 # Movement: relevance heads and their width, whole-map attention heads.
 RELEVANCE_HEADS, RELEVANCE_WIDTH, CELL_HEADS = 8, 32, 4
 
