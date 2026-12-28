@@ -100,10 +100,15 @@ RANKED_MAPS = (
     '[RANK] Vendetta ZH v1',
     '[RANK] ZH Carrier is Over v2',
 )
+# Ranked maps with too little room for the Advanced AI's buildings (user, 28 Dec 2026): of 2,747 kept games, 7-41% had
+# it on $20,000 unspent at 7 minutes there, from both starts, 0-13% (18% at worst) elsewhere. A win there says little.
+CRAMPED_MAPS = ('[RANK] Blue Hole ZH v1', '[RANK] Arctic Arena ZH v1', '[RANK] TD NoBugsCars ZH v1',
+                '[RANK] Blossoming Valley ZH v1', '[RANK] ZH Carrier is Over v2', '[RANK] Liquid Gold ZH v2')
+ROOMY_MAPS = tuple(name for name in RANKED_MAPS if name not in CRAMPED_MAPS)
 SEEDS = 2
 FPS = 60
 START_RAM, STOP_RAM = 3*1024**3, 1024**3
-TRAINING_SEED, TRAINING_MATCH_ID = 3_000_000, 9_100_000_000
+TRAINING_SEED, TRAINING_MATCH_ID, MATCHUP_SEED = 3_000_000, 9_100_000_000, 50_000_000
 DEFAULT_CRITIC = ROOT/'.cache/rl-ai/critic.json'
 STATS_EXE = 'engine-stats.exe'
 
@@ -138,6 +143,26 @@ def training_games(start, count=100_000, weights=None, ranked=False):
             f = FACTIONS.index(random.Random(TRAINING_SEED+i).choices(names, [weights[n] for n in names])[0])
         out.append(dict(name=f'{FACTIONS[f][7:]}-m{m}-a{side}-t{i}', map=(RANKED_MAPS if ranked else MAPS)[m], side=side, faction=FACTIONS[f],
                         seed=TRAINING_SEED+i, match_id=TRAINING_MATCH_ID+i))
+    return out
+
+
+def matchup_games(rounds, seed=0):
+    """Every one of our 12 armies against every AI army, `rounds` times (user, 28 Dec 2026: 144 matchups, one deck, no
+    random draw): any prefix is balanced, each 12 games in a row holding every army once on each side. Start positions
+    alternate between rounds, maps are dealt from shuffled ROOMY_MAPS. The same seed is the same list, and more rounds
+    only add to it."""
+    rng, out, deck = random.Random(f'matchups {seed}'), [], []
+    first = {(own, ai): rng.randrange(2) for own in range(12) for ai in range(12)}
+    for k in range(rounds):
+        for shift in rng.sample(range(12), 12):
+            for own in rng.sample(range(12), 12):
+                ai, i = (own+shift) % 12, len(out)
+                if not deck:
+                    deck = rng.sample(ROOMY_MAPS, len(ROOMY_MAPS))
+                side = (first[own, ai]+k) % 2
+                out.append(dict(name=f'{FACTIONS[own][7:]}-v-{FACTIONS[ai][7:]}-g{k}', map=deck.pop(), side=side,
+                                faction=FACTIONS[ai], own=FACTIONS[own], seed=MATCHUP_SEED+100_000*seed+i,
+                                match_id=TRAINING_MATCH_ID+500_000_000+100_000*seed+i))
     return out
 
 
@@ -363,10 +388,13 @@ def tally(results):
     count = {}
     for r in results.values():
         count[r['verdict']] = count.get(r['verdict'], 0)+1
-    by = {}
+    by, own = {}, {}
     for r in results.values():
         by.setdefault(r['game']['faction'][7:], []).append(r['verdict'][0])
-    return dict(games=len(results), verdicts=count, by_faction={k: ''.join(sorted(v)) for k, v in sorted(by.items())})
+        if 'own' in r['game']:
+            own.setdefault(r['game']['own'][7:], []).append(r['verdict'][0])
+    lines = lambda table: {k: ''.join(sorted(v)) for k, v in sorted(table.items())}
+    return dict(games=len(results), verdicts=count, by_faction=lines(by), **({'by_own': lines(own)} if own else {}))
 
 
 def set_parallel(path, count):
@@ -404,7 +432,7 @@ def main():
     from engine_runtime import PROFILE_ENV, disable_power_throttling, isolation_profile, preflight
     from pipeline_resources import tree
     import run_prepared_training as runner
-    from play_head_to_head import MAPS as MAP_SHA, start_inference_server
+    from play_head_to_head import MAPS as MAP_SHA, game_apm, start_inference_server
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--checkpoint', required=True)
     parser.add_argument('--output', required=True)
@@ -419,6 +447,12 @@ def main():
     parser.add_argument('--critic', default=str(DEFAULT_CRITIC))
     parser.add_argument('--training', type=int, metavar='START',
                         help='RL training games from index START (fresh seeds) instead of the fixed set')
+    parser.add_argument('--matchups', type=int, metavar='ROUNDS',
+                        help='Every army of ours against every AI army, ROUNDS times (matchup_games), instead of the fixed set')
+    parser.add_argument('--matchups-seed', type=int, default=0, help='Another deal of maps, order and game seeds')
+    parser.add_argument('--faction-apm', action='store_true',
+                        help="The APM input of the army we play (play_head_to_head.FACTION_APM) instead of --apm")
+    parser.add_argument('--delay-cap-ms', type=float, help='Action delay, asleep at most this long (evaluate_events)')
     parser.add_argument('--export', action='store_true', help='Export every game to training rows (OUTPUT/shards)')
     parser.add_argument('--live-export', action='store_true',
                         help="With --export: the game's engine writes the export as it plays (no export playback)")
@@ -469,8 +503,10 @@ def main():
     if (args.live_export and (not args.export or args.observation_format != 'binary')) or (
             args.check_live_export and not args.live_export):
         raise SystemExit('--live-export needs --export and binary observations; --check-live-export needs --live-export')
-    if (args.export or args.critic_snapshots) and args.training is None:
-        raise SystemExit('--export/--critic-snapshots are for training games (--training): the fixed set has no match IDs')
+    if args.matchups is not None and args.training is not None:
+        raise SystemExit('--matchups and --training are two lists of games: pass one')
+    if (args.export or args.critic_snapshots) and args.training is None and args.matchups is None:
+        raise SystemExit('--export/--critic-snapshots are for training games (--training, --matchups): the fixed set has no match IDs')
     disable_power_throttling()
     if (Path(args.checkpoint).parent/'RATING_INPUT').exists() != args.rating_input:
         raise SystemExit('Pass --rating-input exactly when the checkpoint has a RATING_INPUT marker')
@@ -491,6 +527,9 @@ def main():
                 pace_bias=args.pace_bias, look_ms=args.look_ms, observation_format=args.observation_format,
                 **({'mod_ini_sha256': {p.relative_to(mod).as_posix(): cycle.digest(p) for p in mod_files}} if mod else {}),
                 **({'training': args.training, 'export': args.export} if args.training is not None else {}),
+                **({'matchups_seed': args.matchups_seed, 'export': args.export} if args.matchups is not None else {}),
+                **({'faction_apm': True} if args.faction_apm else {}),
+                **({'delay_cap_ms': args.delay_cap_ms} if args.delay_cap_ms else {}),
                 **({'live_export': True} if args.live_export else {}),
                 **({'check_live_export': True} if args.check_live_export else {}),
                 **({'critic_snapshots': True} if args.critic_snapshots else {}),
@@ -544,7 +583,8 @@ def main():
     results_path = output/'results.json'
     results = {r['game']['name']: r for r in (cycle.load(results_path) or [])}
     weights = json.loads(Path(args.faction_weights).read_text(encoding='utf-8')) if args.faction_weights else None
-    pool = training_games(args.training, weights=weights, ranked=args.ranked_maps) if args.training is not None else games()
+    pool = (matchup_games(args.matchups, args.matchups_seed) if args.matchups is not None else
+            training_games(args.training, weights=weights, ranked=args.ranked_maps) if args.training is not None else games())
     if args.money_scales:  # fixed per collection, so a restarted collector draws the same scales
         scales = json.loads(Path(args.money_scales).read_text(encoding='utf-8'))
         for g in pool:
@@ -624,7 +664,10 @@ def main():
                            '--learning-side', str(game['side']), '--seed', str(game['seed']),
                            '--max-frames', frames, '--ticks', '6', '--output', str(folder),
                            '--rating', str(args.rating), '--opponent-rating', str(args.opponent_rating),
-                           '--apm', str(args.apm), '--pace-bias', str(args.pace_bias), '--look-ms', str(args.look_ms),
+                           '--faction', game.get('own', 'FactionChina'),
+                           '--apm', str(game_apm(game.get('own', 'FactionChina'), None if args.faction_apm else args.apm, args.faction_apm)),
+                           '--pace-bias', str(args.pace_bias), '--look-ms', str(args.look_ms),
+                           *(['--delay-cap-ms', str(args.delay_cap_ms)] if args.delay_cap_ms else []),
                            '--record-replay', '--no-trajectory', '--inference-server', addresses[slot % len(addresses)],
                            *(['--export'] if meta.get('live_export') else []),
                            *(['--critic-export', '--critic-interval-ms', str(args.critic_interval_ms)]

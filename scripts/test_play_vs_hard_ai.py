@@ -1,0 +1,36 @@
+"""The game lists of play_vs_hard_ai.py."""
+from collections import Counter
+import unittest
+
+from play_vs_hard_ai import FACTIONS, ROOMY_MAPS, matchup_games, tally
+
+
+class MatchupTests(unittest.TestCase):
+    def test_every_matchup_equally_often_from_both_starts(self):
+        games = matchup_games(4)
+        self.assertEqual(set(Counter((g['own'], g['faction']) for g in games).values()), {4})
+        self.assertEqual(len({(g['own'], g['faction']) for g in games}), len(FACTIONS)**2)
+        self.assertEqual(set(Counter((g['own'], g['faction'], g['side']) for g in games).values()), {2})
+        maps = Counter(g['map'] for g in games)
+        self.assertEqual(set(maps), set(ROOMY_MAPS))
+        self.assertLessEqual(max(maps.values())-min(maps.values()), 1)
+        for field in ('name', 'seed', 'match_id'):
+            self.assertEqual(len({g[field] for g in games}), len(games))
+
+    def test_a_prefix_is_balanced_and_more_rounds_only_add(self):
+        games = matchup_games(2)
+        self.assertEqual(matchup_games(4)[:len(games)], games)
+        self.assertNotEqual(matchup_games(2, seed=1), games)
+        for start in range(0, len(games), 12):
+            block = games[start:start+12]
+            self.assertEqual(len({g['own'] for g in block}), 12)
+            self.assertEqual(len({g['faction'] for g in block}), 12)
+
+    def test_tally_counts_our_army_too(self):
+        games = matchup_games(1)[:2]
+        results = {g['name']: dict(game=g, verdict=v) for g, v in zip(games, ('win', 'loss'))}
+        self.assertEqual(tally(results)['by_own'], {games[0]['own'][7:]: 'w', games[1]['own'][7:]: 'l'})
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -202,6 +202,10 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                       {'delay_steadiness': dict(checkpoint=args.delay_steadiness, opponent=args.opponent_delay_steadiness)}),
                    constant_pace=dict(checkpoint=args.constant_pace, opponent=args.opponent_constant_pace),
                    pace_bias=dict(checkpoint=args.pace_bias, opponent=args.opponent_pace_bias))
+    # The waits the delay heads drew, by engine player: the behaviour policy's record for RL (event_policy._delay).
+    if any(getattr(actor, 'delays', None) for actor in actors):
+        _write_json(output/'delays.json', {str(player): actor.delays for player, actor in
+                                           zip(summary['controlled_players'], actors) if getattr(actor, 'delays', None)})
     _write_json(output/'summary.json', summary)
     print(json.dumps(summary), flush=True)
     return summary

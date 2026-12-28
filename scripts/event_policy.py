@@ -226,6 +226,7 @@ class EventActor:
         self.last_look = None
         self.next_decision_frame = 0
         self.waits = 0  # looks without an order since the last one
+        self.delays = []  # delay head: [frame, bin, its probability] of every wait drawn (RL's behaviour policy)
         self.order_due = False  # action delay: the next look is where the drawn delay ends
         self.home_position = None
         self.rate = 60
@@ -281,7 +282,8 @@ class EventActor:
         kiting test the randomness of the delays cost more Humvees than their mean (micro_map.py). Such a draw does have
         a memory: what is left of it at `longest` carries over, at the pace of the new state.
 
-        The delay is not in the log-probabilities: RL has to add it before it collects this way."""
+        The delay is not in the log-probabilities: self.delays keeps what the delay head drew, its frame and its
+        probability (evaluate_events writes them to delays.json for RL)."""
         ticks = None if longest is None else round(longest*60/1000)
         if ticks is not None and not MIN_DELAY_TICKS <= ticks <= 360:
             raise ValueError('The longest action delay must be in 250..6000 ms')
@@ -307,6 +309,7 @@ class EventActor:
                 # Even in log time inside the bin; in the player's mean orders, then in mean delays at this pace.
                 self.wait_left = edges[bin_]*(edges[bin_+1]/edges[bin_])**self.rng.random()*trace['delay_scale']
                 trace['delay_bin'] = bin_
+                trace['delay_probability'] = odds[bin_]/sum(odds)
         mean = 60/(order_rate(encoded)*math.exp(trace['pace']))
         ticks = self.wait_left*mean
         self.order_due = ticks <= self.delay_cap
@@ -343,9 +346,12 @@ class EventActor:
             actions = [order_cleaning.dozer_disarm(self.policy.config, encoded, action) for action in actions]
         self.last_look = frame
         self.waits = 0 if actions else self.waits+1
+        fresh = self.delay_cap is not None and self.wait_left is None
         self.next_decision_frame = frame + (self._delay(encoded, trace) if self.delay_cap is not None else
                                             max(self.look_ticks, MIN_ORDER_TICKS) if actions else
                                             min(self.look_ticks << min(self.waits, 6), self.longest_look_ticks))
+        if fresh and 'delay_bin' in trace:
+            self.delays.append([frame, trace['delay_bin'], round(trace['delay_probability'], 6)])
         if actions or self.rng.random() < expected:
             self.memory = memory
             self.counters['memory_commits'] += 1

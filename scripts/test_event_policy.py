@@ -288,6 +288,9 @@ class EventTests(unittest.TestCase):
                 if actor.act(self.obs, self.terrain, frame):
                     orders.append(frame)
                 frame = actor.next_decision_frame
+        # RL's record: one draw for every order, at its frame, with the odds of its bin.
+        self.assertEqual([row[0] for row in actor.delays], orders)
+        self.assertEqual({tuple(row[1:]) for row in actor.delays}, {(bins[0], .75), (bins[1], .25)})
         # Every wait is one of the two bins, at 0.5 orders/s x exp(bias), over looks at the 1 s cap too.
         waits = np.diff(orders)[1:]/60*.5*np.exp(bias)
         short = waits < edges[15]

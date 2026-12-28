@@ -53,7 +53,8 @@ def verify_entry(entry, *, deep=True):
     if manifest.get('live_capture'):
         # Written live by the engine that recorded the replay (replay_training.adopt_live): a LIVE_ENGINES build,
         # whose observations and exports equal the pinned engine's.
-        require(manifest['audit'].get('live_capture') is True and manifest['engine_sha256'] in LIVE_ENGINES,
+        from replay_conversion import ENGINE_SHA  # the pinned engine itself, or a build of it
+        require(manifest['audit'].get('live_capture') is True and manifest['engine_sha256'] in {ENGINE_SHA, *LIVE_ENGINES},
                 'Live export from an engine not qualified as a build of the pinned engine')
     else:
         native = manifest['native_validation']
