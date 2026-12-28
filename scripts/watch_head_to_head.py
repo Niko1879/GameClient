@@ -1,4 +1,4 @@
-"""Watch a play_head_to_head run's replays in a window, as an observer.
+"""Watch a play_head_to_head run's replays (or play_vs_hard_ai --self-play's) in a window, as an observer.
 
 Builds replay-watch/head-to-head: a runtime with the engine that played the run (checked against its meta.json) and a
 private profile whose Replays/ holds the games, named by result: "Tank beat AirForce 12m Vendetta r012-a0" (or
@@ -27,6 +27,17 @@ def army(faction):
     """'FactionAmericaAirForceGeneral' -> 'AirForce'; the plain armies are 'USA', 'China' and 'GLA'."""
     name = re.sub(r'^Faction|General$', '', faction)
     return {'America': 'USA'}.get(name) or re.sub(r'^(America|China|GLA)(?=.)', '', name)
+
+
+def two_sided(r):
+    """A play_vs_hard_ai self-play result as a play_head_to_head one: 'own' is A."""
+    g = r['game']
+    if 'a_faction' in g:
+        return r
+    if not g.get('self_play'):
+        raise SystemExit('Games against the AI: scripts/watch_vs_ai.py')
+    return dict(r, game=dict(g, a_faction=g['own'], b_faction=g['faction']),
+                outcome={'win': 'A', 'loss': 'B'}.get(r['outcome'], r['outcome']))
 
 
 def choose(results, own='', versus='', result=''):
@@ -69,11 +80,11 @@ def main():
         parser.error('--won and --lost need --army')
     run = args.run.resolve()
     meta = json.loads((run/'meta.json').read_text(encoding='utf-8'))
-    recorder = next((p for p in (Path(meta['engine']), runner.ENGINE) if p.exists()
+    recorder = next((p for p in (*([Path(meta['engine'])] if 'engine' in meta else []), run/'runtime/engine-stats.exe', runner.ENGINE) if p.exists()
                      and cycle.digest(p) == meta['engine_sha256']), None)
     if recorder is None:
         raise SystemExit('The engine that played this run is not here any more')
-    results = json.loads((run/'results.json').read_text(encoding='utf-8'))
+    results = [two_sided(r) for r in json.loads((run/'results.json').read_text(encoding='utf-8'))]
     chosen = [r for r in choose(results, args.army, args.versus, args.result)
               if (run/'games'/r['game']['name']/'episode.rep').exists()][:args.most]
     if not chosen:

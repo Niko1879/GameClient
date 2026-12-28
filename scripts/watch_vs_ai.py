@@ -45,6 +45,7 @@ def main():
     parser.add_argument('--per-general', type=int, default=6, help='Games per AI general (half wins), 0 = all: the '
                                                                    'in-game list shows only ~50-100')
     parser.add_argument('--general', default='', help="List only AI generals whose name contains this, e.g. Toxin")
+    parser.add_argument('--own', default='', help='List only our generals whose name contains this, e.g. GLA')
     parser.add_argument('--windowed', action='store_true', help='A 1600x900 window (default: full screen at the '
                                                                 'primary screen\'s resolution)')
     args = parser.parse_args()
@@ -101,6 +102,8 @@ def main():
             continue
         if r['verdict'][0].upper() not in args.result.upper() or args.general.lower() not in r['game']['faction'].lower():
             continue
+        if args.own.lower() not in r['game'].get('own', 'FactionChina').lower():
+            continue
         chosen.append(r)
     if args.per_general:
         def spread(games, n):  # n games evenly over length, shortest to longest
@@ -118,8 +121,11 @@ def main():
         source = run/'games'/r['game']['name']/'episode.rep'
         g = r['game']
         tag = g['name'].split('-')[-1]
-        map_number = re.search(r'-m(\d+)-', g['name']).group(1)
-        name = f"{g['faction'][7:]} {r['verdict'][0].upper()} {r['minutes']:02.0f}m m{map_number} a{g['side']} {tag}"
+        numbered = re.search(r'-m(\d+)-', g['name'])
+        if numbered:
+            name = f"{g['faction'][7:]} {r['verdict'][0].upper()} {r['minutes']:02.0f}m m{numbered.group(1)} a{g['side']} {tag}"
+        else:  # --matchups: our army varies too
+            name = f"{g['own'][7:]} {r['verdict'][0].upper()} v AI {g['faction'][7:]} {r['minutes']:02.0f}m {tag}"
         shutil.copy2(source, replays/f'{name}.rep')
     print(f'{len(list(replays.glob("*.rep")))} replays in {replays} (engine {recorder.name}, money scale '
           f'{args.money_scale}; {other_scales} at other scales left out)')
