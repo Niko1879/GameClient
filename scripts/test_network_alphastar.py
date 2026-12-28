@@ -246,6 +246,28 @@ class PacedNetworkTests(AlphaStarNetworkTests):
             self.assertTrue(torch.equal(a[name], b[name]), name)
         self.assertGreater(float(b['delay_w'].detach().abs().sum()), 0)
 
+    def test_live_delay_odds_are_the_training_ones(self):
+        from policy_checkpoints import live_policy
+        policy = NeuralPolicy({**self.config, 'delay_bins': 32}, self.seed)
+        policy.parameters['delay_w'].data[:] = np.random.default_rng(3).normal(0, .1, policy.parameters['delay_w'].data.shape)
+        live = live_policy(policy, device='cpu', dtype=torch.float64)
+        live.pace_bias = .4
+        encoded, seen = self.rows[3]['encoded'], set()
+        for seed in range(12):
+            actions, trace, *_ = live.decide(encoded, None, rng=np.random.default_rng(seed), snapshots=1e9)
+            with torch.no_grad():
+                core = live._trunk(encoded)['core']
+                action = policy.action_choice(trace)
+                expected = live.model.delay_logits(core, torch.tensor([action])).softmax(dim=1)[0]
+                scale = float(live.model.pace(core).exp())
+            seen.add(action)
+            self.assertTrue(actions)
+            np.testing.assert_allclose(trace['delay_odds'], expected.numpy(), atol=1e-6)
+            self.assertAlmostEqual(trace['delay_scale'], scale, places=5)
+        self.assertGreater(len(seen), 1)
+        _, trace, *_ = live.decide(encoded, None, rng=np.random.default_rng(1), snapshots=1e-9)
+        self.assertNotIn('delay_odds', trace)
+
     def test_validation_reports_the_pace_implied_no_op_share(self):
         from training_preparation import prepare_update
         learner = EventLearner(self.policy)

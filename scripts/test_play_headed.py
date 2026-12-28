@@ -23,7 +23,7 @@ class Actor:
 
     def configure_apm(self, apm): self.apm = apm
     def configure_look(self, ms, longest=None): self.look = ms, longest
-    def configure_delay(self, longest, steadiness): self.delay = longest
+    def configure_delay(self, longest, steadiness=None): self.delay = longest
     def configure_clock(self, rate): self.rate = rate
     def configure_ratings(self, own, other): self.ratings = own, other
     def configure_enemy(self, faction): self.enemy = faction

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+import math
 import numpy as np
 import torch
 
@@ -54,13 +55,26 @@ class TorchLivePolicy(NeuralPolicy):
         logits = model.action_logits(core).float().cpu()
         values = model.values(core).float().cpu()
         pace = model.pace(core).float().cpu().reshape(len(core)) if paced_network(self.config) else None
+        # The delay head's share before the action is known; decide_steps does the rest on the CPU.
+        delay = (core @ model.weights['delay_hidden_w']+model.weights['delay_hidden_b']).float().cpu() \
+            if self.config.get('delay_bins') else None
         return [{'value': Tensor(float(values[i])), 'action_logits': logits[i],
+                 'delay': None if delay is None else delay[i],
                  'pace': None if pace is None else float(pace[i])} for i in range(len(core))]
+
+    def _delay_odds(self, hidden, action):
+        """The delay head's odds over network_alphastar.delay_edges' bins, after this order."""
+        if getattr(self, '_delay_weights', None) is None:
+            self._delay_weights = [self.model.weights[name].detach().float().cpu()
+                                   for name in ('delay_action_embedding', 'delay_w', 'delay_b')]
+        embedding, weight, bias = self._delay_weights
+        return (torch.relu(hidden+embedding[action]) @ weight+bias).softmax(dim=0).tolist()
 
     def _action(self, action):
         return self.model.indices([action])
 
     def _pace(self, trunk):
+        self._look_delay = trunk.get('delay')
         # constant_pace (evaluate_events --constant-pace): act at the APM input's own rate whatever the state, no-op
         # never drawn: pace switched off for network='paced', a forced constant rate for any other policy.
         if getattr(self, 'constant_pace', False):
@@ -123,19 +137,24 @@ class TorchLivePolicy(NeuralPolicy):
         return self.model.location(trunk['map'], trunk['core'], self._action(action), summary, build, context)[0]
 
     def decide_steps(self, *args, **kwargs):
-        """NeuralPolicy.decide_steps, with the look's pace (bias included) in the trace: action delay draws from it."""
+        """NeuralPolicy.decide_steps, with the look's pace (bias included) in the trace: action delay draws from it. After an
+        order also the delay head's odds, and exp(pace) without the bias, to turn its waits into mean delays here."""
         def annotated(result):
             if pace is not None:
                 result[1]['pace'] = pace
+            if delay is not None and result[0]:
+                result[1]['delay_odds'] = self._delay_odds(delay, self.action_choice(result[1]))
+                result[1]['delay_scale'] = math.exp(pace-look_bias)
             return result
-        self._look_pace = pace = None
+        self._look_pace = pace = self._look_delay = delay = None
+        look_bias = 0. if getattr(self, 'constant_pace', False) else getattr(self, 'pace_bias', 0.)
         steps = super().decide_steps(*args, **kwargs)
         try:
             request = next(steps)
         except StopIteration as done:
-            pace = self._look_pace
+            pace, delay = self._look_pace, self._look_delay
             return annotated(done.value)
-        pace = self._look_pace  # Read at the first yield: after it the server interleaves other looks.
+        pace, delay = self._look_pace, self._look_delay  # Read at the first yield: after it the server interleaves other looks.
         while True:
             answer = yield request
             try:

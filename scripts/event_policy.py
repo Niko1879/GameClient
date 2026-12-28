@@ -209,7 +209,7 @@ class EventActor:
         # rated matches, so pass None only to a model trained with them.
         self.ratings = rating_inputs(PLAY_RATING, PLAY_RATING)
         self.look_ticks = self.longest_look_ticks = LOOK_TICKS
-        self.delay_cap, self.steadiness, self.wait_left = None, 1., None
+        self.delay_cap, self.steadiness, self.wait_left = None, None, None
         self.apm = apm_inputs(PLAY_APM)
         log = os.environ.get(DECISION_LOG_ENV)
         self.decision_log = open(log, 'a', encoding='utf-8', buffering=1) if log else None
@@ -268,13 +268,16 @@ class EventActor:
             raise ValueError('The look interval must be in 17..1000 ms, the longest one no shorter')
         self.look_ticks, self.longest_look_ticks = ticks, most
 
-    def configure_delay(self, longest, steadiness=1.):
+    def configure_delay(self, longest, steadiness=None):
         """Action delay (user, 27 Dec 2026) instead of looks that act or wait: at an order the time to the next one is
         drawn from the pace head (exponential, what it was trained on, at that same state), the actor sleeps until
         then, looks and orders. A draw past `longest` ms (250..6000) sleeps that long, looks without ordering and draws
         again from that state: an exponential has no memory, so the order rate stays the pace's. None: off.
 
-        steadiness: the delays are gamma with this shape: the same mean, less random the higher (1: exponential). In a
+        A policy with a delay head (network_alphastar 'delay_bins') draws the wait from that head's odds after each order
+        instead; what is left of it at `longest` carries over the same way.
+
+        steadiness: not that head: the delays are gamma with this shape: the same mean, less random the higher (1: exponential). In a
         kiting test the randomness of the delays cost more Humvees than their mean (micro_map.py). Such a draw does have
         a memory: what is left of it at `longest` carries over, at the pace of the new state.
 
@@ -282,7 +285,7 @@ class EventActor:
         ticks = None if longest is None else round(longest*60/1000)
         if ticks is not None and not MIN_DELAY_TICKS <= ticks <= 360:
             raise ValueError('The longest action delay must be in 250..6000 ms')
-        if not 1 <= steadiness <= 100:
+        if steadiness is not None and not 1 <= steadiness <= 100:
             raise ValueError('Delay steadiness must be in 1..100')
         self.delay_cap, self.steadiness, self.wait_left = ticks, steadiness, None
 
@@ -292,7 +295,18 @@ class EventActor:
             raise ValueError('Action delay needs a live policy with a pace head')
         # The wait in mean delays: used up at the pace of each state it passes through.
         if self.wait_left is None:
-            self.wait_left = self.rng.gamma(self.steadiness, 1/self.steadiness)
+            odds = trace.pop('delay_odds', None)
+            if odds is None or self.steadiness is not None:
+                steadiness = self.steadiness or 1.
+                self.wait_left = self.rng.gamma(steadiness, 1/steadiness)
+            else:
+                from network_alphastar import DELAY_LOW, delay_edges
+                edges = delay_edges(len(odds))
+                edges = [DELAY_LOW/2, *edges, edges[-1]*1.5]
+                bin_ = int(self.rng.choice(len(odds), p=np.asarray(odds)/sum(odds)))
+                # Even in log time inside the bin; in the player's mean orders, then in mean delays at this pace.
+                self.wait_left = edges[bin_]*(edges[bin_+1]/edges[bin_])**self.rng.random()*trace['delay_scale']
+                trace['delay_bin'] = bin_
         mean = 60/(order_rate(encoded)*math.exp(trace['pace']))
         ticks = self.wait_left*mean
         self.order_due = ticks <= self.delay_cap

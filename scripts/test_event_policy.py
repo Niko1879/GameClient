@@ -266,6 +266,38 @@ class EventTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 actor.configure_delay(bad)
 
+    def test_action_delay_draws_from_the_delay_heads_odds(self):
+        from network_alphastar import delay_edges
+        edges, bins = delay_edges(32), (12, 20)
+        odds = [0.]*32
+        odds[bins[0]], odds[bins[1]] = .75, .25
+        bias = .3
+        def decide(encoded, memory=None, *, snapshots, **_):
+            acts = snapshots > 1
+            trace = {'kind': 'stop' if acts else 'wait', 'pace': -.5+bias}
+            if acts:
+                trace.update(delay_odds=list(odds), delay_scale=np.exp(-.5))
+            return [{'kind': 'stop', 'units': [10]}] if acts else [], trace, None, Tensor(0), Tensor(0), Tensor(0)
+        actor = EventActor(self.policy, seed=4)
+        actor.configure_apm(30)
+        actor.configure_delay(1000)
+        orders, frame = [], 0
+        with patch.object(self.policy, 'decide', side_effect=decide), \
+                patch.object(actor, '_encode', return_value={'apm': actor.apm}), patch.object(actor, '_decided'):
+            for _ in range(4000):
+                if actor.act(self.obs, self.terrain, frame):
+                    orders.append(frame)
+                frame = actor.next_decision_frame
+        # Every wait is one of the two bins, at 0.5 orders/s x exp(bias), over looks at the 1 s cap too.
+        waits = np.diff(orders)[1:]/60*.5*np.exp(bias)
+        short = waits < edges[15]
+        self.assertAlmostEqual(short.mean(), .75, delta=.03)
+        slack = 1.5/60*.5*np.exp(bias)
+        floor = .25*.5*np.exp(bias)
+        for chosen, bin_ in ((waits[short], bins[0]), (waits[~short], bins[1])):
+            self.assertGreaterEqual(chosen.min(), edges[bin_-1]-slack)
+            self.assertLessEqual(chosen.max(), max(edges[bin_], floor)+slack)
+
     def test_event_queues_are_uncapped_and_follow_engine_availability(self):
         producer = self.obs['own_entities'][1]
         producer['production_queue'] = [{'unit_type': 'ChinaVehicleDozer', 'progress': 0,

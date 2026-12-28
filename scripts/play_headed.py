@@ -103,7 +103,7 @@ def army_apm(faction, given=None):
 
 
 def skirmish_worker(checkpoint, rating, device, apm, look_ms, pace_bias=0., longest_look_ms=None, delay_cap_ms=None,
-                    steadiness=1.):
+                    steadiness=None):
     """The engine owns the process and sends one observation at a time, of one slot or (AI against AI) of both."""
     from evaluate_events import configure_timing
     from policy_checkpoints import actor_class, live_policy, load_policy
@@ -216,7 +216,7 @@ def main():
     parser.add_argument('--longest-look-ms', type=float, default=1000., help='That interval doubles with each look that waits, up to this')
     parser.add_argument('--delay-cap-ms', type=float, default=1000., help='Action delay, asleep at most this long '
                         '(evaluate_events --delay-cap-ms); 0: looks that act or wait, at the look intervals')
-    parser.add_argument('--delay-steadiness', type=float, default=1., help='The same mean delays, less random the higher '
+    parser.add_argument('--delay-steadiness', type=float, help='The same mean delays, less random the higher '
                         '(evaluate_events --delay-steadiness)')
     parser.add_argument('--windowed', action='store_true', help='--skirmish: run in a window (default fullscreen)')
     parser.add_argument('--mod', type=Path, help="--skirmish: a script AI mod folder (INI/ + SkirmishScripts.scb), e.g. "
@@ -257,7 +257,7 @@ def main():
                 sys.executable, '-B', str(Path(__file__).resolve()), '--worker',
                 '--checkpoint', str(args.checkpoint.resolve()), '--rating', str(args.rating), '--device', args.device,
                 '--look-ms', str(args.look_ms), '--longest-look-ms', str(args.longest_look_ms),
-                '--delay-cap-ms', str(args.delay_cap_ms), '--delay-steadiness', str(args.delay_steadiness), '--pace-bias', str(args.pace_bias),
+                '--delay-cap-ms', str(args.delay_cap_ms), *([] if args.delay_steadiness is None else ['--delay-steadiness', str(args.delay_steadiness)]), '--pace-bias', str(args.pace_bias),
                 *([] if args.apm is None else ['--apm', str(args.apm)])])
         else:
             if not args.map.is_file() or not 1 <= args.max_frames <= 3600000:
