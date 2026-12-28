@@ -66,7 +66,7 @@ def metrics(predictions, games):
         overall.append((len(losses), float(np.mean(losses))))
     # Overall: the bands' log losses, each weighted by its games (a long game counts in more bands).
     total = sum(n for n, _ in overall)
-    return out, round(sum(n*l for n, l in overall)/total, 4)
+    return out, round(sum(n*l for n, l in overall)/total, 4) if total else None
 
 
 def score(path, init, games, home, workers, interval_frames):
