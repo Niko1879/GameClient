@@ -405,19 +405,21 @@ def acting_general(row):
 MIN_DELAY_TICKS = 1
 
 
-def pace_plan(plan, rows):
+def pace_plan(plan, rows, delay=False):
     """network='paced': each row's own order rate (per second; the play default when unknown) and the pace head's
     rows (orders with a known own pace) with their delay to the next order in seconds and whether it was observed
-    (False: at least that long; event_dataset.delay_targets)."""
+    (False: at least that long; event_dataset.delay_targets). delay: the delay head trains on the same rows."""
     from generals_policy import PLAY_APM
     rate = np.asarray([(row.get('apm') or PLAY_APM)/60 for row in rows])
     scored = [i for i, row in enumerate(rows) if row.get('delay') and row.get('apm')]
-    delay = np.asarray([max(rows[i]['delay'][0], MIN_DELAY_TICKS)/60 for i in scored], dtype=float)
+    seconds = np.asarray([max(rows[i]['delay'][0], MIN_DELAY_TICKS)/60 for i in scored], dtype=float)
     observed = np.asarray([float(rows[i]['delay'][1]) for i in scored], dtype=float)
     plan['values'].update(order_rate=(rate, 'float'), pace_rows=(np.asarray(scored, dtype=np.int64), 'int64'),
-                          pace_delay=(delay, 'float'), pace_observed=(observed, 'float'))
+                          pace_delay=(seconds, 'float'), pace_observed=(observed, 'float'))
     if scored:
         plan['categories']['pace'] = np.asarray(scored, dtype=np.int64)
+        if delay:
+            plan['categories']['delay'] = plan['categories']['pace']
 
 
 def prepare_update(spec, rows, pair_budget):
@@ -429,7 +431,7 @@ def prepare_update(spec, rows, pair_budget):
         teachers = [row['target'] for row in micro]
         plan = teacher_plan(spec, encoded, teachers, count)
         if paced_network(spec.config):
-            pace_plan(plan, micro)
+            pace_plan(plan, micro, delay=bool(spec.config.get('delay_bins')))
         parts.append({'values': values, 'plan': plan,
                       # Sequence training: each row's lane and step in its update (plan §2).
                       'lanes': np.asarray([row.get('lane', -1) for row in micro], dtype=np.int64),

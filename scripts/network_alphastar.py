@@ -72,6 +72,17 @@ ACTION_BLOCKS, ACTION_WIDTH = 16, 256
 SKIP = 32
 # Pace: the hidden width of its own small network.
 PACE_HIDDEN = 256
+# Config 'delay_bins' (model-only; absent: no such head): the action delay itself (user, 28 Dec 2026), a distribution
+# over the time to the player's next order, in their own mean orders (seconds x own orders/s), given the order just
+# made (AlphaStar's delay head reads its action too). Bin 0 is below DELAY_LOW, the last above DELAY_HIGH, log-even between.
+DELAY_LOW, DELAY_HIGH = .02, 10.
+
+
+def delay_edges(bins):
+    """The bins-1 inner edges."""
+    if type(bins) is not int or not 8 <= bins <= 128:
+        raise ValueError('delay_bins must be in 8..128')
+    return [DELAY_LOW*(DELAY_HIGH/DELAY_LOW)**(i/(bins-2)) for i in range(bins-1)]
 # Movement: relevance heads and their width, whole-map attention heads.
 RELEVANCE_HEADS, RELEVANCE_WIDTH, CELL_HEADS = 8, 32, 4
 
@@ -97,6 +108,12 @@ def add_parameters(w, b, c, W, config, actions):
         # detached core (no pace gradient reaches the trunk). Zero start: the player's mean pace everywhere.
         w('pace_hidden_w', (core, PACE_HIDDEN), math.sqrt(2)); b('pace_hidden_b', PACE_HIDDEN)
         w('pace_w', (PACE_HIDDEN, 1), 0); b('pace_b', 1)
+        if config.get('delay_bins'):
+            # As the pace head: an output only, on a detached core. Zero start: every bin alike.
+            bins = len(delay_edges(config['delay_bins']))+1
+            w('delay_hidden_w', (core, PACE_HIDDEN), math.sqrt(2)); b('delay_hidden_b', PACE_HIDDEN)
+            w('delay_action_embedding', (actions, PACE_HIDDEN))
+            w('delay_w', (PACE_HIDDEN, bins), 0); b('delay_b', bins)
     if config['network'] == DEEP:
         # Pre-norm residual blocks after core_in (FC-ReLU): x + B relu(A norm(x)); B starts small.
         for block in range(CORE_BLOCKS):
@@ -179,6 +196,12 @@ class AlphaStarTorchPolicy(TorchPolicyV3):
         p = self.weights
         hidden = F.relu(core.detach() @ p['pace_hidden_w']+p['pace_hidden_b'])
         return (hidden @ p['pace_w']+p['pace_b'])[..., 0]
+
+    def delay_logits(self, core, actions):
+        """Per row, over delay_edges' bins: the time to the next order after this one. Segregated, as pace."""
+        p = self.weights
+        hidden = F.relu(core.detach() @ p['delay_hidden_w']+p['delay_hidden_b']+p['delay_action_embedding'][actions])
+        return hidden @ p['delay_w']+p['delay_b']
 
     def action_logits(self, core):
         if self.config['network'] != NETWORK:

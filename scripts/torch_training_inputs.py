@@ -293,6 +293,8 @@ def teacher_heads(model, core, bundle, plan, *, loss_only=False, position_metric
                'predictions': [('decision', np.arange(batch), model.action_kinds[decision])]}
     if paced and len(plan['values']['pace_rows'][0]):
         outputs['by_head']['pace'] = pace_loglikelihood(model, core, inputs, batch)
+        if config.get('delay_bins'):
+            outputs['by_head']['delay'] = delay_loglikelihood(model, core, actions, inputs, batch)
     if (position_metrics or not loss_only) and not paced:
         with torch.no_grad():
             wait = cap_logits(logits, inputs['decision_mask']).masked_fill(
@@ -407,6 +409,27 @@ def pace_loglikelihood(model, core, inputs, batch):
     rows = inputs['pace_rows']
     log_rate = inputs['order_rate'][rows].float().log()+model.pace(core[rows]).float()
     loglik = inputs['pace_observed'].float()*log_rate-log_rate.exp()*inputs['pace_delay'].float()
+    return torch.zeros(batch, dtype=loglik.dtype, device=loglik.device).index_add(0, rows, loglik)
+
+
+def delay_loglikelihood(model, core, actions, inputs, batch):
+    """Per row (zero off the pace rows): log p of the bin that holds the delay to the next order, in the player's own
+    mean orders; censored (at least that long): log p of the bins above and the rest of its own, even in log time."""
+    from network_alphastar import delay_edges
+    rows = inputs['pace_rows']
+    edges = torch.tensor(delay_edges(model.config['delay_bins']), dtype=torch.float32, device=core.device)
+    value = inputs['pace_delay'].float()*inputs['order_rate'][rows].float()
+    chosen = torch.bucketize(value, edges, right=True)
+    logp = model.delay_logits(core[rows], actions[rows]).float().log_softmax(dim=1)
+    observed = logp.gather(1, chosen[:, None])[:, 0]
+    # The share of the own bin above the value; the two open end bins count whole.
+    inner = (chosen > 0) & (chosen < len(edges))
+    low, high = edges[(chosen-1).clamp(0)], edges[chosen.clamp(max=len(edges)-1)]
+    share = torch.where(inner, (high/value).log()/(high/low).log().clamp_min(1e-6), torch.ones_like(value)).clamp(1e-6, 1)
+    above = torch.arange(logp.shape[1], device=core.device)[None] > chosen[:, None]
+    weights = torch.where(above, torch.zeros_like(logp), torch.full_like(logp, -torch.inf)).scatter(
+        1, chosen[:, None], share.log()[:, None])
+    loglik = torch.where(inputs['pace_observed'].float() > 0, observed, (logp+weights).logsumexp(dim=1))
     return torch.zeros(batch, dtype=loglik.dtype, device=loglik.device).index_add(0, rows, loglik)
 
 

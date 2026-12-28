@@ -202,6 +202,50 @@ class PacedNetworkTests(AlphaStarNetworkTests):
         # Zero pace: 1 order/s. Observed 2 s: log 1 - 2; censored at 6 s: -6; no pace row: 0.
         np.testing.assert_allclose(loglik, [-2, -6, 0, -1/60], atol=1e-6)
 
+    def test_delay_likelihood(self):
+        import torch_policy_v3
+        from network_alphastar import delay_edges
+        from torch_training_inputs import delay_loglikelihood
+        from training_preparation import pace_plan
+        policy = NeuralPolicy({**self.config, 'delay_bins': 32}, self.seed)
+        model = torch_policy_v3.torch_policy(policy, device='cpu', dtype=torch.float64)
+        core = torch.randn((5, self.config['widths']['core']), dtype=torch.float64, requires_grad=True)
+        rows = [{'apm': 60., 'delay': (60, True)}, {'apm': 60., 'delay': (360, False)}, {'apm': None, 'delay': (60, True)},
+                {'apm': 60., 'delay': (0, True)}, {'apm': 300., 'delay': (360, False)}]
+        plan = {'values': {}, 'categories': {}}
+        pace_plan(plan, rows, delay=True)
+        np.testing.assert_array_equal(plan['categories']['delay'], [0, 1, 3, 4])
+        inputs = {k: torch.as_tensor(v[0]) for k, v in plan['values'].items()}
+        actions = torch.arange(5) % len(policy.actions)
+        logp = delay_loglikelihood(model, core, actions, inputs, 5)
+        edges = np.asarray(delay_edges(32))
+        upper = edges[np.searchsorted(edges, 6.)]
+        above = (31-np.searchsorted(edges, 6.)+math.log(upper/6)/math.log(edges[1]/edges[0]))/32
+        # Zero start: every bin 1/32. Past the last edge (6 s at 5 orders/s = 30) a censored row is certain only of its bin.
+        np.testing.assert_allclose(logp.detach().numpy(), [-math.log(32), math.log(above), 0, -math.log(32), -math.log(32)], atol=1e-5)
+        with torch.no_grad():
+            model.weights['delay_w'].normal_()
+        delay_loglikelihood(model, core, actions, inputs, 5).sum().backward()
+        self.assertIsNone(core.grad)  # never shapes the core
+        self.assertGreater(float(model.weights['delay_action_embedding'].grad.abs().sum()), 0)
+
+    def test_the_delay_head_leaves_every_other_weight_alone(self):
+        from training_preparation import prepare_update
+        plain = NeuralPolicy(self.config, self.seed)
+        added = NeuralPolicy({**self.config, 'delay_bins': 32}, self.seed)
+        for name, parameter in plain.parameters.items():
+            added.parameters[name].data[:] = parameter.data
+        learners = [EventLearner(policy) for policy in (plain, added)]
+        for learner in learners:
+            for _ in range(3):
+                totals = learner.run(prepare_update(learner.model, self.rows, learner.pair_budget), train=True)
+        self.assertGreater(totals['head:delay:rows'], 0)
+        a, b = (learner.model.weights for learner in learners)
+        self.assertEqual({n for n in b if n not in a}, {n for n in b if n.startswith('delay_')})
+        for name in a:
+            self.assertTrue(torch.equal(a[name], b[name]), name)
+        self.assertGreater(float(b['delay_w'].detach().abs().sum()), 0)
+
     def test_validation_reports_the_pace_implied_no_op_share(self):
         from training_preparation import prepare_update
         learner = EventLearner(self.policy)

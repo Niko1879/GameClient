@@ -423,6 +423,8 @@ class EventLearner:
         groups = [{'params': [p for name, p in self.model.weights.items() if name in decayed], 'weight_decay': WEIGHT_DECAY},
                   {'params': [p for name, p in self.model.weights.items() if name not in decayed], 'weight_decay': 0.}]
         self.optimizer = torch.optim.AdamW([group for group in groups if group['params']], lr=self.mirror.lr, foreach=True)
+        self.delay_weights = [p for name, p in self.model.weights.items() if name.startswith('delay_')]
+        self.other_weights = [p for name, p in self.model.weights.items() if not name.startswith('delay_')]
         self.step_count = self.mirror.step_count
         # The core LSTM state each lane carries into its next unroll, per split (plan Â§2).
         self.states = {}
@@ -629,7 +631,7 @@ class EventLearner:
                     if train:
                         rows_core.requires_grad_()
                 counts = head_counts(plan)
-                names = ['decision']+[name for name in ('unit', 'slot', 'target', 'angle', 'cell', 'offset', 'pace')
+                names = ['decision']+[name for name in ('unit', 'slot', 'target', 'angle', 'cell', 'offset', 'pace', 'delay')
                                       if name in plan['categories']]
                 factors = model.stager.stage(loss_factors(model.config, rows, counts, names))
                 if train:
@@ -692,7 +694,9 @@ class EventLearner:
                 self.scaler.unscale_(self.optimizer)
                 # Under loss scaling an overflow is expected occasionally: the
                 # scaler skips that step and lowers its scale instead.
-                norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 5, error_if_nonfinite=not self.fp16,
+                # The delay head is clipped by itself: its gradient never changes the other weights' step.
+                torch.nn.utils.clip_grad_norm_(self.delay_weights, 5, error_if_nonfinite=not self.fp16, foreach=True)
+                norm = torch.nn.utils.clip_grad_norm_(self.other_weights, 5, error_if_nonfinite=not self.fp16,
                                                       foreach=True)
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
@@ -1316,6 +1320,13 @@ def train(args, ranks=None):
         ranks.barrier()
     elif init:
         reference, _, _ = NeuralPolicy.load(init)
+        added = dataset.config.get('delay_bins')
+        if added and 'delay_bins' not in reference.config and {**reference.config, 'delay_bins': added} == dataset.config:
+            # The delay head joins a model that has none: everything else is the checkpoint's.
+            trained, reference = reference, NeuralPolicy(dataset.config, args.seed)
+            for name, parameter in trained.parameters.items():
+                reference.parameters[name].data[:] = parameter.data
+            reference.snapshot_rate = trained.snapshot_rate
         if reference.config != dataset.config:
             raise ValueError('--init checkpoint has a different model or feature configuration than the dataset')
         optimizer = Adam(reference.parameters, args.lr)
