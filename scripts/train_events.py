@@ -60,7 +60,8 @@ class RowWeights:
     Advantages are GAE over the critic's snapshots (7 Dec: credit where the value moves, e.g. at the loss of the
     last dozer): with v_k = 2p_k-1, v_-1 = 0 before the first snapshot and v_K = R at the end, the residual
     d_k = v_(k+1)-v_k and A_k = d_k + l*A_(k+1) (no discount: games are short). l = 1 (the default) gives R-v_k,
-    the pilot's REINFORCE with a baseline.
+    the pilot's REINFORCE with a baseline. A side with "advantages" (rl_generation.credit: one a snapshot, time-discounted)
+    brings its own instead of "values".
 
     "weighting": "awr" (7 Dec: the signed weights' LR band was too narrow for this model: 3e-5 barely moved it,
     6e-5 drifted human validation NLL +11% in 37 steps) gives each game row min(exp(A/awr_beta), awr_max)
@@ -118,15 +119,17 @@ class RowWeights:
             raise ValueError('rate_weight needs ppo and kl_weight')
         if self.weighting == 'ppo' and not self.ppo_old:
             raise ValueError('ppo needs ppo_old')
-        self.games = {key: {str(player): self.advantages(float(side['reward']), side['frames'], side['values'],
-                                                         side.get('shaping', ()))
+        self.games = {key: {str(player): (np.asarray(side['frames'], dtype=np.int64),
+                                          np.asarray([0.]+side['advantages'])) if 'advantages' in side else
+                            self.advantages(float(side['reward']), side['frames'], side['values'], side.get('shaping', ()))
                             for player, side in players.items()}
                       for key, players in document['games'].items()}
         self.rewards = {key: {str(player): float(side['reward']) for player, side in players.items()}
                         for key, players in document['games'].items()}
         self.mean, self.scale = 0., 1.
         if self.weighting == 'ppo':  # normalised over every snapshot interval of the update's games
-            every = np.concatenate([a for players in self.games.values() for _, a in players.values()] or [np.zeros(1)])
+            every = np.concatenate([a[1:] if 'advantages' in document['games'][key][player] else a
+                                    for key, players in self.games.items() for player, (_, a) in players.items()] or [np.zeros(1)])
             self.mean, self.scale = float(every.mean()), 1/max(float(every.std()), 1e-6)
 
     def advantages(self, reward, frames, values, shaping=()):
@@ -631,8 +634,9 @@ class EventLearner:
             reference_logp = self.reference_logp(parts, staged_parts, selections, positions, prepared,
                                                  split=split, heads=True) if kl else None
             ppo = train and parts and self.old_model is not None and self.row_weights is not None
-            old_logp = self.reference_logp(parts, staged_parts, selections, positions, prepared, which='old',
-                                           split=split, heads=True) if ppo else None
+            # An update from its own anchor: one frozen policy, one pass.
+            old_logp = None if not ppo else reference_logp if kl and self.old_model is self.kl_model else \
+                self.reference_logp(parts, staged_parts, selections, positions, prepared, which='old', split=split, heads=True)
             kl_sums, ppo_sums, kl_rows_by_part, rate_sums = [], [], [], []
             for index, (part, position) in enumerate(zip(parts, positions)):
                 rows, plan = part['rows'], part['plan']
@@ -1366,7 +1370,10 @@ def train(args, ranks=None):
         if learner.row_weights.kl_weight > 0:
             learner.set_kl_reference(learner.row_weights.kl_reference)
         if learner.row_weights.weighting == 'ppo':
-            learner.set_old_policy(learner.row_weights.ppo_old)
+            if learner.kl_model is not None and learner.row_weights.ppo_old == learner.row_weights.kl_reference:
+                learner.old_model = learner.kl_model
+            else:
+                learner.set_old_policy(learner.row_weights.ppo_old)
         learner.model.delay_shapes_core = learner.row_weights.delay_into_core
     if ranks.world > 1:  # Same seed or checkpoint: every rank must start from identical weights.
         weights = hashlib.sha256()
