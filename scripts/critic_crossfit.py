@@ -12,7 +12,7 @@ Time limits have no result: never trained on or judged, but scored (their return
     python -B scripts/critic_crossfit.py score OUT --init POLICY [--device cuda]   once per fold trained
 
 OUT/games.json: every game (key, fold, kind, both armies, us, them, won or null, minutes). OUT/values.npz: per game its
-frames and P(we win). OUT/report.json: calibration per minute band, by kind of game, by our army and by theirs.
+frames, P(we win) and the time-discounted result's share (critic.timed_target). OUT/report.json: calibration per minute band, by kind of game, by our army and by theirs.
 """
 from __future__ import annotations
 
@@ -104,7 +104,7 @@ def score(out, init, device, workers, interval_ms, limit=None):
     from critic_window_sweep import metrics
     out = Path(out)
     document = json.loads((out/'games.json').read_text(encoding='utf-8'))
-    games, values = document['games'][:limit], {}
+    games, values, timed = document['games'][:limit], {}, {}
     for fold in range(document['folds']):
         held = [i for i, game in enumerate(games) if game['fold'] == fold]
         trained = {json.loads(line)['match_key'] for line in (out/f'fold{fold}.jsonl').read_text(encoding='utf-8').splitlines()}
@@ -114,11 +114,14 @@ def score(out, init, device, workers, interval_ms, limit=None):
             continue
         model, reference, _ = cr.load_critic(out/f'critic{fold}'/'critic.npz', device=device, init=init)
         predictions = learned_predictions(model, reference.config, [games[i] for i in held], workers,
-                                          interval_frames=interval_ms*FPS//1000)
-        values.update({held[i]: value for i, value in predictions.items()})
+                                          interval_frames=interval_ms*FPS//1000, timed=True)
+        for i, (frames, last, both) in predictions.items():
+            both = np.asarray(both)
+            values[held[i]], timed[held[i]] = (frames, last, both[:, 0].tolist()), both[:, 1]
         del model
     np.savez(out/'values.npz', **{f"{part}:{games[i]['key']}": np.asarray(value)
-                                  for i, (frames, _, p) in values.items() for part, value in (('frames', frames), ('p', p))})
+                                  for i, (frames, _, p) in values.items()
+                                  for part, value in (('frames', frames), ('p', p), ('timed', timed[i]))})
     decided = [i for i in sorted(values) if games[i]['won'] is not None]
     bands, overall = metrics({n: values[i] for n, i in enumerate(decided)}, [games[i] for i in decided])
     report = dict(games=len(games), scored=len(values), decided=len(decided), overall_log_loss=overall, bands=bands,

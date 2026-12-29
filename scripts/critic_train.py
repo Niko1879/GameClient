@@ -10,7 +10,7 @@ decay, and a low learning rate for the copied trunk. A fixed step budget with a 
 
 RUN/report.json: settings and history (validation and probe loss/accuracy/Brier per minute band, and 'before_end':
 over a minute before the game's last snapshot); RUN/latest.pt: resumable state (rerun the same command); RUN/critic.npz:
-the final weights (trunk p_*, head h_*, metadata); RUN/critic-best.npz: the scoring with the lowest before-end
+the final weights (trunk p_*, heads h_* and t_*, metadata); RUN/critic-best.npz: the scoring with the lowest before-end
 validation loss (kept, not an early stop).
 """
 from __future__ import annotations
@@ -198,25 +198,29 @@ def score(model, fixed, device, autocast):
     with torch.no_grad():
         for batch in fixed.batches:
             with autocast():
-                logits = model(batch['ours'], batch['theirs']).float()
+                both = model.outlooks(batch['ours'], batch['theirs']).float()
+            logits = both[:, 0]
             targets = torch.as_tensor(batch['targets'], device=device)
-            loss = cr.bce(logits, targets).cpu().numpy()
+            timed = torch.as_tensor(cr.timed_target(batch['targets'], batch['to_end']), device=device)
+            loss, timed_loss = cr.bce(logits, targets).cpu().numpy(), cr.bce(both[:, 1], timed).cpu().numpy()
             p = torch.sigmoid(logits).cpu().numpy()
             t = batch['targets']
             for i, frame in enumerate(batch['frames']):
                 # 'before_end': over a minute before the game's last snapshot (the end itself is easy to call:
                 # a surrender or quit is under way).
                 for band in ('all', cr.minute_band(frame))+(('before_end',) if batch['to_end'][i] > 3600 else ()):
-                    s = sums.setdefault(band, np.zeros(4))
-                    s += (loss[i], (p[i] > .5) == (t[i] > .5), (p[i]-t[i])**2, 1)
+                    s = sums.setdefault(band, np.zeros(5))
+                    s += (loss[i], (p[i] > .5) == (t[i] > .5), (p[i]-t[i])**2, 1, timed_loss[i])
     model.train()
-    return {band: dict(loss=round(s[0]/s[3], 4), accuracy=round(s[1]/s[3], 4), brier=round(s[2]/s[3], 4), n=int(s[3]))
+    return {band: dict(loss=round(s[0]/s[3], 4), accuracy=round(s[1]/s[3], 4), brier=round(s[2]/s[3], 4), n=int(s[3]),
+                       timed_loss=round(s[4]/s[3], 4))
             for band, s in sums.items()}
 
 
 def save_weights(model, path, document):
     arrays = {'p_'+name: p.detach().float().cpu().numpy() for name, p in model.trunk.weights.items()}
-    arrays.update({'h_'+name: p.detach().float().cpu().numpy() for name, p in model.head.state_dict().items()})
+    for prefix, head in (('h_', model.head), ('t_', model.timed_head)):
+        arrays.update({prefix+name: p.detach().float().cpu().numpy() for name, p in head.state_dict().items()})
     arrays['metadata'] = np.asarray(json.dumps(document))
     temporary = path.with_suffix('.part.npz')
     np.savez(temporary, **arrays)
@@ -237,6 +241,8 @@ def main(argv=None):
                              'labels after ~5 views per game on 1.1k games, so few passes (watch the probe gap)')
     parser.add_argument('--snapshots', type=int, default=8, help='random snapshots per game per pass')
     parser.add_argument('--batch', type=int, default=64, help='snapshot pairs per batch (2 trunk rows each)')
+    parser.add_argument('--accumulate', type=int, default=1,
+                        help='pieces a batch is worked through in, one update after the last (less memory; 4 on 12 GB)')
     parser.add_argument('--trunk-lr', type=float, default=2e-5)
     parser.add_argument('--head-lr', type=float, default=3e-4)
     parser.add_argument('--weight-decay', type=float, default=0.01)
@@ -275,13 +281,13 @@ def main(argv=None):
     settings = {k: v for k, v in vars(args).items()}
     settings.update(train_games=len(train), validation_games=len(validation), probe_games=len(probe), steps=steps,
                     head=dict(hidden=cr.HEAD_HIDDEN, dropout=cr.HEAD_DROPOUT, antisymmetric=True),
-                    inputs='both players own views, unrated, unknown APM', loss='BCE on the win label',
+                    inputs='both players own views, unrated, unknown APM', loss='mean of BCE on the win label and on the time-discounted result', decay=cr.DECAY,
                     sciences=len(widened['sciences']), commands=len(widened['commands']))
     print(json.dumps(settings, indent=1), flush=True)
 
     trunk_params = list(model.trunk.parameters())
     optimizer = torch.optim.AdamW([dict(params=trunk_params, lr=args.trunk_lr),
-                                   dict(params=list(model.head.parameters()), lr=args.head_lr)],
+                                   dict(params=[*model.head.parameters(), *model.timed_head.parameters()], lr=args.head_lr)],
                                   weight_decay=args.weight_decay)
     peaks = [args.trunk_lr, args.head_lr]
     def set_lr(step):
@@ -303,10 +309,12 @@ def main(argv=None):
     started = time.time()
     from concurrent.futures import ProcessPoolExecutor
     pool = ProcessPoolExecutor(max_workers=max(1, args.workers))
-    fixed_validation = FixedSet(config, validation, snapshots=args.score_snapshots, batch=args.batch, pool=pool)
-    fixed_probe = FixedSet(config, probe, snapshots=args.score_snapshots, batch=args.batch, pool=pool)
+    fixed_validation = FixedSet(config, validation, snapshots=args.score_snapshots, batch=args.batch//args.accumulate, pool=pool)
+    fixed_probe = FixedSet(config, probe, snapshots=args.score_snapshots, batch=args.batch//args.accumulate, pool=pool)
 
-    stream = TrainStream(config, train, snapshots=args.snapshots, batch=args.batch, seed=f'{args.seed}:{resumes}')
+    if args.batch % args.accumulate:
+        parser.error('--batch must divide into --accumulate pieces')
+    stream = TrainStream(config, train, snapshots=args.snapshots, batch=args.batch//args.accumulate, seed=f'{args.seed}:{resumes}')
     loader = torch.utils.data.DataLoader(stream, batch_size=None, num_workers=args.workers, collate_fn=_unchanged,
                                          persistent_workers=args.workers > 0, prefetch_factor=4 if args.workers else None)
     every = max(1, steps//args.validations)
@@ -338,19 +346,26 @@ def main(argv=None):
     if step == 0:
         evaluate()
     model.train()
+    piece, pieces_loss = 0, 0.
     for batch in loader:
         if step >= steps:
             break
-        set_lr(step)
         targets = torch.as_tensor(batch['targets'], device=device)
         with autocast():
-            logits = model(batch['ours'], batch['theirs']).float()
-        loss = cr.bce(logits, targets).mean()
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
+            both = model.outlooks(batch['ours'], batch['theirs']).float()
+        timed = torch.as_tensor(cr.timed_target(batch['targets'], batch['to_end']), device=device)
+        # Summed over the pieces and divided by the whole batch: the same update as one piece of --batch.
+        win_loss = cr.bce(both[:, 0], targets).sum()/args.batch
+        ((win_loss+cr.bce(both[:, 1], timed).sum()/args.batch)/2).backward()
+        piece, pieces_loss = piece+1, pieces_loss+win_loss.item()
+        if piece < args.accumulate:
+            continue
+        set_lr(step)
         torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
         optimizer.step()
-        running += (loss.item(), 1)
+        optimizer.zero_grad(set_to_none=True)
+        running += (pieces_loss, 1)
+        piece, pieces_loss = 0, 0.
         step += 1
         if step % 50 == 0:
             print(f'step {step}: loss {running[0]/running[1]:.4f}  {(time.time()-t)/50:.2f} s/step', flush=True)

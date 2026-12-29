@@ -119,9 +119,10 @@ def _encode(arguments):
             cr.stage_rows(state['reference'], [p[1] for p in pairs]))
 
 
-def learned_predictions(model, config, games, workers, limit_frames=None, interval_frames=600):
+def learned_predictions(model, config, games, workers, limit_frames=None, interval_frames=600, timed=False):
     """{game index: (frames, last frame, P(we win) per frame)}; jobs of CHUNK snapshots, a few in flight.
-    interval_frames: the snapshots' spacing (600 = 10 s; the RL critic's finer live snapshots are closer)."""
+    interval_frames: the snapshots' spacing (600 = 10 s; the RL critic's finer live snapshots are closer). timed: per
+    frame [P(we win), the time-discounted result's share] instead (critic.timed_target)."""
     import torch
     span = CHUNK*interval_frames
     jobs = []
@@ -138,7 +139,7 @@ def learned_predictions(model, config, games, workers, limit_frames=None, interv
                 pending.append(pool.submit(_encode, jobs[n+window]))
             if frames:
                 with torch.no_grad():
-                    p = torch.sigmoid(model(ours, theirs).float()).cpu().numpy()
+                    p = torch.sigmoid((model.outlooks if timed else model)(ours, theirs).float()).cpu().numpy()
                 entry = results.setdefault(index, ([], last, []))
                 entry[0].extend(frames)
                 entry[2].extend(p.tolist())

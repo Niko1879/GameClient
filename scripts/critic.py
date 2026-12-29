@@ -7,6 +7,9 @@ encoder and core copied whole, reading both players' own observations at the sam
   (TorchPolicyV3.encode_inputs, then the memory-free core) to one core vector each.
 - Head: logit = g(us, them) - g(them, us), so P(we win) + P(they win) = 1 by construction (one prediction per
   snapshot, whichever side asks); g is a small MLP with dropout.
+- A second head of the same form (29 Dec 2026) predicts the time-discounted result: win 1, loss -1, shrunk by DECAY per
+  minute still to play, so a win counts for more the sooner it comes and a loss for less the longer it is held off.
+  Both are trained together; which one RL uses is RL's choice, and the win chance stays what it was.
 - No ratings and no APM in the input (UNRATED, unknown pace): the critic judges the board, not the ladder, and
   against the skirmish AI neither exists.
 
@@ -29,6 +32,7 @@ from generals_policy import UNRATED, apm_inputs, scalar_input_slices
 COMMAND_EMBEDDINGS = ('entity_command_ready_embedding', 'entity_command_charging_embedding',
                       'entity_command_progress_embedding')
 HEAD_HIDDEN, HEAD_DROPOUT = 512, 0.1
+DECAY = 0.005  # Per minute (user, 29 Dec 2026): a win 10 minutes sooner is worth ~5% more.
 _SAMPLE = re.compile(r'"record":"sample","frame":(\d+),"player_index":(\d+)')
 
 
@@ -158,7 +162,8 @@ def load_critic(path, *, device='cpu', init=None):
     with torch.no_grad():
         for name, parameter in model.trunk.weights.items():
             parameter.copy_(torch.as_tensor(arrays['p_'+name]))
-    model.head.load_state_dict({key[2:]: torch.as_tensor(arrays[key]) for key in arrays.files if key.startswith('h_')})
+    for head, prefix in ((model.head, 'h_'), (model.timed_head, 't_')):
+        head.load_state_dict({key[2:]: torch.as_tensor(arrays[key]) for key in arrays.files if key.startswith(prefix)})
     return model.eval(), reference, metadata
 
 
@@ -187,9 +192,11 @@ def _module():
             self.trunk = torch_policy(reference, device=device, dtype=dtype)
             self.widened = widened
             core = self.trunk.widths['core']
-            self.head = nn.Sequential(nn.Linear(2*core, HEAD_HIDDEN), nn.ReLU(), nn.Dropout(HEAD_DROPOUT),
-                                      nn.Linear(HEAD_HIDDEN, HEAD_HIDDEN//2), nn.ReLU(),
-                                      nn.Linear(HEAD_HIDDEN//2, 1)).to(device=device, dtype=dtype)
+            def head():
+                return nn.Sequential(nn.Linear(2*core, HEAD_HIDDEN), nn.ReLU(), nn.Dropout(HEAD_DROPOUT),
+                                     nn.Linear(HEAD_HIDDEN, HEAD_HIDDEN//2), nn.ReLU(),
+                                     nn.Linear(HEAD_HIDDEN//2, 1)).to(device=device, dtype=dtype)
+            self.head, self.timed_head = head(), head()
 
         def cores(self, values):
             """Core vectors (rows, core) of staged rows (stage_rows output)."""
@@ -200,11 +207,17 @@ def _module():
                                  torch.zeros((rows, 1), dtype=torch.bool, device=trunk.device), trunk.initial_state(rows))
             return core[:, 0]
 
-        def forward(self, ours, theirs):
-            """Win logit for us: g(us, them) - g(them, us)."""
+        def outlooks(self, ours, theirs):
+            """(rows, 2) logits for us, each g(us, them) - g(them, us): the win, and the time-discounted result as a
+            share (timed_target)."""
             a, b = self.cores(ours), self.cores(theirs)
             a, b = a.to(self.head[0].weight.dtype), b.to(self.head[0].weight.dtype)
-            return (self.head(torch.cat([a, b], dim=1))-self.head(torch.cat([b, a], dim=1)))[:, 0]
+            ab, ba = torch.cat([a, b], dim=1), torch.cat([b, a], dim=1)
+            return torch.cat([head(ab)-head(ba) for head in (self.head, self.timed_head)], dim=1)
+
+        def forward(self, ours, theirs):
+            """Win logit for us."""
+            return self.outlooks(ours, theirs)[:, 0]
 
     return Critic
 
@@ -229,6 +242,12 @@ def split_of(match_key, validation_share=0.05):
     import hashlib
     bucket = int(hashlib.sha256(('critic:'+match_key).encode()).hexdigest()[:8], 16)/2**32
     return 'validation' if bucket < validation_share else 'train'
+
+
+def timed_target(won, frames_left, ticks_per_second=60):
+    """The time-discounted result as a share in (0, 1): 1/2 + (won - 1/2) e^(-DECAY minutes left)."""
+    minutes = np.asarray(frames_left, dtype=np.float32)/ticks_per_second/60
+    return (.5+(np.asarray(won, dtype=np.float32)-.5)*np.exp(-DECAY*minutes)).astype(np.float32)
 
 
 def bce(logits, targets):

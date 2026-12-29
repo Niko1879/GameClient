@@ -64,6 +64,7 @@ class CriticTests(unittest.TestCase):
         policy = NeuralPolicy(copy.deepcopy(self.config), seed=4)
         model = cr.critic_from_policy(policy, dtype=torch.float64)
         torch.nn.init.normal_(model.head[-1].weight)
+        torch.nn.init.normal_(model.timed_head[-1].weight)
         encoder = cr.any_faction_encoder(model.widened)
         american = copy.deepcopy(self.observation)
         american['player'].update(faction='FactionAmerica', index=3)
@@ -72,8 +73,22 @@ class CriticTests(unittest.TestCase):
         model.eval()
         with torch.no_grad():
             forward, backward = model(a, b), model(b, a)
+            both, swapped = model.outlooks(a, b), model.outlooks(b, a)
         self.assertNotEqual(float(forward), 0.)
         self.assertAlmostEqual(float(forward), -float(backward), places=12)
+        self.assertEqual(float(both[0, 0]), float(forward))
+        self.assertNotEqual(float(both[0, 1]), 0.)
+        self.assertAlmostEqual(float(both[0, 1]), -float(swapped[0, 1]), places=12)
+
+    def test_timed_target_prefers_sooner_wins_and_later_losses(self):
+        minute = 3600
+        now, soon, late = cr.timed_target([1, 1, 1], [0, 5*minute, 25*minute])
+        self.assertEqual(now, 1.)
+        self.assertTrue(now > soon > late > .5)
+        self.assertAlmostEqual(float(late), .5+.5*np.exp(-.125), places=6)
+        lost = cr.timed_target([0, 0], [5*minute, 25*minute])
+        self.assertAlmostEqual(float(lost[0]), 1-float(soon), places=6)  # zero-sum: both sides' shares sum to 1
+        self.assertLess(lost[0], lost[1])
 
     def test_split_holds_whole_matches(self):
         keys = [f'pgo:{i}' for i in range(4000)]
