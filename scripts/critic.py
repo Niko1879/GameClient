@@ -32,7 +32,7 @@ from generals_policy import UNRATED, apm_inputs, scalar_input_slices
 COMMAND_EMBEDDINGS = ('entity_command_ready_embedding', 'entity_command_charging_embedding',
                       'entity_command_progress_embedding')
 HEAD_HIDDEN, HEAD_DROPOUT = 512, 0.1
-DECAYS = (.005, .01, .02)  # Per minute (29 Dec 2026): RL picks one; at .01 a win 10 minutes later costs ~5 points of win chance.
+DECAYS = (.005, .01, .02, .04)  # Per minute (29 Dec 2026): RL picks one; at .02 a win 10 minutes later costs ~9 points.
 _SAMPLE = re.compile(r'"record":"sample","frame":(\d+),"player_index":(\d+)')
 
 
