@@ -72,6 +72,9 @@ def main():
     outcome = parser.add_mutually_exclusive_group()
     outcome.add_argument('--lost', dest='result', action='store_const', const='lost', default='', help='--army lost')
     outcome.add_argument('--won', dest='result', action='store_const', const='won', help='--army won')
+    parser.add_argument('--minutes', type=float, nargs=2, default=(0, 1e9), metavar=('FROM', 'TO'), help='Only games this long')
+    parser.add_argument('--one-each', action='store_true', help='One game per matchup, the longest')
+    parser.add_argument('--without', default='', help='No games with this army')
     parser.add_argument('--most', type=int, default=60, help='At most this many games, the newest matchups dropped')
     parser.add_argument('--windowed', action='store_true', help='A 1600x900 window (default: full screen)')
     parser.add_argument('--no-launch', action='store_true')
@@ -86,7 +89,12 @@ def main():
         raise SystemExit('The engine that played this run is not here any more')
     results = [two_sided(r) for r in json.loads((run/'results.json').read_text(encoding='utf-8'))]
     chosen = [r for r in choose(results, args.army, args.versus, args.result)
-              if (run/'games'/r['game']['name']/'episode.rep').exists()][:args.most]
+              if (run/'games'/r['game']['name']/'episode.rep').exists() and args.minutes[0] <= r['minutes'] <= args.minutes[1]
+              and args.without.lower() not in [army(r['game'][s+'_faction']).lower() for s in 'ab']]
+    if args.one_each:
+        chosen = list({frozenset((r['game']['a_faction'], r['game']['b_faction'])): r
+                       for r in sorted(chosen, key=lambda r: r['minutes'])}.values())
+    chosen = chosen[:args.most]
     if not chosen:
         raise SystemExit('No game fits')
     runtime, profile = WATCH/'runtime', WATCH/'profile'
