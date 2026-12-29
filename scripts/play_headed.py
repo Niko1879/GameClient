@@ -41,6 +41,7 @@ OFFICIAL_RELEASE = '366BD4F4'  # genonline_conversion.RELEASES: v2026.12.5
 OFFICIAL_BUILD = ROOT.parent/'genonline-play/build/win32-vcpkg-playtest/GeneralsMD/Release/genonline_zerohour.exe'
 OFFICIAL_GAME = ROOT/'replay-runtime/genonline-play'
 OFFICIAL_REPLAYS = ROOT/'replay-watch/official'
+SKIRMISH_REPLAYS = ROOT/'replay-watch/skirmish'
 # The retail install's Miles Sound System DLL (the shared runtime ships a silent stub).
 REAL_MSS = Path(r'C:\Program Files\EA Games\Command and Conquer Generals Zero Hour\Command and Conquer Generals Zero Hour\mss32.dll')
 DEFAULT_MAP = PROFILE/'Maps/Tournament Desert/Tournament Desert.map'
@@ -352,10 +353,11 @@ def main():
             return
     command = [str(engine), *(['-win'] if args.windowed else []), '-quickstart', '-noshellmap',
                *ground_distance.engine_arguments()]
-    if args.official:
+    if not args.replay:  # the skirmish menu
+        kept = OFFICIAL_REPLAYS if args.official else SKIRMISH_REPLAYS
         process = subprocess.Popen(command, cwd=engine.parent, env={**os.environ, PROFILE_ENV: str(profile)})
-        for name in keep_replays(process, profile/'Replays'):
-            print(f'Replay kept: {OFFICIAL_REPLAYS/name}')
+        for name in keep_replays(process, profile/'Replays', kept):
+            print(f'Replay kept: {kept/name}')
         return
     subprocess.run(command, cwd=engine.parent, env={**os.environ, PROFILE_ENV: str(profile)}, check=True)
 
