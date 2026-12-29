@@ -179,6 +179,7 @@ class TorchLivePolicy(NeuralPolicy):
         counters = actor.counters.copy()
         try:
             actor.next_decision_frame = 0
+            actor.on_the_way = []  # a list of its own: the discarded order must not stay in the real one
             actor.act(deepcopy(observation), terrain, frame)
             trunk = self._trunk(actor.last['encoded'])
             self._location(trunk, 0, self._selection_summary(trunk, [])).cpu()

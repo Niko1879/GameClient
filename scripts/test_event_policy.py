@@ -266,6 +266,38 @@ class EventTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 actor.configure_delay(bad)
 
+    def test_lag_brings_every_order_late_and_moves_no_look(self):
+        def play(lag):
+            values = None, Tensor(0), Tensor(0), Tensor(0)
+            count = iter(range(1000))
+            def decide(encoded, memory=None, *, snapshots, **_):
+                if snapshots > 1:
+                    return [{'kind': 'stop', 'units': [next(count)]}], {'kind': 'stop', 'pace': 1.5}, *values
+                return [], {'kind': 'wait', 'pace': 1.5}, *values
+            actor = EventActor(self.policy, seed=4)
+            actor.configure_apm(60)
+            actor.configure_delay(1000)
+            actor.configure_lag(lag)
+            looks, got, frame = [], [], 0
+            with patch.object(self.policy, 'decide', side_effect=decide), \
+                    patch.object(actor, '_encode', return_value={'apm': actor.apm}), patch.object(actor, '_decided'):
+                while frame < 6000:
+                    before = actor.last_look
+                    got += [(frame, a['units'][0]) for a in actor.act(self.obs, self.terrain, frame)]
+                    if actor.last_look != before:
+                        looks.append(frame)
+                    frame = actor.next_deadline_native
+            return looks, got
+        looks, orders = play(0)
+        self.assertGreater(len(orders), 100)
+        for lag in (100, 500):  # 500 ms: up to two orders on the way at once
+            late_looks, late = play(lag)
+            ticks = lag*60//1000
+            self.assertEqual(late_looks, looks)
+            self.assertEqual(late, [(f+ticks, i) for f, i in orders if f+ticks < 6000])
+        with self.assertRaises(ValueError):
+            EventActor(self.policy).configure_lag(2001)
+
     def test_action_delay_draws_from_the_delay_heads_odds(self):
         from network_alphastar import delay_edges
         edges, bins = delay_edges(32), (12, 20)

@@ -86,6 +86,7 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
         actors[0].configure_ratings(*rating_view(args.rating, args.opponent_rating, args.rating_view))
         configure_timing(actors[0], args.apm, args.look_ms, args.longest_look_ms, args.delay_cap_ms,
                          args.delay_steadiness)
+        actors[0].configure_lag(args.lag_ms)
         foreign = None
         if args.opponent_kind == 'policy':
             if getattr(args, 'opponent_code', None):
@@ -105,6 +106,8 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
             configure_timing(actors[1], args.opponent_apm,
                              args.look_ms if args.opponent_look_ms is None else args.opponent_look_ms,
                              args.opponent_longest_look_ms, args.opponent_delay_cap_ms, args.opponent_delay_steadiness)
+            if args.opponent_lag_ms:
+                actors[1].configure_lag(args.opponent_lag_ms)
             if args.learning_side == 1:
                 actors.reverse()
         policy_factions = None
@@ -198,6 +201,8 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                                      opponent_longest=args.opponent_longest_look_ms)}),
                    **({} if not (args.delay_cap_ms or args.opponent_delay_cap_ms) else
                       {'delay_cap_ms': dict(checkpoint=args.delay_cap_ms, opponent=args.opponent_delay_cap_ms)}),
+                   **({'lag_ms': dict(checkpoint=args.lag_ms, opponent=args.opponent_lag_ms)}
+                      if args.lag_ms or args.opponent_lag_ms else {}),
                    **({} if (args.delay_steadiness, args.opponent_delay_steadiness) == (None, None) else
                       {'delay_steadiness': dict(checkpoint=args.delay_steadiness, opponent=args.opponent_delay_steadiness)}),
                    constant_pace=dict(checkpoint=args.constant_pace, opponent=args.opponent_constant_pace),
@@ -277,6 +282,9 @@ def make_parser():
     parser.add_argument('--delay-steadiness', type=float, help='Action delay: the same mean delays, less random the '
                         'higher (gamma shape; default 1: exponential)')
     parser.add_argument('--opponent-delay-steadiness', type=float, help='The same for the --opponent side')
+    parser.add_argument('--lag-ms', type=float, default=0., help="The --checkpoint side's orders reach the game this long "
+                        'after the look they were decided on, as from a model on a server (EventActor.configure_lag)')
+    parser.add_argument('--opponent-lag-ms', type=float, default=0., help='The same for the --opponent side')
     parser.add_argument('--rating-input', action='store_true',
                         help='The --checkpoint model was trained with the rating input (GENERALS_RATING_INPUT=1)')
     parser.add_argument('--opponent-rating-input', action='store_true',

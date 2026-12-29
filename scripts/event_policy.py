@@ -210,6 +210,7 @@ class EventActor:
         self.ratings = rating_inputs(PLAY_RATING, PLAY_RATING)
         self.look_ticks = self.longest_look_ticks = LOOK_TICKS
         self.delay_cap, self.steadiness, self.wait_left = None, None, None
+        self.lag_ticks = 0
         self.apm = apm_inputs(PLAY_APM)
         log = os.environ.get(DECISION_LOG_ENV)
         self.decision_log = open(log, 'a', encoding='utf-8', buffering=1) if log else None
@@ -227,6 +228,7 @@ class EventActor:
         self.next_decision_frame = 0
         self.waits = 0  # looks without an order since the last one
         self.delays = []  # delay head: [frame, bin, its probability] of every wait drawn (RL's behaviour policy)
+        self.on_the_way = []  # lag: [frame, actions] of the orders the game has not got yet
         self.order_due = False  # action delay: the next look is where the drawn delay ends
         self.home_position = None
         self.rate = 60
@@ -291,6 +293,14 @@ class EventActor:
             raise ValueError('Delay steadiness must be in 1..100')
         self.delay_cap, self.steadiness, self.wait_left = ticks, steadiness, None
 
+    def configure_lag(self, milliseconds=0):
+        """The model on a server (user, 29 Dec 2026): an order reaches the game this long after the look it was decided
+        on, the game going on meanwhile. The looks keep their times, so the order rate stays; a look before an order has
+        arrived does not show it. 0..2000 ms."""
+        if not 0 <= milliseconds <= 2000:
+            raise ValueError('The lag must be in 0..2000 ms')
+        self.lag_ticks = round(milliseconds*60/1000)
+
     def _delay(self, encoded, trace):
         """Ticks to the next look; order_due: whether it orders."""
         if trace.get('pace') is None:
@@ -318,14 +328,21 @@ class EventActor:
 
     @property
     def next_deadline_native(self):
-        return native_deadline(self.next_decision_frame, self.rate)
+        return native_deadline(min([self.next_decision_frame, *(due for due, _ in self.on_the_way)]), self.rate)
 
     def act(self, observation, terrain, frame):
         frame = canonical_frame(frame, self.rate)
+        arrived = []
+        while self.on_the_way and self.on_the_way[0][0] <= frame:
+            arrived += self.on_the_way.pop(0)[1]
         if frame < self.next_decision_frame:
             self.counters['skipped_inferences'] += 1
-            return []
-        return self._look(observation, terrain, frame)
+            return arrived
+        actions = self._look(observation, terrain, frame)
+        if self.lag_ticks and actions:
+            self.on_the_way.append((frame+self.lag_ticks, actions))
+            return arrived
+        return arrived+actions
 
     def _look(self, observation, terrain, frame):
         encoded = self._encode(observation, terrain, frame)
