@@ -77,18 +77,22 @@ class CriticTests(unittest.TestCase):
         self.assertNotEqual(float(forward), 0.)
         self.assertAlmostEqual(float(forward), -float(backward), places=12)
         self.assertEqual(float(both[0, 0]), float(forward))
-        self.assertNotEqual(float(both[0, 1]), 0.)
-        self.assertAlmostEqual(float(both[0, 1]), -float(swapped[0, 1]), places=12)
+        self.assertEqual(tuple(both.shape), (1, 1+len(cr.DECAYS)))
+        for rate in range(1, 1+len(cr.DECAYS)):
+            self.assertNotEqual(float(both[0, rate]), 0.)
+            self.assertAlmostEqual(float(both[0, rate]), -float(swapped[0, rate]), places=12)
 
     def test_timed_target_prefers_sooner_wins_and_later_losses(self):
         minute = 3600
         now, soon, late = cr.timed_target([1, 1, 1], [0, 5*minute, 25*minute])
-        self.assertEqual(now, 1.)
-        self.assertTrue(now > soon > late > .5)
-        self.assertAlmostEqual(float(late), .5+.5*np.exp(-.125), places=6)
+        self.assertTrue((now == 1).all())
+        self.assertTrue(((now > soon) & (soon > late) & (late > .5)).all())
+        for share, decay in zip(late, cr.DECAYS):
+            self.assertAlmostEqual(float(share), .5+.5*np.exp(-25*decay), places=6)
+        self.assertTrue((np.diff(late) < 0).all())  # a faster decay leaves less of a late win
         lost = cr.timed_target([0, 0], [5*minute, 25*minute])
-        self.assertAlmostEqual(float(lost[0]), 1-float(soon), places=6)  # zero-sum: both sides' shares sum to 1
-        self.assertLess(lost[0], lost[1])
+        np.testing.assert_allclose(lost[0], 1-soon, atol=1e-6)  # zero-sum: both sides' shares sum to 1
+        self.assertTrue((lost[0] < lost[1]).all())
 
     def test_split_holds_whole_matches(self):
         keys = [f'pgo:{i}' for i in range(4000)]

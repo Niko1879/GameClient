@@ -122,7 +122,7 @@ def _encode(arguments):
 def learned_predictions(model, config, games, workers, limit_frames=None, interval_frames=600, timed=False):
     """{game index: (frames, last frame, P(we win) per frame)}; jobs of CHUNK snapshots, a few in flight.
     interval_frames: the snapshots' spacing (600 = 10 s; the RL critic's finer live snapshots are closer). timed: per
-    frame [P(we win), the time-discounted result's share] instead (critic.timed_target)."""
+    frame [P(we win), the time-discounted result's share at each of critic.DECAYS] instead (critic.timed_target)."""
     import torch
     span = CHUNK*interval_frames
     jobs = []

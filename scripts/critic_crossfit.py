@@ -9,10 +9,11 @@ Time limits have no result: never trained on or judged, but scored (their return
 
     python -B scripts/critic_crossfit.py prepare OUT RUN [RUN ...] [--folds 3]     RUN: play_vs_hard_ai output folders
     python -B scripts/critic_train.py --init POLICY --games OUT/games --labels OUT/fold0.jsonl --output OUT/critic0 ...
-    python -B scripts/critic_crossfit.py score OUT --init POLICY [--device cuda]   once per fold trained
+    python -B scripts/critic_crossfit.py score OUT --fold 0 --init POLICY [--device cuda]   once per fold trained
+    python -B scripts/critic_crossfit.py report OUT
 
-OUT/games.json: every game (key, fold, kind, both armies, us, them, won or null, minutes). OUT/values.npz: per game its
-frames, P(we win) and the time-discounted result's share (critic.timed_target). OUT/report.json: calibration per minute band, by kind of game, by our army and by theirs.
+OUT/games.json: every game (key, fold, kind, both armies, us, them, won or null, minutes). OUT/values{fold}.npz: per game its
+frames, P(we win) and the time-discounted result's share at each rate (critic.DECAYS, timed_target). OUT/report.json: calibration per minute band, by kind of game, by our army and by theirs.
 """
 from __future__ import annotations
 
@@ -98,36 +99,49 @@ def by_group(values, games):
                        log_loss=round(float(np.mean([r[2] for r in rows])), 4)) for name, rows in sorted(groups.items())}
 
 
-def score(out, init, device, workers, interval_ms, limit=None):
+def score(out, init, fold, device, workers, interval_ms, limit=None):
+    """Score fold's held-out games with its critic: OUT/values{fold}.npz."""
     import critic as cr
     from critic_compare import learned_predictions
+    out = Path(out)
+    games = json.loads((out/'games.json').read_text(encoding='utf-8'))['games']
+    held = [dict(game, path=str(out/'games'/f"{game['key']}.jsonl.gz")) for game in games if game['fold'] == fold][:limit]
+    trained = {json.loads(line)['match_key'] for line in (out/f'fold{fold}.jsonl').read_text(encoding='utf-8').splitlines()}
+    if trained & {game['key'] for game in held}:
+        raise SystemExit(f'fold {fold}: a held-out game was trained on')
+    model, reference, _ = cr.load_critic(out/f'critic{fold}'/'critic.npz', device=device, init=init)
+    predictions = learned_predictions(model, reference.config, held, workers, interval_frames=interval_ms*FPS//1000,
+                                      timed=True)
+    arrays = {}
+    for i, (frames, last, both) in predictions.items():
+        both, key = np.asarray(both), held[i]['key']
+        arrays.update({f'frames:{key}': np.asarray(frames), f'last:{key}': np.asarray(last),
+                       f'p:{key}': both[:, 0], f'timed:{key}': both[:, 1:]})
+    np.savez(out/f'values{fold}.npz', **arrays)
+    return len(predictions)
+
+
+def report(out):
+    """OUT/report.json over the folds scored so far."""
     from critic_window_sweep import metrics
     out = Path(out)
-    document = json.loads((out/'games.json').read_text(encoding='utf-8'))
-    games, values, timed = document['games'][:limit], {}, {}
-    for fold in range(document['folds']):
-        held = [i for i, game in enumerate(games) if game['fold'] == fold]
-        trained = {json.loads(line)['match_key'] for line in (out/f'fold{fold}.jsonl').read_text(encoding='utf-8').splitlines()}
-        if trained & {games[i]['key'] for i in held}:
-            raise SystemExit(f'fold {fold}: a held-out game was trained on')
-        if not held:
-            continue
-        model, reference, _ = cr.load_critic(out/f'critic{fold}'/'critic.npz', device=device, init=init)
-        predictions = learned_predictions(model, reference.config, [games[i] for i in held], workers,
-                                          interval_frames=interval_ms*FPS//1000, timed=True)
-        for i, (frames, last, both) in predictions.items():
-            both = np.asarray(both)
-            values[held[i]], timed[held[i]] = (frames, last, both[:, 0].tolist()), both[:, 1]
-        del model
-    np.savez(out/'values.npz', **{f"{part}:{games[i]['key']}": np.asarray(value)
-                                  for i, (frames, _, p) in values.items()
-                                  for part, value in (('frames', frames), ('p', p), ('timed', timed[i]))})
+    games, values, folds = json.loads((out/'games.json').read_text(encoding='utf-8'))['games'], {}, []
+    place = {game['key']: i for i, game in enumerate(games)}
+    for path in sorted(out.glob('values[0-9]*.npz')):
+        folds.append(int(path.stem[6:]))
+        with np.load(path) as arrays:
+            for name in arrays.files:
+                if name.startswith('p:'):
+                    key = name[2:]
+                    if games[place[key]]['fold'] != folds[-1]:
+                        raise SystemExit(f'{path.name}: {key} is of another fold')
+                    values[place[key]] = (arrays['frames:'+key].tolist(), int(arrays['last:'+key]), arrays[name].tolist())
     decided = [i for i in sorted(values) if games[i]['won'] is not None]
     bands, overall = metrics({n: values[i] for n, i in enumerate(decided)}, [games[i] for i in decided])
-    report = dict(games=len(games), scored=len(values), decided=len(decided), overall_log_loss=overall, bands=bands,
-                  groups=by_group(values, games))
-    (out/'report.json').write_text(json.dumps(report, indent=1), encoding='utf-8')
-    return report
+    result = dict(folds=folds, games=len(games), scored=len(values), decided=len(decided), overall_log_loss=overall,
+                  bands=bands, groups=by_group(values, games))
+    (out/'report.json').write_text(json.dumps(result, indent=1), encoding='utf-8')
+    return result
 
 
 def main():
@@ -139,18 +153,24 @@ def main():
     first.add_argument('--folds', type=int, default=3)
     second = actions.add_parser('score')
     second.add_argument('out')
+    second.add_argument('--fold', type=int, required=True)
     second.add_argument('--init', required=True)
     second.add_argument('--device', default='cuda')
     second.add_argument('--workers', type=int, default=8)
     second.add_argument('--interval-ms', type=int, default=2000)
     second.add_argument('--limit', type=int, help='score the first N games only (trials)')
+    third = actions.add_parser('report')
+    third.add_argument('out')
     args = parser.parse_args()
     if args.action == 'prepare':
         games = prepare(args.out, args.runs, args.folds)
         print(json.dumps(dict(games=len(games), decided=sum(g['won'] is not None for g in games),
                               folds=[sum(g['fold'] == f for g in games) for f in range(args.folds)])))
+    elif args.action == 'score':
+        count = score(args.out, args.init, args.fold, args.device, args.workers, args.interval_ms, args.limit)
+        print(f'fold {args.fold}: {count} games scored')
     else:
-        print(json.dumps(score(args.out, args.init, args.device, args.workers, args.interval_ms, args.limit), indent=1))
+        print(json.dumps(report(args.out), indent=1))
 
 
 if __name__ == '__main__':

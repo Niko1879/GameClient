@@ -7,8 +7,8 @@ encoder and core copied whole, reading both players' own observations at the sam
   (TorchPolicyV3.encode_inputs, then the memory-free core) to one core vector each.
 - Head: logit = g(us, them) - g(them, us), so P(we win) + P(they win) = 1 by construction (one prediction per
   snapshot, whichever side asks); g is a small MLP with dropout.
-- A second head of the same form (29 Dec 2026) predicts the time-discounted result: win 1, loss -1, shrunk by DECAY per
-  minute still to play, so a win counts for more the sooner it comes and a loss for less the longer it is held off.
+- A second head of the same form (29 Dec 2026) predicts the time-discounted result: win 1, loss -1, shrunk per minute
+  still to play at each rate of DECAYS (one output a rate), so a win counts for more the sooner it comes and a loss for less the longer it is held off.
   Both are trained together; which one RL uses is RL's choice, and the win chance stays what it was.
 - No ratings and no APM in the input (UNRATED, unknown pace): the critic judges the board, not the ladder, and
   against the skirmish AI neither exists.
@@ -32,7 +32,7 @@ from generals_policy import UNRATED, apm_inputs, scalar_input_slices
 COMMAND_EMBEDDINGS = ('entity_command_ready_embedding', 'entity_command_charging_embedding',
                       'entity_command_progress_embedding')
 HEAD_HIDDEN, HEAD_DROPOUT = 512, 0.1
-DECAY = 0.005  # Per minute (user, 29 Dec 2026): a win 10 minutes sooner is worth ~5% more.
+DECAYS = (.005, .01, .02)  # Per minute (29 Dec 2026): RL picks one; at .01 a win 10 minutes later costs ~5 points of win chance.
 _SAMPLE = re.compile(r'"record":"sample","frame":(\d+),"player_index":(\d+)')
 
 
@@ -192,11 +192,11 @@ def _module():
             self.trunk = torch_policy(reference, device=device, dtype=dtype)
             self.widened = widened
             core = self.trunk.widths['core']
-            def head():
+            def head(outputs):
                 return nn.Sequential(nn.Linear(2*core, HEAD_HIDDEN), nn.ReLU(), nn.Dropout(HEAD_DROPOUT),
                                      nn.Linear(HEAD_HIDDEN, HEAD_HIDDEN//2), nn.ReLU(),
-                                     nn.Linear(HEAD_HIDDEN//2, 1)).to(device=device, dtype=dtype)
-            self.head, self.timed_head = head(), head()
+                                     nn.Linear(HEAD_HIDDEN//2, outputs)).to(device=device, dtype=dtype)
+            self.head, self.timed_head = head(1), head(len(DECAYS))
 
         def cores(self, values):
             """Core vectors (rows, core) of staged rows (stage_rows output)."""
@@ -208,8 +208,8 @@ def _module():
             return core[:, 0]
 
         def outlooks(self, ours, theirs):
-            """(rows, 2) logits for us, each g(us, them) - g(them, us): the win, and the time-discounted result as a
-            share (timed_target)."""
+            """(rows, 1+len(DECAYS)) logits for us, each g(us, them) - g(them, us): the win, then the time-discounted
+            result as a share at each rate (timed_target)."""
             a, b = self.cores(ours), self.cores(theirs)
             a, b = a.to(self.head[0].weight.dtype), b.to(self.head[0].weight.dtype)
             ab, ba = torch.cat([a, b], dim=1), torch.cat([b, a], dim=1)
@@ -245,9 +245,10 @@ def split_of(match_key, validation_share=0.05):
 
 
 def timed_target(won, frames_left, ticks_per_second=60):
-    """The time-discounted result as a share in (0, 1): 1/2 + (won - 1/2) e^(-DECAY minutes left)."""
-    minutes = np.asarray(frames_left, dtype=np.float32)/ticks_per_second/60
-    return (.5+(np.asarray(won, dtype=np.float32)-.5)*np.exp(-DECAY*minutes)).astype(np.float32)
+    """(rows, len(DECAYS)): the time-discounted result as a share in (0, 1), 1/2 + (won - 1/2) e^(-decay minutes left)."""
+    minutes = np.asarray(frames_left, dtype=np.float32)[:, None]/ticks_per_second/60
+    sign = np.asarray(won, dtype=np.float32)[:, None]-.5
+    return (.5+sign*np.exp(-np.asarray(DECAYS, dtype=np.float32)*minutes)).astype(np.float32)
 
 
 def bce(logits, targets):

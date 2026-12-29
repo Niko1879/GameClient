@@ -202,7 +202,7 @@ def score(model, fixed, device, autocast):
             logits = both[:, 0]
             targets = torch.as_tensor(batch['targets'], device=device)
             timed = torch.as_tensor(cr.timed_target(batch['targets'], batch['to_end']), device=device)
-            loss, timed_loss = cr.bce(logits, targets).cpu().numpy(), cr.bce(both[:, 1], timed).cpu().numpy()
+            loss, timed_loss = cr.bce(logits, targets).cpu().numpy(), cr.bce(both[:, 1:], timed).mean(dim=1).cpu().numpy()
             p = torch.sigmoid(logits).cpu().numpy()
             t = batch['targets']
             for i, frame in enumerate(batch['frames']):
@@ -281,7 +281,7 @@ def main(argv=None):
     settings = {k: v for k, v in vars(args).items()}
     settings.update(train_games=len(train), validation_games=len(validation), probe_games=len(probe), steps=steps,
                     head=dict(hidden=cr.HEAD_HIDDEN, dropout=cr.HEAD_DROPOUT, antisymmetric=True),
-                    inputs='both players own views, unrated, unknown APM', loss='mean of BCE on the win label and on the time-discounted result', decay=cr.DECAY,
+                    inputs='both players own views, unrated, unknown APM', loss='mean of BCE on the win label and on the time-discounted result', decays=cr.DECAYS,
                     sciences=len(widened['sciences']), commands=len(widened['commands']))
     print(json.dumps(settings, indent=1), flush=True)
 
@@ -356,7 +356,7 @@ def main(argv=None):
         timed = torch.as_tensor(cr.timed_target(batch['targets'], batch['to_end']), device=device)
         # Summed over the pieces and divided by the whole batch: the same update as one piece of --batch.
         win_loss = cr.bce(both[:, 0], targets).sum()/args.batch
-        ((win_loss+cr.bce(both[:, 1], timed).sum()/args.batch)/2).backward()
+        ((win_loss+cr.bce(both[:, 1:], timed).mean(dim=1).sum()/args.batch)/2).backward()
         piece, pieces_loss = piece+1, pieces_loss+win_loss.item()
         if piece < args.accumulate:
             continue
