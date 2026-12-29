@@ -15,6 +15,7 @@ import base64
 import json
 import os
 import random
+import signal
 from pathlib import Path
 import socket
 import subprocess
@@ -120,6 +121,8 @@ def main():
     parser.add_argument('--pace-bias', type=float, default=0.15)
     parser.add_argument('--delay-cap-ms', type=float, default=3000.)
     args = parser.parse_args()
+    # Ctrl+C ends this at once: Python's own handler would wait for the hidden game's next line. ProcessFamily ends the game.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
     if len(args.name) > 12:
         parser.error('--name: at most 12 letters')
     args.address = args.address or second_address()
