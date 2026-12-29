@@ -11,6 +11,7 @@ which it asks Windows for once (the usual administrator prompt); it is gone afte
   python -B scripts/play_lan.py --address 127.0.0.2 --join 127.0.0.1     (the model against a hosting one: a check)
 """
 import argparse
+import base64
 import json
 import os
 import random
@@ -25,34 +26,69 @@ from engine_runtime import PROFILE_ENV, disable_power_throttling, isolation_prof
 from generals_identity import PLAYER_FACTIONS
 import play_headed as headed
 from play_vs_hard_ai import RANKED_MAPS
+from replay_converter import ProcessFamily
 
 FOLDER = headed.CACHE/'lan'
 # Above the usual home addresses: the official game takes the lowest one it finds for itself.
 SECOND_ADDRESS = '192.168.250.2'
 
 
-def own_address(address):
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+def reaches(source, target):
+    """Whether two of this PC's addresses pass datagrams to each other."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as a, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as b:
         try:
-            probe.bind((address, 0))
+            a.bind((source, 0))
+            b.bind((target, 0))
+            b.settimeout(0.5)
+            a.sendto(b'?', b.getsockname())
+            return b.recvfrom(8)[1][0] == source
         except OSError:
             return False
-    return True
+
+
+def network_address():
+    """The address this PC uses on its network, which the official game takes too. Nothing is sent."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(('192.0.2.1', 9))
+        return probe.getsockname()[0]
+
+
+# On the network connection itself: Windows passes nothing between that and the loopback interface. The coexistence setting
+# comes first, since a fixed address would otherwise end DHCP there. Both last until a restart; undone if the PC's own
+# address does not survive.
+ADD_ADDRESS = """
+$own = '%s'; $second = '%s'
+$i = (Get-NetIPAddress -AddressFamily IPv4 -IPAddress $own).InterfaceIndex
+if (-not $i) { exit 1 }
+netsh interface ipv4 delete address 'Loopback Pseudo-Interface 1' $second store=active
+if ((Get-NetIPInterface -InterfaceIndex $i -AddressFamily IPv4).Dhcp -eq 'Enabled') {
+  netsh interface ipv4 set interface $i dhcpstaticipcoexistence=enabled store=active
+  if ($LASTEXITCODE) { exit 2 }
+}
+netsh interface ipv4 add address $i $second 255.255.255.255 store=active skipassource=true
+Start-Sleep 4
+if (-not (Get-NetIPAddress -AddressFamily IPv4 -IPAddress $own -ErrorAction SilentlyContinue)) {
+  netsh interface ipv4 delete address $i $second store=active
+  ipconfig /renew
+  exit 3
+}
+"""
 
 
 def second_address():
-    if own_address(SECOND_ADDRESS):
+    own = network_address()
+    if reaches(own, SECOND_ADDRESS) and reaches(SECOND_ADDRESS, own):
         return SECOND_ADDRESS
     print(f'This PC needs a second address ({SECOND_ADDRESS}, until it restarts). Windows will ask for permission.', flush=True)
-    add = ('interface ipv4 add address "Loopback Pseudo-Interface 1" '
-           f'{SECOND_ADDRESS} 255.255.255.255 skipassource=true store=active')
-    subprocess.run(['powershell', '-NoProfile', '-Command',
-                    f"Start-Process netsh -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '{add}'"], check=False)
+    script = base64.b64encode((ADD_ADDRESS % (own, SECOND_ADDRESS)).encode('utf-16-le')).decode()
+    subprocess.run(['powershell', '-NoProfile', '-Command', 'Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden '
+                    f"-ArgumentList '-NoProfile -EncodedCommand {script}'"], check=False)
     for _ in range(20):
-        if own_address(SECOND_ADDRESS):
+        if reaches(own, SECOND_ADDRESS) and reaches(SECOND_ADDRESS, own):
+            print(f'Added; {own} and {SECOND_ADDRESS} reach each other.', flush=True)
             return SECOND_ADDRESS
         time.sleep(0.5)
-    raise SystemExit('The address was not added, so the two games cannot run on one PC.')
+    raise SystemExit(f'{own} and {SECOND_ADDRESS} do not reach each other, so the two games cannot meet on one PC.')
 
 
 def actor_command(args):
@@ -110,6 +146,7 @@ def main():
         process = subprocess.Popen(command, cwd=engine.parent, env=environment, stdout=subprocess.PIPE, text=True,
                                    errors='replace', creationflags=subprocess.CREATE_NO_WINDOW)
         disable_power_throttling(int(process._handle))
+        family = ProcessFamily(process.pid)  # closing this window ends the hidden game and its model
         try:
             for line in process.stdout:
                 if line.startswith(('LAN ', 'ERROR')):
@@ -118,6 +155,7 @@ def main():
         finally:
             if process.poll() is None:
                 process.kill()
+            family.close()
         for replay in (profile/'Replays').glob('00000000*.rep'):
             kept = folder/'replays'
             kept.mkdir(exist_ok=True)
