@@ -80,6 +80,20 @@ class SkirmishWorkerTests(unittest.TestCase):
         self.assertEqual(sent[1]['actions'], {'2': [{'kind': 'view2'}]})
 
 
+class OwnMapsTests(unittest.TestCase):
+    def test_new_maps_are_copied_once_and_a_folder_without_its_map_is_not(self):
+        with tempfile.TemporaryDirectory() as folder:
+            mine, profile = Path(folder)/'Maps', Path(folder)/'profile'
+            for name, file in (('New', 'New.map'), ('Had', 'Had.map'), ('Nested', 'readme.txt')):
+                (mine/name).mkdir(parents=True)
+                (mine/name/file).write_text('mine')
+            (profile/'Maps/Had').mkdir(parents=True)
+            self.assertEqual(play_headed.own_maps(profile, [mine, Path(folder)/'absent']), ['New'])
+            self.assertEqual((profile/'Maps/New/New.map').read_text(), 'mine')
+            self.assertEqual(list((profile/'Maps/Had').iterdir()), [])
+            self.assertEqual(play_headed.own_maps(profile, [mine]), [])
+
+
 class KeepReplaysTests(unittest.TestCase):
     def test_each_game_is_kept_whole_and_an_old_one_is_not(self):
         with tempfile.TemporaryDirectory() as folder:

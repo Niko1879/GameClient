@@ -81,6 +81,20 @@ def official_runtime():
     return OFFICIAL_GAME
 
 
+def own_maps(profile, folders=None):
+    """Copy the maps in the user's own Zero Hour data folder that the private profile lacks, so a downloaded map goes in
+    one place for the official client and for these launchers. Only read there."""
+    name = 'Command and Conquer Generals Zero Hour Data/Maps'
+    folders = folders or [Path.home()/'OneDrive/Documents'/name, Path.home()/'Documents'/name]
+    added = []
+    for source in (p for folder in folders if folder.is_dir() for p in sorted(folder.iterdir())):
+        target = profile/'Maps'/source.name
+        if source.is_dir() and not target.exists() and (source/(source.name+'.map')).is_file():
+            shutil.copytree(source, target)
+            added.append(source.name)
+    return added
+
+
 def keep_replays(process, folder, kept=OFFICIAL_REPLAYS):
     """Copy each game's Last Replay to `kept` while the game runs (the next game overwrites it), under the time it began."""
     kept.mkdir(parents=True, exist_ok=True)
@@ -303,6 +317,8 @@ def main():
         engine = staged_engine(args.build.resolve(), mod_runtime(runtime, args.mod) if args.mod else runtime)
         if args.skirmish:
             profile = isolation_profile(PROFILE, CACHE/('headed-play/official-profile' if args.official else 'headed-play/skirmish-profile'))
+            for name in own_maps(profile):
+                print(f'Map added: {name}')
             rules = []
             if args.official:
                 import genonline_conversion as go
