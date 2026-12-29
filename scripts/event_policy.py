@@ -158,8 +158,8 @@ def placement_config(config, mode):
 LOOK_TICKS = 12
 # At most ten orders a second, whatever the look interval.
 MIN_ORDER_TICKS = 6
-# Action delay's shortest wait after an order (user, 27 Dec 2026): 0.25 s.
-MIN_DELAY_TICKS = 15
+# Action delay's shortest wait after an order (user, 27 Dec 2026): 0.25 s. The environment's is for experiments (1: none).
+MIN_DELAY_TICKS = int(os.environ.get('GENERALS_MIN_DELAY_TICKS', 15))
 # A file each actor appends one line per look to (play_headed --decisions); unset: no log.
 DECISION_LOG_ENV = 'GENERALS_DECISION_LOG'
 # Opt-in (order_cleaning.dozer_disarm): a dozers-only move is sent as Disarm Mines at the same point.
