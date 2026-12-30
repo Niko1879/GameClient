@@ -314,7 +314,8 @@ def main(argv=None):
 
     if args.batch % args.accumulate:
         parser.error('--batch must divide into --accumulate pieces')
-    stream = TrainStream(config, train, snapshots=args.snapshots, batch=args.batch//args.accumulate, seed=f'{args.seed}:{resumes}')
+    stream = TrainStream(config, train, snapshots=args.snapshots, batch=args.batch//args.accumulate, seed=f'{args.seed}:{resumes}',
+                         buffer_games=max(8, 512//args.snapshots))  # The same memory whatever the snapshots a game.
     loader = torch.utils.data.DataLoader(stream, batch_size=None, num_workers=args.workers, collate_fn=_unchanged,
                                          persistent_workers=args.workers > 0, prefetch_factor=4 if args.workers else None)
     every = max(1, steps//args.validations)
