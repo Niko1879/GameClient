@@ -104,7 +104,7 @@ def long_check_games():
 def _encode(arguments):
     """(game index, frames, last paired frame, staged ours, staged theirs) for one game's snapshots in [lo, hi)."""
     from critic_train import worker_state
-    config, index, path, us, lo, hi = arguments
+    config, index, path, us, lo, hi, who = arguments
     state = worker_state(config)
     last = []
     def choose(paired):
@@ -114,7 +114,7 @@ def _encode(arguments):
     frames = sorted(snapshots)
     if not frames:
         return index, [], last[0], None, None
-    pairs = [cr.encode_pair(state['encoder'], terrain, homes, f, snapshots[f], us) for f in frames]
+    pairs = [cr.encode_pair(state['encoder'], terrain, homes, f, snapshots[f], us, who) for f in frames]
     return (index, frames, last[0], cr.stage_rows(state['reference'], [p[0] for p in pairs]),
             cr.stage_rows(state['reference'], [p[1] for p in pairs]))
 
@@ -128,7 +128,7 @@ def learned_predictions(model, config, games, workers, limit_frames=None, interv
     jobs = []
     for i, g in enumerate(games):
         end = limit_frames or int(g['minutes']*3600)+600
-        jobs += [(config, i, g['path'], g['us'], lo, min(lo+span, limit_frames or lo+span)) for lo in range(0, end, span)]
+        jobs += [(config, i, g['path'], g['us'], lo, min(lo+span, limit_frames or lo+span), g.get('who')) for lo in range(0, end, span)]
     results = {}
     with ProcessPoolExecutor(workers) as pool:
         window = 2*workers

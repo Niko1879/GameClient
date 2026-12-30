@@ -8,7 +8,7 @@ Both kinds of game go in together, both armies visible to the critic (each side'
   critic_train.pairs_of_game).
 Time limits have no result: never trained on or judged, but scored (their return is the critic's last value).
 
-    python -B scripts/critic_crossfit.py prepare OUT RUN [RUN ...] [--folds 3]     RUN: play_vs_hard_ai output folders
+    python -B scripts/critic_crossfit.py prepare OUT RUN [RUN ...] [--folds 3] [--also OLDER_RUN ...]     RUN: play_vs_hard_ai output folders named KIND-GENERATION
     python -B scripts/critic_train.py --init POLICY --games OUT/games --labels OUT/fold0.jsonl --output OUT/critic0 ...
     python -B scripts/critic_crossfit.py score OUT --fold 0 --init POLICY [--device cuda]   once per fold trained
     python -B scripts/critic_crossfit.py report OUT
@@ -57,26 +57,37 @@ def games_of(run):
     return games
 
 
+def players_of(game, newest):
+    """{str(player): critic.WHO code} of a game from a run named KIND-GENERATION: the newest model 1, the one before 2, older 3, the script AI 4."""
+    age = newest-int(game['key'].split('~', 1)[0].rsplit('-', 1)[1])
+    model = lambda age: 1+min(age, 2)
+    return {str(game['us']): model(age), str(game['them']): {'ai': 4, 'self': model(age), 'past': model(age+1)}[game['kind']]}
+
+
 def label(game):
     """critic_train's label row of a decided game."""
-    row = dict(match_key=game['key'], replay_sha256=game['key'],
+    row = dict(match_key=game['key'], replay_sha256=game['key'], who=game['who'],
                won={str(game['us']): game['won'], str(game['them']): 1-game['won']})
     return row if game['kind'] in ('self', 'past') else dict(row, ours=game['us'])
 
 
-def prepare(out, runs, folds):
+def prepare(out, runs, folds, also=()):
+    """runs: the generation's, split into folds and scored. also: runs of the generation before, trained on by every fold and never scored."""
     out = Path(out)
     (out/'games').mkdir(parents=True, exist_ok=True)
     games = [game for run in runs for game in games_of(run)]
-    if len({game['key'] for game in games}) != len(games):
+    older = [game for run in also for game in games_of(run) if game['won'] is not None]
+    if len({game['key'] for game in games+older}) != len(games)+len(older):
         raise SystemExit('Two runs of the same name: their games would be mixed up')
-    for game in games:
+    newest = max(int(Path(run).name.rsplit('-', 1)[1]) for run in runs)
+    for game in games+older:
         target = out/'games'/f"{game['key']}.jsonl.gz"
         if not target.exists():
             os.link(game['source'], target)
-        game.update(fold=fold_of(game['key'], folds), path=str(target.resolve()))
+        game.update(fold=fold_of(game['key'], folds), path=str(target.resolve()), who=players_of(game, newest))
     for fold in range(folds):
         rows = [label(game) for game in games if game['won'] is not None and game['fold'] != fold]
+        rows += [label(game) for game in older]
         (out/f'fold{fold}.jsonl').write_text(''.join(json.dumps(row)+'\n' for row in rows), encoding='utf-8')
     (out/'games.json').write_text(json.dumps(dict(folds=folds, games=games), indent=1), encoding='utf-8')
     return games
@@ -152,6 +163,7 @@ def main():
     first.add_argument('out')
     first.add_argument('runs', nargs='+')
     first.add_argument('--folds', type=int, default=3)
+    first.add_argument('--also', nargs='*', default=[], help='older runs, trained on by every fold, never scored')
     second = actions.add_parser('score')
     second.add_argument('out')
     second.add_argument('--fold', type=int, required=True)
@@ -164,7 +176,7 @@ def main():
     third.add_argument('out')
     args = parser.parse_args()
     if args.action == 'prepare':
-        games = prepare(args.out, args.runs, args.folds)
+        games = prepare(args.out, args.runs, args.folds, args.also)
         print(json.dumps(dict(games=len(games), decided=sum(g['won'] is not None for g in games),
                               folds=[sum(g['fold'] == f for g in games) for f in range(args.folds)])))
     elif args.action == 'score':

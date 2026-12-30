@@ -37,7 +37,7 @@ BANDS = ('0-2', '2-5', '5-10', '10-15', '15+')
 
 
 def load_games(games_dir, labels_path):
-    """[(match_key, path, won {player_index: label}, ours)] for labelled games present on disk, sorted by key. ours:
+    """[(match_key, path, won {player_index: label}, ours, who)] for labelled games present on disk, sorted by key. ours:
     the label's 'ours' (RL games: our policy's player) or None (human replays: either side)."""
     games = []
     with open(labels_path, encoding='utf-8') as stream:
@@ -46,7 +46,7 @@ def load_games(games_dir, labels_path):
             path = Path(games_dir)/(row['replay_sha256']+'.jsonl.gz')
             if path.exists():
                 games.append((row['match_key'], str(path), {int(k): float(v) for k, v in row['won'].items()},
-                              row.get('ours')))
+                              row.get('ours'), row.get('who')))
     return sorted(games)
 
 
@@ -64,7 +64,7 @@ def pairs_of_game(state, game, frames_choice, rng):
     ours when labelled (19 Dec: RL games vs the scripted AI are asymmetric and the critic is only asked about our
     policy; a random side taught it the AI's chances on half the rows, so early on, when the sides look alike, it
     hedged to ~50% against our ~64%), else drawn at random per snapshot (human replays: symmetric)."""
-    key, path, won, ours_player = game
+    key, path, won, ours_player, who = game
     last = []
     def choose(frames):
         last.append(frames[-1] if frames else 0)
@@ -76,7 +76,7 @@ def pairs_of_game(state, game, frames_choice, rng):
         if set(views) != set(won):
             continue
         us = int(ours_player) if ours_player is not None else rng.choice(sorted(views))
-        ours, theirs = cr.encode_pair(state['encoder'], terrain, homes, frame, views, us)
+        ours, theirs = cr.encode_pair(state['encoder'], terrain, homes, frame, views, us, who)
         result.append((ours, theirs, won[us], frame, key, last[0]-frame))
     return result
 
@@ -219,7 +219,7 @@ def score(model, fixed, device, autocast):
 
 def save_weights(model, path, document):
     arrays = {'p_'+name: p.detach().float().cpu().numpy() for name, p in model.trunk.weights.items()}
-    for prefix, head in (('h_', model.head), ('t_', model.timed_head)):
+    for prefix, head in (('h_', model.head), ('t_', model.timed_head), ('w_', model.who)):
         arrays.update({prefix+name: p.detach().float().cpu().numpy() for name, p in head.state_dict().items()})
     arrays['metadata'] = np.asarray(json.dumps(document))
     temporary = path.with_suffix('.part.npz')
@@ -287,7 +287,7 @@ def main(argv=None):
 
     trunk_params = list(model.trunk.parameters())
     optimizer = torch.optim.AdamW([dict(params=trunk_params, lr=args.trunk_lr),
-                                   dict(params=[*model.head.parameters(), *model.timed_head.parameters()], lr=args.head_lr)],
+                                   dict(params=[*model.head.parameters(), *model.timed_head.parameters(), *model.who.parameters()], lr=args.head_lr)],
                                   weight_decay=args.weight_decay)
     peaks = [args.trunk_lr, args.head_lr]
     def set_lr(step):

@@ -36,6 +36,10 @@ DECAYS = (.005, .01, .02, .04)  # Per minute (29 Dec 2026): RL picks one; at .02
 _SAMPLE = re.compile(r'"record":"sample","frame":(\d+),"player_index":(\d+)')
 
 
+# Who plays a side: 0 not told, 1 the newest model, 2 the one before, 3 older ones, 4 the script AI (critic_crossfit.players_of).
+WHO = 5
+
+
 def critic_config(config):
     """The policy config with sciences and commands widened to every faction, appended after China's own."""
     sciences = sorted({name for faction in PLAYER_FACTIONS for name in config['promotions'].get(faction, ())}
@@ -105,15 +109,16 @@ def read_game(path, frames=None):
     return terrain, homes, {frame: views for frame, views in snapshots.items() if len(views) == 2}
 
 
-def encode_pair(encoder, terrain, homes, frame, views, us):
+def encode_pair(encoder, terrain, homes, frame, views, us, who=None):
     """Encoded rows (ours, theirs) for one snapshot: each in its own frame, the other's general as enemy identity,
-    unrated, unknown pace."""
+    unrated, unknown pace. who: {str(player): WHO code}, who plays each side; None: not told."""
     them = next(index for index in views if index != us)
     rows = []
     for me, other in ((us, them), (them, us)):
         row = encoder.encode(views[me], terrain, frame, home_position=homes[me])
         row['enemy_identity'] = encoder.identity.player_identity(views[other]['player']['faction'])
         row['ratings'], row['apm'] = UNRATED, apm_inputs(None)
+        row['who'] = (who or {}).get(str(me), 0)
         rows.append(row)
     return rows
 
@@ -164,6 +169,8 @@ def load_critic(path, *, device='cpu', init=None):
             parameter.copy_(torch.as_tensor(arrays['p_'+name]))
     for head, prefix in ((model.head, 'h_'), (model.timed_head, 't_')):
         head.load_state_dict({key[2:]: torch.as_tensor(arrays[key]) for key in arrays.files if key.startswith(prefix)})
+    if 'w_weight' in arrays.files:  # Critics trained before 30 Dec 2026 were not told who plays: zeros, as built.
+        model.who.load_state_dict({'weight': torch.as_tensor(arrays['w_weight'])})
     return model.eval(), reference, metadata
 
 
@@ -177,7 +184,7 @@ def stage_rows(reference, rows, dtype=np.float32):
     """encode_values for a list of encoded rows (CPU, picklable output)."""
     from training_preparation import encode_values
     values, _ = encode_values(_Spec(reference, dtype), rows)
-    return values
+    return dict(values, who=np.asarray([row.get('who', 0) for row in rows]))
 
 
 def _module():
@@ -197,15 +204,18 @@ def _module():
                                      nn.Linear(HEAD_HIDDEN, HEAD_HIDDEN//2), nn.ReLU(),
                                      nn.Linear(HEAD_HIDDEN//2, outputs)).to(device=device, dtype=dtype)
             self.head, self.timed_head = head(1), head(len(DECAYS))
+            self.who = nn.Embedding(WHO, core).to(device=device, dtype=dtype)
+            nn.init.zeros_(self.who.weight)
 
         def cores(self, values):
             """Core vectors (rows, core) of staged rows (stage_rows output)."""
-            trunk = self.trunk
+            trunk, values = self.trunk, dict(values)
+            who = torch.as_tensor(values.pop('who'), device=trunk.device)
             out = trunk.encode_inputs(trunk.stager.stage(values))
             rows = out['core_input'].shape[0]
             core, _ = trunk.core(out['core_input'][:, None],
                                  torch.zeros((rows, 1), dtype=torch.bool, device=trunk.device), trunk.initial_state(rows))
-            return core[:, 0]
+            return core[:, 0]+self.who(who).to(core.dtype)
 
         def outlooks(self, ours, theirs):
             """(rows, 1+len(DECAYS)) logits for us, each g(us, them) - g(them, us): the win, then the time-discounted

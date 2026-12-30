@@ -46,6 +46,20 @@ class CrossfitTest(unittest.TestCase):
             decided = [key for key, game in games.items() if game['won'] is not None]
             self.assertEqual(sorted(seen), sorted(decided*2))  # each decided game trains the two other critics
 
+    def test_who_plays_each_side_and_older_runs_only_train(self):
+        with tempfile.TemporaryDirectory() as root:
+            old = self.run_folder(root, 'self-0', True)
+            runs = [self.run_folder(root, 'ai-1', False), self.run_folder(root, 'self-1', True)]
+            games = {g['key']: g for g in prepare(Path(root)/'out', runs, 3, [old])}
+            self.assertEqual({key.split('~')[0] for key in games}, {'ai-1', 'self-1'})
+            for key, game in games.items():
+                self.assertEqual(game['who'], {str(game['us']): 1, str(game['them']): 4 if game['kind'] == 'ai' else 1})
+            for fold in range(3):
+                rows = [json.loads(line) for line in (Path(root)/'out'/f'fold{fold}.jsonl').read_text().splitlines()]
+                older = [row for row in rows if row['match_key'].startswith('self-0~')]
+                self.assertEqual(len(older), 8)  # every decided one, in every fold
+                self.assertEqual({who for row in older for who in row['who'].values()}, {2})
+
     def test_groups_leave_time_limits_out(self):
         games = [dict(won=1, kind='ai', own='A', enemy='B'), dict(won=None, kind='ai', own='A', enemy='B')]
         groups = by_group({0: ([0, 20000], 20000, [.5, .9]), 1: ([0], 0, [.1])}, games)
