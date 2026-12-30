@@ -146,16 +146,19 @@ def training_games(start, count=100_000, weights=None, ranked=False):
     return out
 
 
-def matchup_games(rounds, seed=0, self_play=False):
+def matchup_games(rounds, seed=0, self_play=False, opponent=None):
     """Every one of our 12 armies against every AI army, `rounds` times (user, 28 Dec 2026: 144 matchups, one deck, no
     random draw): any prefix is balanced, each 12 games in a row holding every army once on each side. Start positions
     alternate between rounds, maps are dealt from shuffled ROOMY_MAPS. The same seed is the same list, and more rounds
     only add to it.
 
     self_play: the same deal for games of the checkpoint against itself ('faction' is then the other side's army), on
-    all RANKED_MAPS and with match IDs and seeds of their own."""
-    rng, out, deck = random.Random(f"{'self-play ' if self_play else ''}matchups {seed}"), [], []
-    maps, base = (RANKED_MAPS, 50_000_000) if self_play else (ROOMY_MAPS, 0)
+    all RANKED_MAPS and with match IDs and seeds of their own.
+
+    opponent: a name for the other checkpoint of --opponent, kept in the game ('own' is still ours); self-play's rules,
+    another deal, match IDs and seeds of their own."""
+    rng, out, deck = random.Random(f"{'opponent ' if opponent else 'self-play ' if self_play else ''}matchups {seed}"), [], []
+    maps, base = (RANKED_MAPS, 70_000_000 if opponent else 50_000_000) if self_play else (ROOMY_MAPS, 0)
     first = {(own, ai): rng.randrange(2) for own in range(12) for ai in range(12)}
     for k in range(rounds):
         for shift in rng.sample(range(12), 12):
@@ -167,7 +170,7 @@ def matchup_games(rounds, seed=0, self_play=False):
                 out.append(dict(name=f'{FACTIONS[own][7:]}-v-{FACTIONS[ai][7:]}-g{k}', map=deck.pop(), side=side,
                                 faction=FACTIONS[ai], own=FACTIONS[own], seed=MATCHUP_SEED+base+100_000*seed+i,
                                 match_id=TRAINING_MATCH_ID+500_000_000+base+100_000*seed+i,
-                                **({'self_play': True} if self_play else {})))
+                                **({'self_play': True} if self_play else {}), **({'opponent': opponent} if opponent else {})))
     return out
 
 
@@ -463,6 +466,8 @@ def main():
                         help='Every army of ours against every AI army, ROUNDS times (matchup_games), instead of the fixed set')
     parser.add_argument('--self-play', action='store_true',
                         help='With --matchups: the checkpoint plays both sides (same settings, no script AI), on every ranked map')
+    parser.add_argument('--opponent', metavar='CHECKPOINT', help='With --self-play: this older checkpoint plays the other '
+                        'side (same settings); RL trains on our side only (rl_generation)')
     parser.add_argument('--matchups-seed', type=int, default=0, help='Another deal of maps, order and game seeds')
     parser.add_argument('--faction-apm', action='store_true',
                         help="The APM input of the army we play (play_head_to_head.FACTION_APM) instead of --apm")
@@ -524,6 +529,8 @@ def main():
         raise SystemExit('--servers: at least 1')
     if args.self_play and (args.matchups is None or args.mod or args.end_on_hunt or args.max_dozers or args.no_cc_before):
         raise SystemExit('--self-play goes with --matchups, without --mod or the dozer curriculum')
+    if args.opponent and not args.self_play:
+        raise SystemExit('--opponent goes with --self-play')
     if args.matchups is not None and args.training is not None:
         raise SystemExit('--matchups and --training are two lists of games: pass one')
     if (args.export or args.critic_snapshots) and args.training is None and args.matchups is None:
@@ -537,6 +544,9 @@ def main():
     frozen = output/'checkpoint.npz'
     if not frozen.exists():
         shutil.copy2(args.checkpoint, frozen)
+    rival = output/'opponent.npz' if args.opponent else None
+    if rival and not rival.exists():
+        shutil.copy2(args.opponent, rival)
     meta = dict(checkpoint=str(Path(args.checkpoint).resolve()), checkpoint_sha256=cycle.digest(frozen),
                 engine_sha256=cycle.digest(runner.ENGINE), scripts_sha256=cycle.digest(args.scripts),
                 critic_sha256=cycle.digest(args.critic),
@@ -550,6 +560,7 @@ def main():
                 **({'training': args.training, 'export': args.export} if args.training is not None else {}),
                 **({'matchups_seed': args.matchups_seed, 'export': args.export} if args.matchups is not None else {}),
                 **({'self_play': True} if args.self_play else {}),
+                **({'opponent_sha256': cycle.digest(rival)} if rival else {}),
                 **({'faction_apm': True} if args.faction_apm else {}),
                 **({'delay_cap_ms': args.delay_cap_ms} if args.delay_cap_ms else {}),
                 **({'live_export': True} if args.live_export else {}),
@@ -605,7 +616,7 @@ def main():
     results_path = output/'results.json'
     results = {r['game']['name']: r for r in (cycle.load(results_path) or [])}
     weights = json.loads(Path(args.faction_weights).read_text(encoding='utf-8')) if args.faction_weights else None
-    pool = (matchup_games(args.matchups, args.matchups_seed, args.self_play) if args.matchups is not None else
+    pool = (matchup_games(args.matchups, args.matchups_seed, args.self_play, rival and meta['opponent_sha256'][:12]) if args.matchups is not None else
             training_games(args.training, weights=weights, ranked=args.ranked_maps) if args.training is not None else games())
     if args.money_scales:  # fixed per collection, so a restarted collector draws the same scales
         scales = json.loads(Path(args.money_scales).read_text(encoding='utf-8'))
@@ -620,7 +631,9 @@ def main():
             waiting.append(json.loads((folder/'game.json').read_text(encoding='utf-8')))
             todo = [g for g in todo if g['name'] != folder.name]
     frames = str(round(args.minutes*60*FPS))
-    servers = []
+    servers, rivals = [], []
+    if args.opponent and args.inference_address:
+        raise SystemExit('--opponent needs local inference servers')
     if args.inference_address:
         addresses = args.inference_address
     elif todo:
@@ -630,11 +643,14 @@ def main():
         try:
             for index in range(args.servers):
                 servers.append(start_inference_server(args, output, [frozen], f'a{index or ""}'))
+            for index in range(args.servers if rival else 0):
+                servers.append(start_inference_server(args, output, [rival], f'o{index or ""}'))
+                rivals.append(servers[-1][2])
         except BaseException:
             for process, *_ in servers:
                 process.kill()
             raise
-        addresses = [address for *_, address in servers]
+        addresses = [address for *_, address in servers if address not in rivals]
 
     def hunt_rule(game):
         """The game's --end-on-hunt minute (0: plays to the end)."""
@@ -691,7 +707,9 @@ def main():
                            *(['--opponent-kind', 'policy', '--opponent-policy-faction', game['faction'],
                               '--opponent-apm', str(game_apm(game['faction'], None if args.faction_apm else args.apm, args.faction_apm)),
                               '--opponent-pace-bias', str(args.pace_bias),
-                              *(['--opponent-delay-cap-ms', str(args.delay_cap_ms)] if args.delay_cap_ms else [])]
+                              *(['--opponent-delay-cap-ms', str(args.delay_cap_ms)] if args.delay_cap_ms else []),
+                              *(['--opponent', str(rival), '--opponent-inference-server', rivals[slot % len(rivals)]] if rival else []),
+                              *(['--opponent-rating-input'] if rival and args.rating_input else [])]
                              if args.self_play else ['--opponent-kind', 'hard_ai', '--bot-faction', game['faction']]),
                            '--learning-side', str(game['side']), '--seed', str(game['seed']),
                            '--max-frames', frames, '--ticks', '6', '--output', str(folder),

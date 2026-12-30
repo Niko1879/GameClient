@@ -6,7 +6,8 @@ entries_of(run, identity) gives a play_vs_hard_ai run's games as dataset entries
 - apm_input: each controlled player's own army input (play_head_to_head.game_apm), by player;
 - ratings: the inputs the run was played with;
 - drawn_waits: every wait the policy drew, by player (delays.json), the delay head's actions.
-Self-play games hold both sides' rows.
+Self-play games hold both sides' rows. Games against an older checkpoint (play_vs_hard_ai --opponent) train on our side
+only: the policy being updated did not choose the other side's actions.
 
 pack OUT RUN... --critic FOLDER (29 Dec) makes an update of them, with the scores of critics that never saw the game
 (critic_crossfit): OUT/dataset.json, OUT/weights.json (train_events.RowWeights: every controlled player's advantages),
@@ -16,7 +17,7 @@ The time decay (critic.DECAYS, picked by --decay, per game minute): a win counts
 same, so a won game is worth more the sooner it ends. credit() is GAE over the critic's snapshots under that discount.
 A game at the time limit has no result: its last score stands. Against the AI the critic can be a little off at some
 minutes for our kind of play, which would push whatever was done then: each half minute's mean over the games is
-subtracted. In self-play both sides' scores add up to one, so that mean is 0 by itself.
+subtracted; against an older checkpoint too, which it cannot tell from ours. In self-play both sides' scores add up to one, so that mean is 0 by itself.
 """
 from __future__ import annotations
 
@@ -59,9 +60,11 @@ def entries_of(run, identity, names=None):
         waits, controlled = load(folder/'delays.json'), summary['controlled_players']
         if set(waits) != {str(player) for player in controlled}:
             raise ValueError(f"{game['name']}: waits of players {sorted(waits)}, controlled {controlled}")
+        if game.get('opponent'):
+            waits = {str(us): waits[str(us)]}
         ratings = {us: meta['rating'], them: meta['opponent_rating']}
         out.append((result, dict(
-            entry, split='train', drawn_waits=waits,
+            entry, split='train', drawn_waits=waits, **({'excluded_players': [str(them)]} if game.get('opponent') else {}),
             apm_input={str(player): army_apm(armies[player], meta) for player in controlled},
             ratings={str(player): {'rating': rating, 'estimated': False} for player, rating in ratings.items()},
             faction_identities=[list(identity.player_identity(armies[player])) for player in (us, them)]), manifest))
@@ -104,12 +107,15 @@ def pack(out, runs, critic, decay, gae_lambda, settings, held_out=.02):
                     scored[key] = (frames, credit(arrays[name][:, column], frames, int(arrays['last:'+key]), game['won'],
                                                   decay, gae_lambda))
     half = lambda frames: frames//(TICKS_A_MINUTE//2)
-    against_ai = [scored[key] for key in scored if games[key]['kind'] == 'ai']
-    if against_ai:
-        halves = np.concatenate([half(frames) for frames, _ in against_ai])
-        count = np.bincount(halves)
-        mean = np.bincount(halves, weights=np.concatenate([a for _, a in against_ai]))/np.maximum(count, 1)
-        mean[count < 1000] = 0.  # the last minutes: too few games to tell a slip of the critic from luck
+    means = {}
+    for kind in ('ai', 'past'):  # one-sided: only our side's credit is used
+        ours = [scored[key] for key in scored if games[key]['kind'] == kind]
+        if ours:
+            halves = np.concatenate([half(frames) for frames, _ in ours])
+            count = np.bincount(halves)
+            mean = np.bincount(halves, weights=np.concatenate([a for _, a in ours]))/np.maximum(count, 1)
+            mean[count < 1000] = 0.  # the last minutes: too few games to tell a slip of the critic from luck
+            means[kind] = mean
     config = read_document(settings['policy'])['config']
     identity = NeuralPolicy(config, parameters=False).encoder.identity
     entries, sides, files, kept = [], {}, [], []
@@ -120,8 +126,8 @@ def pack(out, runs, critic, decay, gae_lambda, settings, held_out=.02):
             game, (frames, advantages) = games[key], scored[key]
             if entry['match_key'] in sides:
                 raise ValueError(f"{key}: match {entry['match_key']} is there twice")
-            if game['kind'] == 'ai':
-                advantages = advantages-mean[half(frames)]
+            if game['kind'] in means:
+                advantages = advantages-means[game['kind']][half(frames)]
             sign = {game['us']: 1, game['them']: -1}
             if not {int(player) for player in entry['drawn_waits']} <= set(sign):
                 raise ValueError(f'{key}: its players are not the critic\'s')
@@ -141,8 +147,8 @@ def pack(out, runs, critic, decay, gae_lambda, settings, held_out=.02):
     (out/'shards.txt').write_text('\n'.join(files)+'\n', encoding='utf-8', newline='\n')
     count = lambda **want: sum(all(game[k] == v for k, v in want.items()) for game in kept)
     report = dict(games=len(kept), train=count(split='train'), validation=count(split='validation'), against_ai=count(kind='ai'),
-                  self_play=count(kind='self'), time_limits=count(won=None), decay=decay, gae_lambda=gae_lambda,
-                  minute_means=[round(float(m), 4) for m in mean] if against_ai else [], weights=settings['weights'])
+                  self_play=count(kind='self'), against_past=count(kind='past'), time_limits=count(won=None), decay=decay, gae_lambda=gae_lambda,
+                  minute_means={kind: [round(float(m), 4) for m in mean] for kind, mean in means.items()}, weights=settings['weights'])
     (out/'pack.json').write_text(json.dumps(report, indent=1), encoding='utf-8')
     return report
 

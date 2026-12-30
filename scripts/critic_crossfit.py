@@ -4,7 +4,8 @@ scores only the games it never saw.
 
 Both kinds of game go in together, both armies visible to the critic (each side's own snapshot, critic.py):
 - against the script AI: our side only (the label's 'ours');
-- self-play: either side, drawn at random per snapshot (no 'ours'; critic_train.pairs_of_game).
+- self-play, and games against an older checkpoint ('past'): either side, drawn at random per snapshot (no 'ours';
+  critic_train.pairs_of_game).
 Time limits have no result: never trained on or judged, but scored (their return is the critic's last value).
 
     python -B scripts/critic_crossfit.py prepare OUT RUN [RUN ...] [--folds 3]     RUN: play_vs_hard_ai output folders
@@ -51,7 +52,7 @@ def games_of(run):
         them, = (int(player) for player in summary['rewards'] if int(player) != us)
         won = {'win': 1, 'loss': 0}.get(result['outcome'])
         games.append(dict(key=f"{run.name}~{game['name']}", source=str(source.resolve()), us=us, them=them, won=won,
-                          kind='self' if game.get('self_play') else 'ai', own=game['own'], enemy=game['faction'],
+                          kind='past' if game.get('opponent') else 'self' if game.get('self_play') else 'ai', own=game['own'], enemy=game['faction'],
                           minutes=float(result['minutes'])))
     return games
 
@@ -60,7 +61,7 @@ def label(game):
     """critic_train's label row of a decided game."""
     row = dict(match_key=game['key'], replay_sha256=game['key'],
                won={str(game['us']): game['won'], str(game['them']): 1-game['won']})
-    return row if game['kind'] == 'self' else dict(row, ours=game['us'])
+    return row if game['kind'] in ('self', 'past') else dict(row, ours=game['us'])
 
 
 def prepare(out, runs, folds):

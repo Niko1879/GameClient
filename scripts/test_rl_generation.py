@@ -38,6 +38,27 @@ class CreditTests(unittest.TestCase):
         np.testing.assert_allclose(credit(shares, frames, 6000, 1, .02, .95), -credit(1-shares, frames, 6000, 0, .02, .95))
 
 
+class EntriesTests(unittest.TestCase):
+    def test_an_older_opponents_side_is_not_trained_on(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run, save = Path(folder), lambda path, value: (path.parent.mkdir(parents=True, exist_ok=True), path.write_text(json.dumps(value)))
+            save(run/'meta.json', dict(apm=60, faction_apm=False, rating=2000, opponent_rating=2000))
+            games = [dict(name=name, side=1, self_play=True, own='FactionGLA', faction='FactionChina', **more)
+                     for name, more in (('past', {'opponent': 'abc'}), ('self', {}))]
+            save(run/'results.json', [dict(game=game) for game in games])
+            for game in games:
+                at = run/'games'/game['name']
+                save(at/'summary.json', dict(controlled_players=[2, 3]))
+                save(at/'post.json', dict(ai_player=2, manifest=f"x/{game['name']}.json", match_key=game['name']))
+                save(at/'delays.json', {'2': [[1, 1, .5]], '3': [[2, 1, .5]]})
+                save(run/'shards'/f"{game['name']}.json", dict(entries=[dict(match_key=game['name'])]))
+            identity = mock.Mock(player_identity=lambda army: [army])
+            past, own = (entry for _, entry, _ in rl_generation.entries_of(run, identity))
+            self.assertEqual((set(past['drawn_waits']), past['excluded_players']), ({'3'}, ['2']))
+            self.assertEqual(set(own['drawn_waits']), {'2', '3'})
+            self.assertNotIn('excluded_players', own)
+
+
 class PackTests(unittest.TestCase):
     def test_both_sides_get_their_own_credit_and_held_out_games_none(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -45,8 +66,8 @@ class PackTests(unittest.TestCase):
             critic, frames = root/'critic', np.arange(0, 7200, 120)
             critic.mkdir()
             rng, games, arrays = np.random.default_rng(2), [], {}
-            for n in range(40):
-                kind = 'ai' if n < 20 else 'self'
+            for n in range(60):
+                kind = 'ai' if n < 20 else 'self' if n < 40 else 'past'
                 key = f'{kind}-0~g{n}'
                 games.append(dict(key=key, fold=0, kind=kind, us=2, them=3, won=[1, 0, None][n % 3]))
                 arrays.update({f'timed:{key}': rng.random((len(frames), 4)), f'frames:{key}': frames, f'last:{key}': 7200})
@@ -55,18 +76,19 @@ class PackTests(unittest.TestCase):
 
             def entries(run, identity, names):
                 return [(dict(game=dict(name=name)), dict(match_key=f'{run.name}:{name}', path=f'{name}.zip', drawn_waits={
-                    player: [] for player in (('2',) if run.name == 'ai-0' else ('2', '3'))}), None) for name in sorted(names)]
+                    player: [] for player in (('2',) if run.name != 'self-0' else ('2', '3'))}), None) for name in sorted(names)]
             (root/'header.json').write_text(json.dumps(dict(entries=[1], kind='k', order_cleaning='old')))
             with mock.patch.object(rl_generation, 'entries_of', entries), mock.patch('generals_policy.NeuralPolicy'), \
                     mock.patch('policy_checkpoints.read_document', return_value=dict(config={})):
-                report = rl_generation.pack(root/'out', [root/'ai-0', root/'self-0'], critic, .02, .95, dict(
+                report = rl_generation.pack(root/'out', [root/'ai-0', root/'self-0', root/'past-0'], critic, .02, .95, dict(
                     policy='p', header=root/'header.json', weights=dict(human_weight=0., weighting='ppo', ppo_old='old')), held_out=.2)
             data, weights = (json.loads((root/'out'/name).read_text()) for name in ('dataset.json', 'weights.json'))
             self.assertNotIn('order_cleaning', data)
             split = {entry['match_key']: entry['split'] for entry in data['entries']}
             self.assertEqual(set(weights['games']), {key for key, value in split.items() if value == 'train'})
             self.assertGreater(report['validation'], 0)
-            self.assertEqual(report['games'], 40)
+            self.assertEqual((report['games'], report['self_play'], report['against_past']), (60, 20, 20))
+            self.assertTrue(all(set(weights['games'][key]) == {'2'} for key in weights['games'] if key.startswith('past')))
             key = next(key for key in weights['games'] if key.startswith('self'))
             mine, theirs = (weights['games'][key][player]['advantages'] for player in '23')
             np.testing.assert_allclose(mine, -np.asarray(theirs))

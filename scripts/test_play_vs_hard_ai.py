@@ -36,6 +36,14 @@ class MatchupTests(unittest.TestCase):
         self.assertEqual(our_player({'side': 1, 'self_play': True}, {'controlled_players': [2, 3]}), 3)
         self.assertEqual(our_player({'side': 1}, {'controlled_players': [3]}), 3)
 
+    def test_games_against_an_older_checkpoint_are_their_own(self):
+        past, others = matchup_games(2, 1, True, 'abc'), matchup_games(2, 1, True)+matchup_games(2, 1)
+        self.assertEqual({g['opponent'] for g in past}, {'abc'})
+        self.assertTrue(all(g['self_play'] for g in past))
+        self.assertFalse(any('opponent' in g for g in others))
+        for field in ('seed', 'match_id'):
+            self.assertFalse({g[field] for g in past} & {g[field] for g in others})
+
     def test_tally_counts_our_army_too(self):
         games = matchup_games(1)[:2]
         results = {g['name']: dict(game=g, verdict=v) for g, v in zip(games, ('win', 'loss'))}
