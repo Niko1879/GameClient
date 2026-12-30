@@ -187,13 +187,41 @@ def live_snapshots(trajectory, destination, exe_crc):
 
 def snapshots(trajectory, destination, exe_crc):
     """Keep the header, the map and every player's 10 s snapshot (frame % cadence == 0: all players share those
-    frames, so ours and the opponent's pair up), gzip JSON lines; the per-decision samples are dropped."""
+    frames, so ours and the opponent's pair up), gzip JSON lines; the per-decision samples are dropped. The file is read
+    back, and written again if it differs (30 Dec 2026: one flipped bit in this PC's memory made a line unreadable)."""
+    for _ in range(3):
+        kept, written = write_snapshots(trajectory, destination, exe_crc)
+        if read_back(destination) == written:
+            return kept
+        print(f'{destination.name}: read back differently, writing it again', flush=True)
+    destination.unlink()
+    raise ValueError(f'{destination.name}: damaged on every write')
+
+
+def read_back(path):
+    """(lines, CRC-32) of a gzip JSON lines file, None if it does not read or parse."""
     import gzip
+    import zlib
+    lines, crc = 0, 0
+    try:
+        with gzip.open(path, 'rb') as stream:
+            for line in stream:
+                json.loads(line)
+                lines, crc = lines+1, zlib.crc32(line, crc)
+    except (ValueError, OSError, EOFError, zlib.error):
+        return None
+    return lines, crc
+
+
+def write_snapshots(trajectory, destination, exe_crc):
+    """snapshots() once: (what it kept, (lines, CRC-32) of the text it meant to write)."""
+    import gzip
+    import zlib
     from replay_training import records
     destination.parent.mkdir(parents=True, exist_ok=True)
     partial = destination.with_suffix('.part')
-    counts, ticks, frames = {}, None, 0
-    with gzip.open(partial, 'wt', encoding='utf-8', compresslevel=6) as out:
+    counts, ticks, frames, lines, crc = {}, None, 0, 0, 0
+    with gzip.open(partial, 'wb', compresslevel=6) as out:
         for record in records(trajectory, lazy=False):
             kind = record['record']
             if kind == 'header':
@@ -205,12 +233,14 @@ def snapshots(trajectory, destination, exe_crc):
                 if record['frame'] % cadence or record.get('light') or 'observation' not in record:
                     continue
                 counts[record['player_index']] = counts.get(record['player_index'], 0)+1
-            out.write(json.dumps(record, separators=(',', ':'))+'\n')
+            line = (json.dumps(record, separators=(',', ':'))+'\n').encode('utf-8')
+            lines, crc = lines+1, zlib.crc32(line, crc)
+            out.write(line)
     if len(counts) < 2:
         partial.unlink()
         raise ValueError(f'snapshots for {len(counts)} players')
     partial.replace(destination)
-    return dict(snapshots=counts, minutes=round(frames/ticks/60, 1))
+    return dict(snapshots=counts, minutes=round(frames/ticks/60, 1)), (lines, crc)
 
 
 def worker(slot, jobs, results, ai=False):

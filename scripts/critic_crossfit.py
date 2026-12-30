@@ -58,10 +58,13 @@ def games_of(run):
 
 
 def players_of(game, newest):
-    """{str(player): critic.WHO code} of a game from a run named KIND-GENERATION: the newest model 1, the one before 2, older 3, the script AI 4."""
-    age = newest-int(game['key'].split('~', 1)[0].rsplit('-', 1)[1])
+    """{str(player): critic.WHO code} of a game from a run named KIND-GENERATION: the newest model 1, the one before 2, older 3, the script AI 4.
+    A past game's opponent is the generation before the run's, or generation N in a run named oldN-GENERATION."""
+    kind, generation = game['key'].split('~', 1)[0].rsplit('-', 1)
+    age = newest-int(generation)
     model = lambda age: 1+min(age, 2)
-    return {str(game['us']): model(age), str(game['them']): {'ai': 4, 'self': model(age), 'past': model(age+1)}[game['kind']]}
+    rival = newest-int(kind[3:]) if kind.startswith('old') else age+1
+    return {str(game['us']): model(age), str(game['them']): {'ai': 4, 'self': model(age), 'past': model(rival)}[game['kind']]}
 
 
 def label(game):
