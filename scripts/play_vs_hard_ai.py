@@ -704,7 +704,7 @@ def main():
                     kept = Path(log.name).with_suffix(f".failed{failures[game['name']]}.log")  # the retry reuses the name
                     os.replace(log.name, kept)
                     print(json.dumps({'event': 'game_failed', 'game': game['name'],
-                                      'attempt': failures[game['name']], 'log': str(kept)}), flush=True)
+                                      'attempt': failures[game['name']], 'exit': process.returncode, 'log': str(kept)}), flush=True)
                     if failures[game['name']] < 3:
                         todo.append(game)
                     continue
