@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT/'.cache'
 GAME = ROOT/'replay-runtime/game'
 PROFILE = ROOT/'replay-runtime/gameplay-profile'
-CHECKPOINT = CACHE/'cloud-runs/v18-loose/final/best.npz'
+CHECKPOINT = CACHE/'rl18/update1/u1-a/latest.npz'  # the newest generation that won its tests
 BUILD = ROOT/'build/win32-vcpkg/GeneralsMD/Release/GeneralsOnlineZH.exe'
 PLAYTEST_BUILD = ROOT/'build/win32-vcpkg-playtest/GeneralsMD/Release/GeneralsOnlineZH.exe'
 PLAYTEST_GAME = ROOT/'replay-runtime/playtest'
@@ -270,11 +270,11 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--device', default='cpu', help='Inference device: cpu, or cuda for the ROCm/CUDA build')
     parser.add_argument('--apm', type=float, help="The model's APM input (default: its army's, play_head_to_head.FACTION_APM)")
-    parser.add_argument('--pace-bias', type=float, default=0.,
+    parser.add_argument('--pace-bias', type=float, default=.15,
                         help='Order rate x exp(bias) in every state (evaluate_events --pace-bias)')
     parser.add_argument('--look-ms', type=float, default=200., help='Game time from an order to the next look')
     parser.add_argument('--longest-look-ms', type=float, default=1000., help='That interval doubles with each look that waits, up to this')
-    parser.add_argument('--delay-cap-ms', type=float, default=1000., help='Action delay, asleep at most this long '
+    parser.add_argument('--delay-cap-ms', type=float, default=3000., help='Action delay, asleep at most this long '
                         '(evaluate_events --delay-cap-ms); 0: looks that act or wait, at the look intervals')
     parser.add_argument('--delay-steadiness', type=float, help='The same mean delays, less random the higher '
                         '(evaluate_events --delay-steadiness)')
