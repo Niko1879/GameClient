@@ -132,6 +132,11 @@ LIVE_ENGINES = {
     # (likely a sighting retired on the playback's extra frame past a truncated end; its bins were pruned).
     'edfe194854161c4b208c195177699a8941cd8077a33c36de9e764c78e07c68e0':
         '2a01799282a560d083acc6ac524e40fe2c9c2658d3cf3dae517c2a3d0e0e9105',
+    # 30 Dec 2026, the RL engine (rl_engine.py): our AI on the official release v2026.12.5. Not the pinned engine's game
+    # logic (its timings differ), but the same rules data, observations, actions and catalogue, so its games train the
+    # same models.
+    'a8b362e02cb00b8ad501087f3dde35479e459b5c1863e722224ab375214af6a9':
+        '78ee58a0e14b6afbcaf23746fcca0c01d2bd6f8b292af4b9d138dad3c6dd6c07',
     # 14 Dec 2026, + the AI money curriculum (ScriptActions doGiveMoney: positive gifts times GENERALS_AI_MONEY_SCALE;
     # unset = exactly as before). Unscaled games, .cache/vs-ai/money-qual-a: 8 games vs Advanced AI (u33), every live
     # export (9,734 rows) and critic export equal to its playback on the pinned engine (--check-live-export).

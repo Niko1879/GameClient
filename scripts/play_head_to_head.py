@@ -30,6 +30,7 @@ for name in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
 import cycle_runtime as cycle
 from engine_runtime import PROFILE_ENV, disable_power_throttling, isolation_profile, preflight
 from pipeline_resources import tree
+import rl_engine
 import run_prepared_training as runner
 
 MAPS = {'[RANK] TD NoBugsCars ZH v1': 'ed468fe5a5cb4e2145fa0b37bc5d2a1d4eec58b55fba58395deebe9f17dbd083',
@@ -254,7 +255,6 @@ def main():
     from generals_identity import PLAYER_FACTIONS
     parser.add_argument('--a-faction', choices=tuple(PLAYER_FACTIONS), default='FactionChina', help='Faction of A')
     parser.add_argument('--b-faction', choices=tuple(PLAYER_FACTIONS), default='FactionChina', help='Faction of B')
-    parser.add_argument('--engine', help='Engine exe in replay-runtime/game (default: the pinned runner.ENGINE)')
     parser.add_argument('--device', help='Torch inference device passed to evaluate_events (cuda needs the ROCm '
                         'venv); default: the NumPy policy on the CPU')
     parser.add_argument('--no-replays', dest='record_replays', action='store_false',
@@ -284,9 +284,7 @@ def main():
         if marked != getattr(args, key+'_rating_input'):
             raise SystemExit(f'--{key}: RATING_INPUT marker {"present" if marked else "absent"}; '
                              f'pass --{key}-rating-input exactly when the model was trained with the rating input')
-    engine_path = Path(args.engine).resolve() if args.engine else runner.ENGINE
-    if engine_path.parent != runner.ENGINE.parent:
-        raise SystemExit('--engine must sit in replay-runtime/game (the runtime copied per game)')
+    engine_path = rl_engine.ENGINE
     output = Path(args.output).resolve()
     (output/'logs').mkdir(parents=True, exist_ok=True)
     frozen = {}
@@ -328,9 +326,7 @@ def main():
 
     runtime = output/'runtime'
     if not runtime.exists():
-        def ignore(directory, names):
-            return [n for n in names if Path(n).suffix.lower() in ('.log', '.dmp', '.tmp', '.jsonl')]
-        shutil.copytree(runner.ENGINE.parent, runtime, copy_function=cycle.clone_file, ignore=ignore)
+        rl_engine.stage(runtime)
     engine = runtime/engine_path.name
     assert cycle.digest(engine) == meta['engine_sha256']
     profiles = {}
@@ -343,6 +339,7 @@ def main():
                 isolation_profile(ROOT/'replay-runtime/gameplay-profile', profile, maps=list(args.maps))
             for name, sha in ((n, MAPS[n]) for n in args.maps):
                 assert cycle.digest(profile/'Maps'/name/(name+'.map')) == sha
+            rl_engine.write_settings(profile, runtime)
             preflight(engine, profile, output/'logs'/f'preflight-{slot}.log', 120)
             profiles[slot] = profile
         return profiles[slot]
@@ -398,7 +395,8 @@ def main():
                 map_path = profile/'Maps'/game['map']/(game['map']+'.map')
                 command = [sys.executable, '-B', str(ROOT/'scripts/evaluate_events.py'),
                            '--checkpoint', str(frozen['a']), '--opponent', str(frozen['b']),
-                           '--exe', str(engine), '--map', str(map_path), '--opponent-kind', 'policy',
+                           '--exe', str(engine), '--mod-ini-crc', str(rl_engine.INI_CRC),
+                           '--map', str(map_path), '--opponent-kind', 'policy',
                            '--learning-side', str(game['side']), '--seed', str(game['seed']),
                            '--max-frames', frames, '--ticks', '6', '--output', str(folder),
                            '--rating-view', args.rating_view, '--observation-format', args.observation_format,

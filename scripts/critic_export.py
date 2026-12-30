@@ -164,12 +164,12 @@ def ai_snapshots(runtime, profile, replay, destination, exe_crc, work):
         shutil.rmtree(work, ignore_errors=True)
 
 
-def playback_export(runtime, profile, replay, work, interval_ms=INTERVAL_MS):
-    """The critic's export of a replay against the AI on the pinned engine: its trajectory path under work."""
+def playback_export(runtime, profile, replay, work, interval_ms=INTERVAL_MS, engine=None):
+    """The critic's export of a replay against the AI on the runtime's engine (default: the pinned one): its trajectory path under work."""
     import replay_conversion as rc
     from replay_training import export
     proof = export(SimpleNamespace(
-        exe=runtime/rc.ENGINE.name, replay=replay, output=work, user_data=profile, data_pack=None, interval_ms=interval_ms,
+        exe=runtime/(engine or rc.ENGINE.name), replay=replay, output=work, user_data=profile, data_pack=None, interval_ms=interval_ms,
         timeout=TIMEOUT, ticks_per_second=60, storage='binary', placement_mode='fast', audit_level='integrity',
         quiet_capture='all', capture_policy=None, replay_logic='current', engine_session=None, allow_ai=True,
         all_players=True))

@@ -29,16 +29,12 @@ OUTPUT/DRAIN: start no more games, finish the running ones. OUTPUT/DONE is writt
   python -B scripts/play_vs_hard_ai.py --checkpoint X.npz --output DIR [--parallel 24] [--rating-input]
   python -B scripts/play_vs_hard_ai.py parallel FILE N   (set a running collector's game count; see --parallel-file)
   python -B scripts/play_vs_hard_ai.py post GAME_DIR CRITIC   (internal: one game's post-game job)
-  python -B scripts/play_vs_hard_ai.py restat OUTPUT [--mod DIR] [--workers 8]   (stats again, current stats engine)
 
-Stats playback runs the run's own copy of the stats engine (value_metrics.BUILD, the local build: same game logic as
-the pinned engine plus the stats exporter's builder counts, 7 Dec 2026), pinned in meta.json.
+Everything runs on one engine, the RL engine (rl_engine.py: the official release v2026.12.5 with our AI, 30 Dec 2026),
+pinned in meta.json.
 
---observation-format binary (default, 7 Dec 2026): games run on that same copy, which sends each look's observation
-as the replay export's binary encoding instead of a JSON tree (about half of a live engine's CPU went to the JSON).
-It must be one of replay_bootstrap.LIVE_ENGINES, each checked equal to the JSON observations over whole games
-(--observation-format both). The action catalogue, the export and so the training rows stay on the pinned engine;
-a replay's export replays it there, checking the game logic's CRCs. json: the pinned engine, as before.
+--observation-format binary (default, 7 Dec 2026): the engine sends each look's observation as the replay export's binary encoding instead of a JSON tree (about half of a live engine's CPU went to the JSON).
+It must be one of replay_bootstrap.LIVE_ENGINES. both: each observation in both forms, checked equal.
 
 --live-export (with --export, 9 Dec 2026): the game's engine writes the replay's export as it plays (self-play reset's
 export: the same capture a playback runs, with its own observation memory), so the post job only audits it against
@@ -62,6 +58,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'scripts'))
+import rl_engine
 for name in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
     os.environ[name] = '1'
 
@@ -110,7 +107,6 @@ FPS = 60
 START_RAM, STOP_RAM = 3*1024**3, 1024**3
 TRAINING_SEED, TRAINING_MATCH_ID, MATCHUP_SEED = 3_000_000, 9_100_000_000, 50_000_000
 DEFAULT_CRITIC = ROOT/'.cache/rl-ai/critic.json'
-STATS_EXE = 'engine-stats.exe'
 
 
 def games():
@@ -195,6 +191,7 @@ def post(folder, critic_path):
     for old in replays.iterdir():
         old.unlink()
     shutil.copy2(folder/'episode.rep', replays/'episode.rep')
+    rl_engine.write_settings(profile, runtime)
     os.environ[PROFILE_ENV] = str(profile)
     os.environ['GENERALS_AI_USER_DATA'] = str(profile)
     try:  # the profile is a copy of the game (~0.85 GB): never leave one behind (failed jobs filled C:, 11 Dec)
@@ -218,7 +215,7 @@ def hand_judgement(folder, profile, runtime, output, critic_path):
     from scheduled_capture import run_engine
     replays = profile/'Replays'
     started = time.time()
-    code = run_engine([str(runtime/STATS_EXE), '-headless', '-replay', 'episode.rep', '-exportStats'],
+    code = run_engine([str(runtime/rl_engine.ENGINE.name), '-headless', '-replay', 'episode.rep', '-exportStats'],
                       cwd=runtime, log_path=profile/'engine.log', timeout=1800, creationflags=subprocess.CREATE_NO_WINDOW)
     written = list(replays.glob('*.gz'))
     if len(written) != 1:
@@ -242,7 +239,7 @@ def hand_judgement(folder, profile, runtime, output, critic_path):
 
 def critic_snapshots(folder, game, profile, output):
     """Both players' 10 s snapshots for the learned critic (critic_export.ai_snapshots): OUTPUT/critic/GAME.jsonl.gz."""
-    from critic_export import ai_snapshots, live_snapshots, playback_export
+    from critic_export import live_snapshots, playback_export, snapshots
     from harvest_china_replays import parse_replay
     from replay_training import export_difference
     started = time.time()
@@ -256,12 +253,14 @@ def critic_snapshots(folder, game, profile, output):
         if meta.get('check_live_export'):
             difference = export_difference(live, playback_export(output/'runtime', profile, replay,
                                                                  profile/'critic-check',
-                                                                 meta.get('critic_interval_ms', 10000)))
+                                                                 meta.get('critic_interval_ms', 10000),
+                                                                 rl_engine.ENGINE.name))
             if difference:
                 raise SystemExit(f'live critic export differs from the playback export: {difference}')
         kept = live_snapshots(live, destination, crc)
     else:
-        kept = ai_snapshots(output/'runtime', profile, replay, destination, crc, profile/'critic-export')
+        kept = snapshots(playback_export(output/'runtime', profile, replay, profile/'critic-export',
+                                         engine=rl_engine.ENGINE.name), destination, crc)
     return dict(critic_snapshots=destination.name, critic_players=kept['snapshots'], critic_minutes=kept['minutes'],
                 critic_seconds=round(time.time()-started, 1))
 
@@ -284,7 +283,7 @@ def export_rows(folder, game, profile, output, meta):
     (replay.parent/'episode.json').write_text(json.dumps({'match_id': game['match_id']}))
     key = match_key(header, {'match_id': game['match_id']}, replay)
     catalog = output/'action-catalog.json'
-    playback = lambda destination: export(SimpleNamespace(exe=output/'runtime'/rc.ENGINE.name, replay=replay,
+    playback = lambda destination: export(SimpleNamespace(exe=output/'runtime'/rl_engine.ENGINE.name, replay=replay,
         output=destination, user_data=profile, data_pack=None, interval_ms=100, timeout=2400, ticks_per_second=60,
         storage='binary', placement_mode='fast', audit_level='integrity', quiet_capture='scheduled',
         capture_policy=rc.POLICY, replay_logic='current', engine_session=None, allow_ai=True))
@@ -294,7 +293,7 @@ def export_rows(folder, game, profile, output, meta):
         trajectory = profile/'export'/header['exe_crc']/(replay.name+'.training.bin')
         trajectory.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(folder/'episode.rep.training.bin', trajectory)
-        proof = adopt_live(output/'runtime'/STATS_EXE, replay, trajectory, allow_ai=True)
+        proof = adopt_live(output/'runtime'/rl_engine.ENGINE.name, replay, trajectory, allow_ai=True)
         if meta.get('check_live_export'):
             difference = export_difference(trajectory, playback(profile/'export-check')['trajectory'])
             if difference:
@@ -327,16 +326,12 @@ def export_rows(folder, game, profile, output, meta):
 
 
 def make_runtime(output, meta, scripts, mod):
-    """OUTPUT/runtime: the pinned engine's runtime with the AI's scripts, the mod's INI overrides and the stats
-    engine, each checked against meta.json."""
+    """OUTPUT/runtime: the RL engine's runtime with the AI's scripts and the mod's INI overrides, each checked against
+    meta.json."""
     import cycle_runtime as cycle
-    import run_prepared_training as runner
-    import value_metrics as vm
     runtime = output/'runtime'
     if not runtime.exists():
-        keep = lambda d, names: [n for n in names if n.lower().endswith(('.exe', '.log', '.dmp', '.tmp', '.jsonl'))
-                                 and n != runner.ENGINE.name]
-        shutil.copytree(runner.ENGINE.parent, runtime, copy_function=cycle.clone_file, ignore=keep)
+        rl_engine.stage(runtime)
         target = runtime/'Data/Scripts/SkirmishScripts.scb'
         target.unlink()  # break the hard link before writing: never touch the shared original
         shutil.copyfile(scripts, target)
@@ -345,43 +340,11 @@ def make_runtime(output, meta, scripts, mod):
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.unlink(missing_ok=True)  # a cloned file may be a hard link to the shared original
             shutil.copyfile(path, destination)
-    if not (runtime/STATS_EXE).exists():
-        shutil.copy2(vm.BUILD, runtime/STATS_EXE)
     assert cycle.digest(runtime/'Data/Scripts/SkirmishScripts.scb') == meta['scripts_sha256']
     for name, digest in meta.get('mod_ini_sha256', {}).items():
         assert cycle.digest(runtime/'Data'/name) == digest, name
-    assert cycle.digest(runtime/STATS_EXE) == meta['stats_engine_sha256'], 'the stats engine changed since this run began'
+    assert cycle.digest(runtime/rl_engine.ENGINE.name) == meta['engine_sha256'], 'the engine changed since this run began'
     return runtime
-
-
-def restat(output, mod, workers):
-    """Stats (and critic series) again for every game of a run, on the current stats engine: post jobs without the
-    export. For runs made before the stats engine had builder counts (the v16 benchmarks)."""
-    import cycle_runtime as cycle
-    import value_metrics as vm
-    from concurrent.futures import ThreadPoolExecutor
-    output = Path(output).resolve()
-    meta = json.loads((output/'meta.json').read_text(encoding='utf-8'))
-    meta.update(stats_engine_sha256=cycle.digest(vm.BUILD), export=False)
-    shutil.rmtree(output/'runtime', ignore_errors=True)  # rebuilt with this stats engine
-    (output/'meta.json').write_text(json.dumps(meta, indent=2))
-    scripts = mod/'SkirmishScripts.scb' if mod else ROOT/'SkirmishScripts.scb'
-    make_runtime(output, meta, scripts, mod)
-    by_name = {g['name']: g for g in games()}
-    folders = [f for f in sorted((output/'games').glob('*')) if (f/'episode.rep').exists() and (f/'summary.json').exists()]
-    for folder in folders:
-        if not (folder/'game.json').exists():
-            (folder/'game.json').write_text(json.dumps(by_name[folder.name]))
-    critic = str(DEFAULT_CRITIC if DEFAULT_CRITIC.exists() else ROOT/'.cache/rl-ai/critic-human.json')
-
-    def one(folder):
-        with (output/'logs'/f'{folder.name}.restat.log').open('w', encoding='utf-8') as log:
-            return folder.name, subprocess.run([sys.executable, '-B', str(ROOT/'scripts/play_vs_hard_ai.py'), 'post',
-                                                str(folder), critic], stdout=log, stderr=subprocess.STDOUT,
-                                               creationflags=subprocess.CREATE_NO_WINDOW).returncode
-    with ThreadPoolExecutor(workers) as pool:
-        failed = [name for name, code in pool.map(one, folders) if code]
-    print(json.dumps({'games': len(folders), 'failed': failed}))
 
 
 def our_player(game, summary):
@@ -439,10 +402,6 @@ def main():
         return post(sys.argv[2], sys.argv[3])
     if sys.argv[1:2] == ['parallel']:
         return set_parallel(sys.argv[2], int(sys.argv[3]))
-    if sys.argv[1:2] == ['restat']:
-        rest = sys.argv[3:]
-        mod = Path(rest[rest.index('--mod')+1]).resolve() if '--mod' in rest else None
-        return restat(sys.argv[2], mod, int(rest[rest.index('--workers')+1]) if '--workers' in rest else 8)
     import cycle_runtime as cycle
     from engine_runtime import PROFILE_ENV, disable_power_throttling, isolation_profile, preflight
     from pipeline_resources import tree
@@ -548,11 +507,8 @@ def main():
     if rival and not rival.exists():
         shutil.copy2(args.opponent, rival)
     meta = dict(checkpoint=str(Path(args.checkpoint).resolve()), checkpoint_sha256=cycle.digest(frozen),
-                engine_sha256=cycle.digest(runner.ENGINE), scripts_sha256=cycle.digest(args.scripts),
+                engine_sha256=cycle.digest(rl_engine.ENGINE), scripts_sha256=cycle.digest(args.scripts),
                 critic_sha256=cycle.digest(args.critic),
-                # The run's own copy once made (a later local rebuild does not change a run under way).
-                stats_engine_sha256=cycle.digest(output/'runtime'/STATS_EXE if (output/'runtime'/STATS_EXE).exists()
-                                                 else vm.BUILD),
                 minutes=args.minutes, rating=args.rating,
                 opponent_rating=args.opponent_rating, rating_input=args.rating_input, apm=args.apm,
                 pace_bias=args.pace_bias, look_ms=args.look_ms, observation_format=args.observation_format,
@@ -582,8 +538,7 @@ def main():
     cycle.save(output/'meta.json', meta)
 
     runtime = make_runtime(output, meta, args.scripts, mod)
-    engine = runtime/runner.ENGINE.name  # the pinned engine: preflight, action catalogue
-    live_engine = engine if args.observation_format == 'json' else runtime/STATS_EXE
+    engine = runtime/rl_engine.ENGINE.name
     profiles = {}
 
     def profile_for(slot):
@@ -594,6 +549,7 @@ def main():
                 isolation_profile(ROOT/'replay-runtime/gameplay-profile', profile, maps=list(MAPS+RANKED_MAPS))
             for name in MAPS+RANKED_MAPS:
                 assert cycle.digest(profile/'Maps'/name/(name+'.map')) == MAP_SHA[name]
+            rl_engine.write_settings(profile, runtime)
             profiles[slot] = profile
         return profiles[slot]
     parallel_file = Path(args.parallel_file).resolve() if args.parallel_file else output/'parallel.txt'
@@ -601,17 +557,18 @@ def main():
         set_parallel(parallel_file, args.parallel)
     preflight(engine, profile_for(0), output/'logs'/'preflight.log', 120)
     preflight_text = (output/'logs'/'preflight.log').read_text(encoding='utf-8', errors='replace')
-    if mod:  # the mod's rules have their own INI CRC: read it from the handshake and pin it for this run
-        import re
-        crc = int(re.search(r'"engine_ini_crc":\s*(\d+)', preflight_text).group(1))
-        if meta.setdefault('mod_ini_crc', crc) != crc:
-            raise SystemExit('The mod runtime INI CRC changed since this run started')
-        cycle.save(output/'meta.json', meta)
+    import re
+    crc = int(re.search(r'"engine_ini_crc":\s*(\d+)', preflight_text).group(1))
+    if (crc == rl_engine.INI_CRC) == bool(mod):  # loose files of another folder, or a mod that was not read
+        raise SystemExit(f'Rules {crc:08X}: '+('the mod did not load' if mod else "not the release's"))
+    if meta.setdefault('mod_ini_crc', crc) != crc:
+        raise SystemExit('The runtime INI CRC changed since this run started')
+    cycle.save(output/'meta.json', meta)
     if args.export:  # the export's action catalogue: this runtime's own, as the converter verifies it
         import replay_conversion as rc
         ready = next(r for r in (json.loads(s[4:]) for s in preflight_text.splitlines() if s.startswith('GAI '))
                      if r.get('event') == 'ready')
-        rc.save(output/'action-catalog.json', rc.verified_catalog(ready, engine, rc.ENGINE_SHA))
+        rc.save(output/'action-catalog.json', rc.verified_catalog(ready, engine, rl_engine.ENGINE_SHA))
 
     results_path = output/'results.json'
     results = {r['game']['name']: r for r in (cycle.load(results_path) or [])}
@@ -701,7 +658,7 @@ def main():
                     except OSError:
                         pass
                 command = [sys.executable, '-B', str(ROOT/'scripts/evaluate_events.py'),
-                           '--checkpoint', str(frozen), '--exe', str(live_engine),
+                           '--checkpoint', str(frozen), '--exe', str(engine),
                            '--observation-format', args.observation_format,
                            '--map', str(profile/'Maps'/game['map']/(game['map']+'.map')),
                            *(['--opponent-kind', 'policy', '--opponent-policy-faction', game['faction'],
@@ -722,7 +679,7 @@ def main():
                            *(['--export'] if meta.get('live_export') else []),
                            *(['--critic-export', '--critic-interval-ms', str(args.critic_interval_ms)]
                              if meta.get('live_export') and args.critic_snapshots else []),
-                           *(['--mod-ini-crc', str(meta['mod_ini_crc'])] if mod else []),
+                           '--mod-ini-crc', str(meta['mod_ini_crc']),
                            *(['--end-on-hunt', str(hunt_rule(game))] if hunt_rule(game) else []),
                            *(['--max-dozers', str(args.max_dozers)] if args.max_dozers else []),
                            *(['--no-cc-before', str(args.no_cc_before)] if args.no_cc_before else [])]
@@ -744,8 +701,10 @@ def main():
                 folder = output/'games'/game['name']
                 if process.returncode or not (folder/'summary.json').exists():
                     failures[game['name']] = failures.get(game['name'], 0)+1
+                    kept = Path(log.name).with_suffix(f".failed{failures[game['name']]}.log")  # the retry reuses the name
+                    os.replace(log.name, kept)
                     print(json.dumps({'event': 'game_failed', 'game': game['name'],
-                                      'attempt': failures[game['name']], 'log': log.name}), flush=True)
+                                      'attempt': failures[game['name']], 'log': str(kept)}), flush=True)
                     if failures[game['name']] < 3:
                         todo.append(game)
                     continue
