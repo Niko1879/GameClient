@@ -357,6 +357,16 @@ def _location_values(logits):
     return values.astype(np.float64)
 
 
+def likely(logits, mask, floor):
+    """mask without the choices less than floor times as likely as the likeliest one it allows."""
+    mask, values = np.asarray(mask, dtype=bool), np.asarray(getattr(logits, 'data', logits)).reshape(-1)
+    return mask & (values >= values[mask].max()+math.log(floor)) if mask.any() else mask
+
+
+# Kinds whose place NeuralPolicy.place_top_p limits.
+PLACED_KINDS = ('move', 'attack_move', 'guard', 'rally')
+
+
 def site_nucleus(logits, top_p, temperature=SAMPLING_TEMPERATURE):
     """(cell, offset) bool: the smallest set of grid squares holding top_p of the site distribution as live play
     samples it (at temperature). Live sampling only (TODO #6, 21 Dec): fast-mode site heads train without a legality
@@ -2071,6 +2081,11 @@ class NeuralPolicy:
                 return done.value
             reply = getattr(self, name)(*call)
 
+    # Live play (evaluate_events --choice-floor, --place-top-p; user, 31 Dec 2026): do unlikely choices cost games? None: every choice as
+    # often as its odds say. choice_floor: never one less than this share as likely as the likeliest; place_top_p: PLACED_KINDS' places from
+    # the likeliest ones that hold this share. Not for RL's own games: its trainer scores orders under the full odds.
+    choice_floor = place_top_p = None
+
     def decide_steps(self, encoded, memory=None, *, teacher=None, rng=None, deterministic=False, snapshots=None,
                      live_mask=None):
         """One look and the next core state: whether to act, the selected action, then its arguments.
@@ -2095,6 +2110,8 @@ class NeuralPolicy:
                 logits = cap_logits(logits, mask)
             if teacher is None and not deterministic:
                 logits = logits/SAMPLING_TEMPERATURE
+                if self.choice_floor:
+                    mask = likely(logits, mask, self.choice_floor)
             choice, lp, ent = categorical(logits, mask, choice=override, rng=rng, deterministic=deterministic)
             logp, entropy = logp+lp, entropy+ent
             trace[name] = choice
@@ -2126,6 +2143,8 @@ class NeuralPolicy:
                     logp, entropy = logp+lp, entropy+ent
                     acting = round(float(1/(1+np.exp(pair.data[0]-pair.data[1]))), 6)
                 if acts:
+                    if self.choice_floor and not deterministic:
+                        orders = likely(logits/SAMPLING_TEMPERATURE, orders, self.choice_floor)
                     action, lp, ent = categorical(logits if deterministic else logits/SAMPLING_TEMPERATURE, orders,
                                                   rng=rng, deterministic=deterministic)
                     logp, entropy = logp+lp, entropy+ent
@@ -2212,6 +2231,9 @@ class NeuralPolicy:
             nucleus = None
             if kind == 'build' and teacher is None and not deterministic and config.get('site_top_p'):
                 nucleus = site_nucleus(logits, config['site_top_p'])
+            elif kind in PLACED_KINDS and teacher is None and not deterministic and self.place_top_p:
+                nucleus = site_nucleus(logits, self.place_top_p)
+            if nucleus is not None:
                 cell_mask = cell_mask & nucleus.any(axis=1)
             # One 256x256 distribution, drawn as its map cell and then the offset within it.
             cell = draw('cell', logits.logsumexp(1), cell_mask, teacher.get('cell') if teacher else None)

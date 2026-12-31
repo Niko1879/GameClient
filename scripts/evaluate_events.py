@@ -82,6 +82,7 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
         else:
             check_live_provenance(env.metadata, engine_sha256, deployment)
         policy.constant_pace, policy.pace_bias = args.constant_pace, args.pace_bias
+        policy.choice_floor, policy.place_top_p = args.choice_floor, args.place_top_p
         actors = [actor_class(policy)(policy, args.seed, deterministic=args.deterministic)]
         actors[0].configure_ratings(*rating_view(args.rating, args.opponent_rating, args.rating_view))
         configure_timing(actors[0], args.apm, args.look_ms, args.longest_look_ms, args.delay_cap_ms,
@@ -215,6 +216,7 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                       if args.lag_ms or args.opponent_lag_ms else {}),
                    **({} if (args.delay_steadiness, args.opponent_delay_steadiness) == (None, None) else
                       {'delay_steadiness': dict(checkpoint=args.delay_steadiness, opponent=args.opponent_delay_steadiness)}),
+                   **({'choices': dict(floor=args.choice_floor, place_top_p=args.place_top_p)} if args.choice_floor or args.place_top_p else {}),
                    constant_pace=dict(checkpoint=args.constant_pace, opponent=args.opponent_constant_pace),
                    pace_bias=dict(checkpoint=args.pace_bias, opponent=args.opponent_pace_bias))
     # The waits the delay heads drew, by engine player: the behaviour policy's record for RL (event_policy._delay).
@@ -291,6 +293,10 @@ def make_parser():
     parser.add_argument('--opponent-delay-cap-ms', type=float, help='The same for the --opponent side')
     parser.add_argument('--delay-steadiness', type=float, help='Action delay: the same mean delays, less random the '
                         'higher (gamma shape; default 1: exponential)')
+    parser.add_argument('--choice-floor', type=float, help='The --checkpoint side never takes an order, unit, target or place less than this '
+                        'share as likely as the likeliest (NeuralPolicy.choice_floor)')
+    parser.add_argument('--place-top-p', type=float, help='Its moves, attack-moves, guards and rally points go only to the likeliest '
+                        'places that hold this share of the odds')
     parser.add_argument('--opponent-delay-steadiness', type=float, help='The same for the --opponent side')
     parser.add_argument('--lag-ms', type=float, default=0., help="The --checkpoint side's orders reach the game this long "
                         'after the look they were decided on, as from a model on a server (EventActor.configure_lag)')
