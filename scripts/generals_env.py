@@ -281,6 +281,15 @@ def placement_options(policies):
     return dict(build_snap_radius=radius, build_snap_step=step) if radius else {}
 
 
+MOST_TICKS = 600  # GeneralsEnv.step's limit
+
+
+def coast_ticks(policies, frame):
+    """Straight to the next actor's deadline: nobody reads an observation before it (3,536 engine steps became 665 in
+    five minutes of play, 31 Dec 2026; replay exports byte for byte the same)."""
+    return max(1, min(MOST_TICKS, *[actor.next_deadline_native-frame for actor in policies]))
+
+
 def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, trajectory=None,
                 opponent_kind='policy', opponent_faction='random', learning_side=0, record_replay=False,
                 policy_factions=None, on_transition=None, concurrent_sides=False, export=None, critic_export=None,
@@ -298,7 +307,7 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
     veto(actions) -> actions: drops orders before they reach the engine (a curriculum's rules); counts in
     summary['vetoed'].
     """
-    from event_schedule import coast_ticks, step_ticks
+    from event_schedule import step_ticks
     from generals_policy import OBSERVATION_VERSION
     if env.metadata['observation_policy']['version'] != OBSERVATION_VERSION:
         raise EnvironmentError('Runtime observation version differs from the policy')

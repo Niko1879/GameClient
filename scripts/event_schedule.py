@@ -21,15 +21,6 @@ def native_deadline(frame, rate):
     return math.ceil(frame * rate / 60)
 
 
-MOST_TICKS = 600  # GeneralsEnv.step's limit
-
-
-def coast_ticks(policies, frame):
-    """Straight to the next actor's deadline: nobody reads an observation before it (3,536 engine steps became 665 in
-    five minutes of play, 31 Dec 2026; replay exports byte for byte the same)."""
-    return max(1, min(MOST_TICKS, *[actor.next_deadline_native-frame for actor in policies]))
-
-
 def step_ticks(policies, frame, ordinary_ticks, rate=60):
     """Observe at the normal cadence or an earlier actor deadline."""
     if ordinary_ticks < 1:
