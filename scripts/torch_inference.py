@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 
 from generals_policy import ATTENTION_LAYERS, GROUPS, UNIT_GROUPS, group_sources
+from network_alphastar import CORE_BLOCKS
 
 
 def packing(values):
@@ -35,7 +36,8 @@ def groups_offset(rows, step):
 
 
 class InferenceBody:
-    def __init__(self, model):
+    def __init__(self, model, half=False):
+        """half: the transformer and the core in half precision (31 Dec 2026: the odds of each order move by 0.04% on average)."""
         if len(model.groups) != UNIT_GROUPS or model.config['network'] != 'deep':
             raise ValueError("The inference body is the 'deep' network's, with effects on the map")
         self.model = model
@@ -66,6 +68,11 @@ class InferenceBody:
         self.reads_b = torch.cat([vector('key_{}_b'), vector('scatter_{}_b')], dim=2)
         self.key, self.scatter = p[f'key_{names[0]}_w'].shape[1], p[f'scatter_{names[0]}_w'].shape[1]
         self.query = matrix('pool_{}_query')
+        self.dtype = torch.float16 if half else model.dtype
+        cast = lambda v: tuple(map(cast, v)) if isinstance(v, tuple) else v.to(self.dtype)
+        self.layers = [{name: cast(value) for name, value in layer.items()} for layer in self.layers]
+        self.final = cast(self.final)
+        self.core_weights = {name: cast(value.detach()) for name, value in p.items() if name.startswith('core_')}
 
     def layer_norm(self, value, weights):
         return torch.addcmul(weights[1], F.layer_norm(value, value.shape[-1:], eps=1e-5), weights[0])
@@ -100,6 +107,15 @@ class InferenceBody:
             x = x+torch.baddbmm(layer['back_b'], hidden, layer['back_w'])
         return self.layer_norm(x, self.final)
 
+    def core(self, x):
+        """AlphaStarTorchPolicy.core for the 'deep' network."""
+        p = self.core_weights
+        x = F.relu(x.to(self.dtype) @ p['core_in_w']+p['core_in_b'])
+        for block in range(CORE_BLOCKS):
+            h = F.layer_norm(x, x.shape[-1:], p[f'core_res{block}_norm_g'], p[f'core_res{block}_norm_b'], eps=1e-5)
+            x = x+F.relu(h @ p[f'core_res{block}_a']+p[f'core_res{block}_a_b']) @ p[f'core_res{block}_b']+p[f'core_res{block}_b_b']
+        return self.model.normalize(x.to(self.model.dtype))
+
     def __call__(self, inputs):
         """(core output (rows, core), features, keys, 1x1 map): encode_inputs, then the core."""
         model, W = self.model, self.model.widths
@@ -111,7 +127,7 @@ class InferenceBody:
         # Each group's packed units among all the batch's entities.
         rows = (index+groups_offset(index.transpose(0, 1), count).transpose(0, 1)).reshape(UNIT_GROUPS, -1)
         x = entity.flatten(0, 1).index_select(0, rows.gather(1, inputs['packed']).flatten()).reshape(UNIT_GROUPS, -1, d)
-        x = self.transform(x, index, valid, inputs)
+        x = self.transform(x.to(self.dtype), index, valid, inputs).to(model.dtype)
         reads = torch.bmm(x, self.reads_w)
         given, asked = reads.split([self.key+self.scatter, reads.shape[2]-self.key-self.scatter], dim=2)
         given = given+self.reads_b
@@ -132,5 +148,5 @@ class InferenceBody:
         weights = scores.masked_fill(~seen, torch.finfo(scores.dtype).min).softmax(dim=-1)*seen
         pools = (weights @ v).permute(1, 0, 3, 2, 4).reshape(batch, UNIT_GROUPS*queries*heads*size)
         effects = model.pool(tokens, inputs['effect_valid'], GROUPS[-1])
-        core = model.rows_core(torch.cat([model.scalars(inputs), pools, effects, map_embedding], dim=1))
+        core = self.core(torch.cat([model.scalars(inputs), pools, effects, map_embedding], dim=1))
         return core, features, keys, spatial

@@ -85,9 +85,9 @@ def array(tensor):
 class Batched:
     """A TorchLivePolicy whose network runs for many looks at once: bodies, then the heads their orders need."""
 
-    def __init__(self, live):
+    def __init__(self, live, half=False):
         from torch_inference import InferenceBody
-        self.live, self.body = live, InferenceBody(live.model)
+        self.live, self.body = live, InferenceBody(live.model, half)
 
     def hello(self):
         """What a game's process needs to prepare looks and draw orders itself."""
@@ -176,7 +176,7 @@ def serve(args):
     for path in args.checkpoint:
         reference, _, _ = load_policy(path, optimizer=False)
         live = live_policy(reference, device=args.device)
-        models[checkpoint_id(path)] = Batched(live)
+        models[checkpoint_id(path)] = Batched(live, getattr(args, 'half', False))
         del reference
     key = bytes.fromhex(os.environ[KEY_ENV])
     listener = Listener(('127.0.0.1', args.port), authkey=key)
@@ -384,6 +384,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--checkpoint', action='append', required=True)
     parser.add_argument('--device', default='cpu', help='cpu, or cuda (the ROCm/CUDA GPU; needs that torch build)')
+    parser.add_argument('--half', action='store_true', help='The transformer and core in half precision')
     parser.add_argument('--port', type=int, default=0, help='0: any free port (written to --ready)')
     parser.add_argument('--ready', required=True, help='Written with the port once the models are loaded')
     serve(parser.parse_args())
