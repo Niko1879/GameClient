@@ -11,6 +11,7 @@ import numpy as np
 
 import order_cleaning
 from event_schedule import canonical_frame, native_deadline
+from own_state import OwnState, map_side
 from generals_identity import every_production
 from generals_policy import (ARCHITECTURE, OBSERVATION_VERSION, PLAY_APM, PLAY_RATING, UNRATED, apm_inputs, drop_unbuyable,
                              initial_home, order_rate, rating_inputs, unbuyable_sciences)
@@ -110,7 +111,20 @@ def training_config(policy, base=None):
 
 # Model settings default_config leaves out because absence means something; a listing must name them.
 OPTIONAL_SETTINGS = ('network', 'effects', 'core_width', 'entity_width', 'entity_heads',
-                     'entity_head_width', 'head_hidden', 'argument_loss_weights', 'order_cleaning', 'delay_bins')
+                     'entity_head_width', 'head_hidden', 'argument_loss_weights', 'order_cleaning', 'delay_bins', 'own_state')
+
+
+def with_own_state(policy, seed=0):
+    """The policy with own_state.py's inputs added: their output weights are zero, everything else is the checkpoint's."""
+    from generals_policy import NeuralPolicy
+    config = {**policy.config, 'own_state': 1}
+    added = NeuralPolicy(config, seed)
+    for name, parameter in policy.parameters.items():
+        added.parameters[name].data[...] = parameter.data
+    if {name for name in added.parameters if name not in policy.parameters} != {name for name in added.parameters if name.startswith('own_')}:
+        raise ValueError('The model differs by more than own_state')
+    added.snapshot_rate = policy.snapshot_rate
+    return added
 
 
 def check_settings(config):
@@ -234,6 +248,8 @@ class EventActor:
         self.rate = 60
         self.enemy_identity = (0, 0)
         self.enemy_faction = None
+        self.own_state = OwnState(self.policy.config) if self.policy.config.get('own_state') else None
+        self.unit_numbers = {}  # own_state's: a number per unit id
         self.counters = Counter()
         self.last = {}
         # The policy's core LSTM state at this player's last committed row (None: game start).
@@ -351,6 +367,11 @@ class EventActor:
         expected = self.policy.snapshot_rate*elapsed/60
         # Action delay: this look orders for certain, or not at all.
         snapshots = expected if self.delay_cap is None else 1e9 if self.order_due else 1e-9
+        seconds = frame/60
+        if self.own_state is not None:
+            tracks = [self.unit_numbers.setdefault(entity['id'], len(self.unit_numbers)) for entity in encoded['entities']]
+            tracks += [-1]*(len(encoded['numeric'])-len(tracks))  # the dummy of an empty look
+            encoded['own_state'] = self.own_state.view(encoded, tracks, seconds, map_side(self.policy.config))
         with no_grad():
             actions, trace, memory, value, logp, entropy = self.policy.decide(
                 encoded, self.memory, rng=self.rng, deterministic=self.deterministic, snapshots=snapshots)
@@ -359,6 +380,8 @@ class EventActor:
             if rule is not None:  # never trained on, so never sent: this look waits
                 self.counters['suppressed:'+rule] += 1
                 actions, trace = [], {**trace, 'suppressed': rule}
+        if actions and self.own_state is not None:
+            self.own_state.order(trace, tracks, seconds)
         if self.dozer_disarm:
             actions = [order_cleaning.dozer_disarm(self.policy.config, encoded, action) for action in actions]
         self.last_look = frame

@@ -381,7 +381,7 @@ def event_losses(model, rows, output):
 
 class EventLearner:
     def __init__(self, reference, optimizer=None, *, device='cpu', threads=1, pair_budget=8_000_000,
-                 precision='fp32', compile_encoder=False, ranks=None):
+                 precision='fp32', compile_encoder=False, ranks=None, only=None):
         # fp32: strict IEEE matmul/convolution. tf32: NVIDIA TensorFloat-32 for
         # FP32 matmul/convolution. fp16/bf16: autocast of the encoder with FP32
         # master weights; fp16 adds dynamic loss scaling. The core LSTM and the heads stay FP32.
@@ -411,7 +411,12 @@ class EventLearner:
         self.old_model = None  # set_old_policy: PPO's frozen behaviour policy (the update's start).
         self.frozen_states = {}  # (which, split): a frozen policy's carried LSTM state, as self.states for the model.
         self.model = torch_policy(reference, device=device, dtype=torch.float32)
-        self.parameter_list = list(self.model.parameters())
+        if only:  # A part added to a trained model learns alone first: everything else stays as it is.
+            for name, parameter in self.model.weights.items():
+                parameter.requires_grad_(name.startswith(only))
+            if not any(parameter.requires_grad for parameter in self.model.parameters()):
+                raise ValueError(f'No weights start with {only}')
+        self.parameter_list = [parameter for parameter in self.model.parameters() if parameter.requires_grad]
         if compile_encoder:
             # Fuses the encoder, where most launched ops are; the core and heads stay eager.
             # Dynamic shapes: every microbatch has its own row and entity counts.
@@ -432,8 +437,8 @@ class EventLearner:
         # AdamW (user, 28 Nov): decoupled WEIGHT_DECAY on the reference's weight matrices and conv kernels only
         # (NeuralPolicy.decayed). Adam's state is unchanged, so checkpoints are too.
         decayed = getattr(reference, 'decayed', set())
-        groups = [{'params': [p for name, p in self.model.weights.items() if name in decayed], 'weight_decay': WEIGHT_DECAY},
-                  {'params': [p for name, p in self.model.weights.items() if name not in decayed], 'weight_decay': 0.}]
+        groups = [{'params': [p for name, p in self.model.weights.items() if name in decayed and p.requires_grad], 'weight_decay': WEIGHT_DECAY},
+                  {'params': [p for name, p in self.model.weights.items() if name not in decayed and p.requires_grad], 'weight_decay': 0.}]
         self.optimizer = torch.optim.AdamW([group for group in groups if group['params']], lr=self.mirror.lr, foreach=True)
         self.delay_weights = [p for name, p in self.model.weights.items() if name.startswith('delay_')]
         self.other_weights = [p for name, p in self.model.weights.items() if not name.startswith('delay_')]
@@ -1316,6 +1321,7 @@ def train(args, ranks=None):
     validate_only=getattr(args,'validate_only',False)
     if validate_only and not init:raise ValueError('--validate-only scores an --init checkpoint')
     if init:settings['init_sha256']=_digest(Path(init))
+    if getattr(args,'only',None):settings['only']=args.only
     stopper=EarlyStopping(patience,min_delta)
     if (args.epochs<0 or (args.epochs==0 and patience==0)
             or min(args.checkpoint_seconds, args.cache_mib, args.lanes, args.unroll, args.part_lanes, args.threads,
@@ -1353,6 +1359,9 @@ def train(args, ranks=None):
             for name, parameter in trained.parameters.items():
                 reference.parameters[name].data[:] = parameter.data
             reference.snapshot_rate = trained.snapshot_rate
+        if dataset.config.get('own_state') and 'own_state' not in reference.config:
+            from event_policy import with_own_state
+            reference = with_own_state(reference, args.seed)
         if reference.config != dataset.config:
             raise ValueError('--init checkpoint has a different model or feature configuration than the dataset')
         optimizer = Adam(reference.parameters, args.lr)
@@ -1364,7 +1373,7 @@ def train(args, ranks=None):
     # The no-op rows' rate after thinning, as live play reads it from the checkpoint (the pace report needs it).
     reference.snapshot_rate = dataset.snapshot_rate
     learner = EventLearner(reference, optimizer, device=args.device, threads=args.threads, pair_budget=args.pair_budget,
-                           precision=settings['precision'], compile_encoder=settings['compile'], ranks=ranks)
+                           precision=settings['precision'], compile_encoder=settings['compile'], ranks=ranks, only=getattr(args, 'only', None))
     if getattr(args, 'advantages', None):
         learner.row_weights = RowWeights(args.advantages)
         if learner.row_weights.kl_weight > 0:
@@ -1390,7 +1399,7 @@ def train(args, ranks=None):
         learner.restore_scaler(previous)
         learner.restore_lanes(args.resume, args.part_lanes)
     sources = Path(__file__).parent
-    names = ('train_events.py', 'event_resources.py', 'event_training_batches.py', 'event_policy.py',
+    names = ('train_events.py', 'event_resources.py', 'event_training_batches.py', 'own_state.py', 'event_policy.py',
              'event_schedule.py', 'build_placement.py', 'unit_tasks.py', 'event_store.py', 'event_dataset.py', 'replay_events.py',
              'generals_policy.py', 'torch_policy_v3.py', 'torch_training_inputs.py', 'generals_identity.py',
              'network_alphastar.py', 'relative_positions.py', 'ground_distance.py', 'construction_bearings.py', 'order_cleaning.py',
@@ -1737,6 +1746,7 @@ def main():
     run.add_argument('--accept-code-change', nargs='+', metavar='FILE',
                      help='With --resume: source files that may differ from the checkpoint\'s, because their change computes the same')
     run.add_argument('--init', help='Start from this checkpoint\'s weights (fine-tuning): fresh optimizer, --lr and schedule')
+    run.add_argument('--only', metavar='PREFIX', help='Train only the weights whose names start so (own_: own_state.py); the rest stay')
     run.add_argument('--advantages', help='RL: per-row loss weights (RowWeights), e.g. self-play advantages with a '
                                           'human-data anchor weight')
     run.add_argument('--select-on', choices=tuple(SELECT_ON), default='all',

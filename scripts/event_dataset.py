@@ -248,6 +248,8 @@ def thinned_rows(match_key, player, descriptor, share):
 
 # Games' shared map data kept decoded (~0.5 MB each): sequence training reads one game per lane at a time.
 SHARED_GAMES = 256
+# Episodes whose own_state is kept from chunk to chunk: more than a reader's lanes.
+OWN_EPISODES = 4096
 # A decoded chunk's cost to the readers' caches: its stored arrays, plus Python's rows and labels around them.
 DECODED_COST = 3
 # windows() groups chunks before opening them: ~45 KB of arrays a row.
@@ -342,6 +344,7 @@ class EventDataset:
         self.key = next(iter(keys))
         self.verified, self.shared = {}, OrderedDict()
         self._episodes, self._counts, self._chunks = {}, {}, OrderedDict()
+        self.own_starts = OrderedDict()  # own_views: (entry, episode) -> {chunk: what was under way at its start}
 
     def shard_path(self, entry):
         path = (self.path.parent / entry['path']).resolve()
@@ -383,6 +386,8 @@ class EventDataset:
 
     def chunk_sizes(self, source, episode):
         """Rows read() returns for each chunk of an episode, known before decoding any."""
+        if 'own_rows' in episode:
+            return [len(kept) for kept in episode['own_rows']]
         if self.cleaning:
             if self.document.get('order_cleaning') != order_cleaning.VERSION:
                 raise ValueError(f'Order cleaning needs a manifest annotated with {order_cleaning.VERSION} '
@@ -435,6 +440,8 @@ class EventDataset:
         repair_under_attack(rows)
         for row in rows:
             drop_unbuyable(row['encoded'], self.unbuyable)
+        if self.config.get('own_state'):  # Before thinning and cleaning: an order dropped from training was still given.
+            self.own_views(reference, rows)
         end_frame = max((row['frame'] for row in rows), default=None)  # the chunk's span, before no-op thinning
         kept = self.kept_rows(reference)
         if kept is not None:
@@ -443,7 +450,7 @@ class EventDataset:
             drops = {index: rule for index, rule in episode.get('cleaned_drops', {}).get(descriptor['member'], ())}
             rows = order_cleaning.clean(rows, self.config, self.cleaning_counts if cleaning_counts is None else cleaning_counts,
                                         drops)
-            if not self.annotating and len(rows) != self.chunk_sizes(source, episode)[int(Path(descriptor['member']).stem)]:
+            if not self.annotating and len(rows) != episode['cleaned_rows'][int(Path(descriptor['member']).stem)]:
                 raise ValueError('Order cleaning disagrees with the manifest annotation')
         # After thinning (it drops no-op rows only) and cleaning: the delay runs to the next kept order.
         if paced_network(self.config):
@@ -457,6 +464,8 @@ class EventDataset:
                     row.pop('delay', None)
                     if row['target']['kind'] != 'wait' and row['frame'] in drawn.get(row['player'], ()):
                         row['drawn_wait'] = drawn[row['player']][row['frame']]
+        if 'own_rows' in episode and not raw:  # own_state.annotate: only the looks that say something to the new weights
+            rows = [rows[index] for index in episode['own_rows'][int(Path(descriptor['member']).stem)]]
         # The acting player's own pace: the true value for reporting, the input unless blanked.
         pace = episode_apm(episode)
         shown = None if pace is None or apm_blanked(entry['match_key'], episode['player']) else pace
@@ -483,6 +492,36 @@ class EventDataset:
             # Reporting only: names the match of an extreme-loss decision (train_events outliers).
             row['match_key'] = entry['match_key']
         return rows, len(stored)
+
+    def own_views(self, reference, rows):
+        """own_state's inputs on a chunk's stored rows. What the player had under way at a chunk's start is kept per episode as chunks
+        are read in order; a chunk met without it has the episode's earlier ones read first."""
+        from own_state import OwnState, map_side
+        source, shared, descriptor = reference
+        chunk = int(Path(descriptor['member']).stem)
+        starts = self.own_starts.setdefault((source, shared), {0: None})
+        self.own_starts.move_to_end((source, shared))
+        while len(self.own_starts) > OWN_EPISODES:
+            self.own_starts.popitem(last=False)
+        state = OwnState(self.config)
+
+        def play(rows, look):
+            for row in rows:
+                seconds, tracks = row['frame']/60, row['encoded']['entity_tracks']
+                view = state.view(row['encoded'], tracks, seconds, map_side(self.config))
+                if look:
+                    row['encoded']['own_state'] = view
+                state.order(row['target'], tracks, seconds)
+        known = max(number for number in starts if number <= chunk)
+        if starts[known] is not None:
+            state.restore(starts[known])
+        path, episode = self.verified[source][0], self.episode(source, shared)
+        common, places = self.shared[(source, shared)]
+        for number in range(known, chunk):
+            play(chunk_rows(*read_columns(read_member(path, places[descriptor_of(episode, number)['member']])), common, self.key), False)
+            starts[number+1] = state.state()
+        play(rows, True)
+        starts[chunk+1] = state.state()
 
     def windows(self, split, *, seed, epoch, buffer_bytes=64*1024*1024):
         """Shuffled chunk references grouped into byte-bounded windows.

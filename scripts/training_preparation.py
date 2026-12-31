@@ -256,6 +256,18 @@ def encode_values(spec, encoded):
         for position, item in enumerate(rows):
             index[position, :len(item)], present[position, :len(item)] = item, True
         values[f'group{group}_index'], values[f'group{group}_valid'] = (index, 'int64'), (present, 'bool')
+    if spec.config.get('own_state'):
+        from own_state import ENTITY_VALUES as OWN_VALUES
+        own_entities = np.zeros((batch, count, OWN_VALUES), dtype=spec.float_dtype)
+        own_buttons, own_strikes = np.zeros((batch, count), dtype=np.int32), np.zeros((batch, count), dtype=np.int32)
+        for index, row in enumerate(encoded):
+            view = row['own_state']
+            length = len(view['own_entities'])
+            own_entities[index, :length], own_buttons[index, :length] = view['own_entities'], view['own_buttons']
+            own_strikes[index, :length] = view['own_strikes']
+        values.update(own_entities=(own_entities, 'float'), own_buttons=(own_buttons, 'int32'), own_strikes=(own_strikes, 'int32'),
+                      own_map=(np.stack([row['own_state']['own_map'] for row in encoded]), 'float'),
+                      own_scalars=(np.stack([row['own_state']['own_scalars'] for row in encoded]), 'float'))
     # Encoded float64 columns take the learner's precision here rather than at the upload: the same single rounding.
     values = {name: (value.astype(spec.float_dtype) if dtype == 'float' and value.dtype == np.float64 else value, dtype)
               for name, (value, dtype) in ((name, (np.asarray(value), dtype)) for name, (value, dtype) in values.items())}
@@ -265,7 +277,8 @@ def encode_values(spec, encoded):
 # merge_values: what an entity row past a look's own holds (0 unless named), and the arrays with an entity dimension.
 ENTITY_PADDING = {'queue_units': -1, 'map_channels': 4}
 ENTITY_VALUES = {'numeric', 'types', 'queue_units', 'queue_upgrades', 'scatter_pixels', 'valid', 'real', 'pool_own', 'pool_visible',
-                 'pool_hidden', 'pool_neutral', 'map_channels', 'entity_upgrades', 'entity_commands', 'entity_command_states'}
+                 'pool_hidden', 'pool_neutral', 'map_channels', 'entity_upgrades', 'entity_commands', 'entity_command_states',
+                 'own_entities', 'own_buttons', 'own_strikes'}
 PAIR_VALUES = {'ground_buckets', 'line_buckets'}
 FLAT_VALUES = {'task_numeric', 'task_relation_valid', 'task_relation_features'}
 

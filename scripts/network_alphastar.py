@@ -104,6 +104,15 @@ def add_parameters(w, b, c, W, config, actions):
             w('delay_hidden_w', (core, PACE_HIDDEN), math.sqrt(2)); b('delay_hidden_b', PACE_HIDDEN)
             w('delay_action_embedding', (actions, PACE_HIDDEN))
             w('delay_w', (PACE_HIDDEN, bins), 0); b('delay_b', bins)
+    if config.get('own_state'):
+        # own_state.py: no biases, so a look where none of it is active computes, and trains, nothing. Zero start.
+        from own_state import ENTITY_VALUES, HIDDEN, MAP_VALUES, SCALAR_VALUES
+        commands = len(config['commands'])+1
+        w('own_in_w', (ENTITY_VALUES, HIDDEN), math.sqrt(2))
+        w('own_button_w', (commands, HIDDEN)); w('own_strike_w', (commands, HIDDEN))
+        w('own_out_w', (HIDDEN, W['entity']), 0)
+        w('own_scalar_w', (SCALAR_VALUES, W['scalar']), 0)
+        w('own_map_w', (MAP_VALUES, W['scatter']), 0)
     if config['network'] == DEEP:
         # Pre-norm residual blocks after core_in (FC-ReLU): x + B relu(A norm(x)); B starts small.
         for block in range(CORE_BLOCKS):

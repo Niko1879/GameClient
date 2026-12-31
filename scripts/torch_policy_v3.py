@@ -133,7 +133,13 @@ class TorchPolicyV3(nn.Module):
                     + linked.flatten(1) @ torch.cat([p['task_'+role+'_w'] for role in RELATIONS])
                     + inputs['task_relation_features'].flatten(1)
                     @ torch.cat([p['task_'+role+'_features_w'] for role in RELATIONS]))
-        entity = torch.tanh(base.index_add(0, inputs['task_rows'], addition.to(base.dtype))).reshape(batch, count, hidden)
+        base = base.index_add(0, inputs['task_rows'], addition.to(base.dtype))
+        if config.get('own_state'):  # own_state.py: what the player's own earlier orders set in motion
+            named = [F.embedding(inputs[name], p[table])*(inputs[name] > 0)[..., None].to(self.dtype)
+                     for name, table in (('own_buttons', 'own_button_w'), ('own_strikes', 'own_strike_w'))]
+            own = F.relu(inputs['own_entities'] @ p['own_in_w']+named[0]+named[1]) @ p['own_out_w']
+            base = base+own.reshape(batch*count, hidden).to(base.dtype)
+        entity = torch.tanh(base).reshape(batch, count, hidden)
         tokens = torch.tanh(inputs['effect_numeric'] @ p['effect_w'] + self.type_embedding(inputs['effect_types']) @ p['effect_type_w']
                             + F.embedding(inputs['effect_powers'], p['power_embedding']) @ p['effect_power_w'] + p['effect_b'])
         return entity, tokens.to(entity.dtype)
@@ -247,6 +253,8 @@ class TorchPolicyV3(nn.Module):
         image = image.reshape(batch, side, side, -1).permute(0, 3, 1, 2)
         if effects is not None:
             image = image+effects.to(image.dtype)
+        if config.get('own_state'):
+            image = image+torch.einsum('bpyx,pc->bcyx', inputs['own_map'], p['own_map_w']).to(image.dtype)
         # The same planes as generals_policy.map_planes, built here from compact inputs.
         static = inputs['map_statics'][inputs['map_static_index']].permute(0, 2, 1)
         visibility = inputs['map_visibility'].to(static.dtype)/MAP_POOL**2
@@ -285,7 +293,10 @@ class TorchPolicyV3(nn.Module):
                  counts(inputs['pool_own']), counts(inputs['pool_visible']),
                  *([counts(inputs['pool_hidden'])] if self.config.get('remembered_counts') else []),
                  inputs['available_actions']]
-        x = F.relu(torch.cat([part.to(identity.dtype) for part in parts], dim=1) @ p['scalar_in_w']+p['scalar_in_b'])
+        x = torch.cat([part.to(identity.dtype) for part in parts], dim=1) @ p['scalar_in_w']+p['scalar_in_b']
+        if self.config.get('own_state'):
+            x = x+(inputs['own_scalars'] @ p['own_scalar_w']).to(x.dtype)
+        x = F.relu(x)
         return F.relu(x @ p['scalar_hidden_w']+p['scalar_hidden_b'])
 
     def encode_inputs(self, inputs, selection=None):
