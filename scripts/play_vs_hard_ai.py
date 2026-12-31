@@ -104,7 +104,7 @@ CRAMPED_MAPS = ('[RANK] Blue Hole ZH v1', '[RANK] Arctic Arena ZH v1', '[RANK] T
 ROOMY_MAPS = tuple(name for name in RANKED_MAPS if name not in CRAMPED_MAPS)
 SEEDS = 2
 FPS = 60
-START_RAM, STOP_RAM = 3*1024**3, 1024**3
+START_RAM, SHED_RAM, STOP_RAM = 5*1024**3, 3*1024**3, 1024**3  # free RAM to start a game; to stop one; to stop them all
 TRAINING_SEED, TRAINING_MATCH_ID, MATCHUP_SEED = 3_000_000, 9_100_000_000, 50_000_000
 DEFAULT_CRITIC = ROOT/'.cache/rl-ai/critic.json'
 
@@ -386,6 +386,11 @@ def set_parallel(path, count):
     os.replace(part, path)
 
 
+def newest(running):
+    """The slot whose game has played the least, so the least is lost when RAM runs short."""
+    return max(running, key=lambda slot: running[slot][-1])
+
+
 def read_parallel(path, previous):
     """The file's game count; the previous one while it is missing or mid-edit (a hand edit can be anything)."""
     try:
@@ -634,7 +639,7 @@ def main():
                           **({'p_ours': judgement['p_ours']} if judgement and 'p_ours' in judgement else {}),
                           'minutes': results[game['name']]['minutes']}), flush=True)
 
-    wanted = read_parallel(parallel_file, args.parallel)
+    wanted, ceiling = read_parallel(parallel_file, args.parallel), float('inf')  # ceiling: what RAM allowed, for the rest of this run
     try:
         while todo or running or posting or waiting:
             if todo and (output/'DRAIN').exists():
@@ -643,9 +648,19 @@ def main():
             if tree().get('available_ram_bytes', 0) < STOP_RAM:
                 raise SystemExit('Under 1 GiB of RAM available; stopped. Rerun to continue.')
             wanted = read_parallel(parallel_file, wanted)
+            if len(running) > 1 and tree().get('available_ram_bytes', 0) < SHED_RAM:
+                game, process, family, log, _ = running.pop(newest(running))
+                family.close()
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+                log.close()
+                todo.append(game)  # not a failure: played again from its start, last
+                ceiling = len(running)
+                print(json.dumps({'event': 'shed', 'game': game['name'], 'games': ceiling}), flush=True)
             for slot in range(wanted):
                 # A count, not slot numbers: after lowering it, games in higher slots finish before new ones start.
-                if slot in running or not todo or len(running) >= wanted or tree().get('available_ram_bytes', 0) < START_RAM:
+                if slot in running or not todo or len(running) >= min(wanted, ceiling) or tree().get('available_ram_bytes', 0) < START_RAM:
                     continue
                 game = todo.pop(0)
                 folder = output/'games'/game['name']

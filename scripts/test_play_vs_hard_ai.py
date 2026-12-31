@@ -2,10 +2,13 @@
 from collections import Counter
 import unittest
 
-from play_vs_hard_ai import FACTIONS, RANKED_MAPS, ROOMY_MAPS, matchup_games, our_player, tally
+from play_vs_hard_ai import FACTIONS, RANKED_MAPS, ROOMY_MAPS, matchup_games, newest, our_player, tally
 
 
 class MatchupTests(unittest.TestCase):
+    def test_short_ram_stops_the_game_that_has_played_least(self):
+        self.assertEqual(newest({0: ('a', None, None, None, 50.), 7: ('b', None, None, None, 90.), 3: ('c', None, None, None, 70.)}), 7)
+
     def test_every_matchup_equally_often_from_both_starts(self):
         games = matchup_games(4)
         self.assertEqual(set(Counter((g['own'], g['faction']) for g in games).values()), {4})

@@ -29,6 +29,9 @@ import numpy as np
 
 KEY_ENV = 'GENERALS_INFERENCE_KEY'
 STATS_SECONDS = 30
+# The most graphics memory one server takes: two of them and the desktop on a 12 GB card. PyTorch keeps every block it has used,
+# and looks vary in size: without a limit two servers filled the card and spilled 14 GB into RAM (31 Dec 2026).
+MEMORY_GIB = 4.5
 
 
 def checkpoint_id(path):
@@ -172,6 +175,10 @@ def serve(args):
     from engine_runtime import disable_power_throttling
     from policy_checkpoints import live_policy, load_policy
     disable_power_throttling()
+    on_gpu = str(args.device).startswith('cuda')
+    if on_gpu and args.memory_gib:  # at the limit PyTorch frees its spare blocks and tries again
+        total = torch.cuda.get_device_properties(args.device).total_memory
+        torch.cuda.set_per_process_memory_fraction(min(1., args.memory_gib*2**30/total), args.device)
     models = {}
     for path in args.checkpoint:
         reference, _, _ = load_policy(path, optimizer=False)
@@ -206,6 +213,7 @@ def serve(args):
         except Exception:
             answers = [(False, traceback.format_exc())]
             if len(group) > 1:
+                print(json.dumps({'event': 'batch_failed', 'looks': len(group), 'error': answers[0][1][-300:]}), flush=True)
                 for item in group:
                     run([item], call)
                 return
@@ -258,7 +266,9 @@ def serve(args):
             if time.perf_counter()-last > STATS_SECONDS:
                 print(json.dumps({'looks': served, 'passes': passes, 'mean_batch': round(served/max(1, passes), 2),
                                   'mean_kib_per_look': round(received_bytes/1024/max(1, served), 1),
-                                  **{k: round(v, 1) for k, v in seconds.items()}}), flush=True)  # replies: inside bodies and heads
+                                  **{k: round(v, 1) for k, v in seconds.items()},
+                                  **({'gpu_peak_gib': round(torch.cuda.max_memory_allocated()/2**30, 2),
+                                      'gpu_held_gib': round(torch.cuda.memory_reserved()/2**30, 2)} if on_gpu else {})}), flush=True)  # replies: inside bodies and heads
                 served = passes = received_bytes = 0
                 seconds, last = dict.fromkeys(seconds, 0.), time.perf_counter()
 
@@ -385,6 +395,7 @@ def main():
     parser.add_argument('--checkpoint', action='append', required=True)
     parser.add_argument('--device', default='cpu', help='cpu, or cuda (the ROCm/CUDA GPU; needs that torch build)')
     parser.add_argument('--half', action='store_true', help='The transformer and core in half precision')
+    parser.add_argument('--memory-gib', type=float, default=MEMORY_GIB, help='Most graphics memory to take (0: no limit)')
     parser.add_argument('--port', type=int, default=0, help='0: any free port (written to --ready)')
     parser.add_argument('--ready', required=True, help='Written with the port once the models are loaded')
     serve(parser.parse_args())
