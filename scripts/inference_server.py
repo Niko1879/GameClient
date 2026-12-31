@@ -30,8 +30,9 @@ import numpy as np
 KEY_ENV = 'GENERALS_INFERENCE_KEY'
 STATS_SECONDS = 30
 # The most graphics memory one server takes: two of them and the desktop on a 12 GB card. PyTorch keeps every block it has used,
-# and looks vary in size: without a limit two servers filled the card and spilled 14 GB into RAM (31 Dec 2026).
-MEMORY_GIB = 4.5
+# and looks vary in size: without a limit two servers filled the card and spilled into RAM (31 Dec 2026).
+# In use at once: 1.6 at 24 games. Each process takes about 0.9 more outside PyTorch's count.
+MEMORY_GIB = 3.5
 
 
 def checkpoint_id(path):
