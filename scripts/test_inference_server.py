@@ -1,5 +1,6 @@
-"""inference_server: a batched pass over looks with different entity counts decides as in-process play does."""
+"""inference_server: games deciding through one server, their looks batched, decide as in-process play does."""
 import copy
+import json
 import os
 import secrets
 import tempfile
@@ -11,19 +12,11 @@ import numpy as np
 import torch
 
 from generals_policy import NeuralPolicy
-from inference_server import Batched, KEY_ENV, remote_policy, serve
+from inference_server import KEY_ENV, remote_policy, serve
 from policy_checkpoints import live_policy
 from test_alphagenerals import rows_for
 from test_network_alphastar import variant_config
-
-
-def torch_objects(value):
-    """Every torch object inside value (nested containers and nn_numpy Tensors included)."""
-    if type(value).__module__.startswith('torch'):
-        return [value]
-    children = (value.values() if isinstance(value, dict) else value if isinstance(value, (list, tuple))
-                else [value.data] if hasattr(value, 'data') and not isinstance(value, np.ndarray) else [])
-    return [found for child in children for found in torch_objects(child)]
+from training_preparation import encode_values, merge_values
 
 
 def looks(policy, observation, terrain):
@@ -61,45 +54,29 @@ class BatchedInferenceTests(unittest.TestCase):
                 "delay_edges(32); sys.exit('torch' in sys.modules)")
         self.assertEqual(subprocess.run([sys.executable, '-B', '-c', code], cwd=Path(__file__).parent).returncode, 0)
 
-    def test_a_batch_decides_each_look_as_it_would_alone(self):
-        self.batch_matches_alone()
+    def test_looks_prepared_alone_merge_into_the_batch(self):
+        model = live_policy(self.policy, device='cpu', dtype=torch.float64).model
+        encoded = self.encoded+self.encoded[1:]
+        encoded[-1] = {**encoded[-1], **{name: encoded[-1][name][:0] for name in ('effect_numeric', 'effect_types', 'effect_powers')}}
+        want, _ = encode_values(model, encoded)
+        got = merge_values([encode_values(model, [row])[0] for row in encoded])
+        self.assertEqual(set(want)-set(got), {'map_statics', 'map_static_index'})
+        for name, (value, dtype) in got.items():
+            np.testing.assert_array_equal(value, want[name][0], name)
+            self.assertEqual((value.dtype, dtype), (want[name][0].dtype, want[name][1]), name)
+
+    def test_games_play_through_the_server_as_alone(self):
+        self.server_matches_alone()
 
     def test_with_the_angle_search_too(self):
         # search_angles: the batched angle head over every candidate site (_angle_logits_many).
         self.policy.config['search_angles'] = True
-        self.batch_matches_alone()
+        self.server_matches_alone()
 
-    def batch_matches_alone(self):
-        live = live_policy(self.policy, device='cpu', dtype=torch.float64)
-        batched = Batched(live)
-        with torch.inference_mode():
-            # Each look many times with different seeds; snapshots=100 makes them act, so the batch holds waits,
-            # multi-unit selections, entity targets, builds (angle, placement-masked location) and positions.
-            cases = [(encoded, seed) for seed in SEEDS for encoded in self.encoded]
-            bodies = batched.bodies([encoded for encoded, _ in cases], [None]*len(cases))
-            # Every look's heads run in lockstep, each call batched over the looks waiting on it.
-            answers = batched.decide([(body, encoded, None, np.random.default_rng(seed).bit_generator.state, False,
-                                       {'snapshots': 100, 'live_mask': live.live_mask(encoded)}, False, 0.)
-                                      for (encoded, seed), body in zip(cases, bodies)])
-            kinds = set()
-            for (encoded, seed), (ok, answer) in zip(cases, answers):
-                self.assertTrue(ok, answer)
-                result, _ = answer
-                alone = live.decide(encoded, None, rng=np.random.default_rng(seed), snapshots=100)
-                kinds.add(alone[1]['kind'])
-                self.assertFalse(torch_objects(result))  # A game process unpickles it without torch.
-                actions, trace, _, value, logp, _ = result
-                self.assertEqual(actions, alone[0])
-                self.assertAlmostEqual(float(value.data), float(alone[3].data), places=9)
-                self.assertAlmostEqual(float(logp.data), float(alone[4].data), places=9)
-                self.assertEqual(trace.get('act_probability'), alone[1].get('act_probability'))
-            self.assertGreaterEqual(kinds, {'build', 'repair', 'guard_air'})
-
-    def test_a_game_process_plays_through_the_server(self):
+    def server_matches_alone(self):
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary)/'model.npz'
+            path, ready = Path(temporary)/'model.npz', Path(temporary)/'ready.json'
             self.policy.save(path, None)
-            ready = Path(temporary)/'ready.json'
             os.environ[KEY_ENV] = secrets.token_hex(16)
             args = type('Args', (), dict(checkpoint=[str(path)], device='cpu', port=0, ready=str(ready)))
             threading.Thread(target=serve, args=(args,), daemon=True).start()
@@ -107,18 +84,39 @@ class BatchedInferenceTests(unittest.TestCase):
                 if ready.exists() and ready.stat().st_size:
                     break
                 threading.Event().wait(.1)
-            import json
-            port = json.loads(ready.read_text())['port']
-            remote = remote_policy(('127.0.0.1', port), path)
-            self.assertFalse(remote.parameters)
-            rng = np.random.default_rng(3)
-            got = remote.decide(self.encoded[0], None, rng=rng, snapshots=.01)
-            live = live_policy(self.policy, device='cpu')
-            with torch.inference_mode():
-                want_rng = np.random.default_rng(3)
-                want = live.decide(self.encoded[0], None, rng=want_rng, snapshots=.01)
-            self.assertEqual(got[0], want[0])
-            self.assertEqual(rng.bit_generator.state, want_rng.bit_generator.state)
+            address = ('127.0.0.1', json.loads(ready.read_text())['port'])
+            live, results, bias = live_policy(self.policy, device='cpu'), {}, .15
+            live.pace_bias = bias
+
+            def play(index):  # One game: its own connection, every seed of one look (snapshots=100 makes it act).
+                remote = remote_policy(address, path)
+                self.assertFalse(remote.parameters)
+                remote.pace_bias = bias
+                for seed in SEEDS:
+                    rng = np.random.default_rng(seed)
+                    look = self.encoded[(index+seed) % len(self.encoded)]
+                    results[index, seed] = remote.decide(look, None, rng=rng, snapshots=100), rng.bit_generator.state
+            games = [threading.Thread(target=play, args=(index,)) for index in range(len(self.encoded))]
+            for game in games:
+                game.start()
+            for game in games:
+                game.join()
+            self.assertEqual(len(results), len(games)*len(SEEDS))
+            kinds = set()
+            for (index, seed), ((actions, trace, _, value, logp, entropy), state) in results.items():
+                rng = np.random.default_rng(seed)
+                alone = live.decide(self.encoded[(index+seed) % len(self.encoded)], None, rng=rng, snapshots=100)
+                kinds.add(alone[1]['kind'])
+                # The search's ranked sites: rounding may swap two that score alike, so as a set.
+                got, want = ([{**action, 'candidates': sorted(action.get('candidates') or ())} for action in found]
+                             for found in (actions, alone[0]))
+                self.assertEqual(json.dumps(got, default=float), json.dumps(want, default=float))
+                self.assertEqual(state, rng.bit_generator.state)
+                self.assertEqual(set(trace), set(alone[1]))
+                for got, want in ((value.data, alone[3].data), (logp.data, alone[4].data), (entropy.data, alone[5].data),
+                                  *((trace[name], alone[1][name]) for name in ('pace', 'delay_scale', 'delay_odds') if name in trace)):
+                    np.testing.assert_allclose(got, want, rtol=1e-3, atol=1e-3)
+            self.assertGreaterEqual(kinds, {'build', 'repair', 'guard_air'})
 
 
 if __name__ == '__main__':

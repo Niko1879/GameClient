@@ -262,6 +262,45 @@ def encode_values(spec, encoded):
     return values, count
 
 
+# merge_values: what an entity row past a look's own holds (0 unless named), and the arrays with an entity dimension.
+ENTITY_PADDING = {'queue_units': -1, 'map_channels': 4}
+ENTITY_VALUES = {'numeric', 'types', 'queue_units', 'queue_upgrades', 'scatter_pixels', 'valid', 'real', 'pool_own', 'pool_visible',
+                 'pool_hidden', 'pool_neutral', 'map_channels', 'entity_upgrades', 'entity_commands', 'entity_command_states'}
+PAIR_VALUES = {'ground_buckets', 'line_buckets'}
+FLAT_VALUES = {'task_numeric', 'task_relation_valid', 'task_relation_features'}
+
+
+def merge_values(rows):
+    """encode_values of many looks from encode_values of each alone, without its map_statics and map_static_index: an
+    inference server's looks arrive prepared by their games' own processes."""
+    batch, counts = len(rows), [row['numeric'][0].shape[1] for row in rows]
+    count, merged = max(counts), {}
+    for name, (first, dtype) in rows[0].items():
+        if name in ('map_statics', 'map_static_index'):
+            continue
+        arrays = [row[name][0] for row in rows]
+        if name in FLAT_VALUES:
+            value = np.concatenate(arrays)
+        elif name in ('task_rows', 'task_relations'):  # flat (look*count+entity) indices
+            value = np.concatenate([array+index*count for index, array in enumerate(arrays)])
+        elif name in PAIR_VALUES:
+            value = np.zeros((batch, count, count), dtype=first.dtype)
+            for index, array in enumerate(arrays):
+                value[index, :counts[index], :counts[index]] = array[0]
+        elif name in ENTITY_VALUES or name.startswith(('effect_', 'group')):
+            width = count if name in ENTITY_VALUES else max(array.shape[1] for array in arrays)
+            value = np.full((batch, width, *first.shape[2:]), ENTITY_PADDING.get(name, 0), dtype=first.dtype)
+            for index, array in enumerate(arrays):
+                value[index, :array.shape[1]] = array[0]
+            if name == f'group{len(GROUPS)-1}_index':  # effect tokens come after the entities, which are now padded to count
+                present = np.arange(width) < np.asarray([row[f'group{len(GROUPS)-1}_valid'][0].sum() for row in rows])[:, None]
+                value += present*(count-np.asarray(counts))[:, None]
+        else:
+            value = np.concatenate(arrays)
+        merged[name] = value, dtype
+    return merged
+
+
 def teacher_plan(spec, encoded, teachers, entity_count):
     """Teacher-forced head inputs: masks, choices and the rows each argument head scores.
 

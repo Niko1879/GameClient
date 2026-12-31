@@ -1,19 +1,21 @@
-"""Batched inference for head-to-head games (28 Nov): one process holds each checkpoint once and runs the network's
-body (encoder and core: ~90% of a look's inference) for every waiting look of every game in one batch; then each
-look's heads and sampling, as in-process play does. Game processes only encode (NumPy, no torch import).
+"""Batched inference for many games at once: one process holds each checkpoint and runs the network for every waiting look
+of every game in one batch. A batch of 32 looks takes the GPU about twice as long as one look alone, so the server does
+nothing else: each game's own process prepares its looks and draws its orders (remote_policy; NumPy, no torch import).
 
   python -B scripts/inference_server.py --checkpoint a.npz --checkpoint b.npz --device cuda --ready ready.json
 
 The ready file gets the port once the models are loaded; the key comes from GENERALS_INFERENCE_KEY (hex). A game
 process uses remote_policy(address, checkpoint) in place of loading the checkpoint (evaluate_events
---inference-server). Batching is natural: while the server works, the other games' looks queue up, and the next
-pass takes them all. The rng is the actor's own (its state travels both ways), so a game plays as it would
-in-process, up to float rounding of the padded batch.
+--inference-server). A look is one message for the network's body, then one more if its order needs a target or a place.
+Batching is natural: while the server works, the other games' looks queue up, and the next pass takes them all. The
+draws use the actor's own rng, so a game plays as it would in-process, up to float rounding.
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
+import math
 from multiprocessing.connection import Client, Listener, wait
 from multiprocessing.reduction import ForkingPickler
 import os
@@ -40,228 +42,129 @@ def checkpoint_id(path):
     return digest.hexdigest()
 
 
-def entity_count(encoded):
-    return len(encoded['ids'])
-
-
 class UnitPointer:
-    """The unit head's loop (TorchPolicyV3's unit_keys, unit_query, unit_step, unit_logits, unit_add) for one look on the
-    CPU. An order picks its units one at a time, each pick waiting for the last: on the GPU that was two calls and a
-    transfer per unit, for a 32-wide LSTM and pointer that NumPy finishes sooner (28 Dec 2026)."""
+    """The unit head's loop (TorchPolicyV3's unit_keys, unit_query, unit_step, unit_logits, unit_add) for one look, in NumPy
+    in the game's own process. An order picks its units one at a time, each pick waiting for the last: on the GPU that was
+    two calls and a transfer per unit, for a 32-wide LSTM and pointer that NumPy finishes sooner (28 Dec 2026)."""
+    NAMES = ('query_w', 'query_b', 'lstm_input_w', 'lstm_hidden_w', 'lstm_b', 'score_q_w', 'score_k_w', 'score_b',
+             'end_key', 'action_embedding', 'ar_w', 'ar_b', 'in_w', 'in_b')
 
-    def __init__(self, model):
-        from torch_policy_v3 import SELECTED_UNIT_DIVISOR
-        names = ('query_w', 'query_b', 'lstm_input_w', 'lstm_hidden_w', 'lstm_b', 'score_q_w', 'score_k_w', 'score_b',
-                 'end_key', 'action_embedding', 'ar_w', 'ar_b')
-        self.weights = {name: self.array(model.weights['unit_'+name].detach()) for name in names}
-        self.divisor = SELECTED_UNIT_DIVISOR
+    def __init__(self, weights, divisor):
+        self.weights, self.divisor = weights, divisor
 
-    @staticmethod
-    def array(tensor):
-        """In the model's own precision (single for a half-precision model, which NumPy has no fast arithmetic for)."""
-        return (tensor.float() if tensor.element_size() < 4 else tensor).cpu().numpy()
-
-    def begin(self, context, keys, action):
+    def begin(self, core, keys, action):
         p = self.weights
+        # TorchPolicyV3.unit_context
+        context = np.concatenate([core, p['action_embedding'][action]])
+        if 'head_w' in p:
+            context = np.maximum(context @ p['head_w']+p['head_b'], 0)
+        context = context @ p['in_w']+p['in_b']
         zeros = np.zeros(len(p['query_b']), dtype=p['query_b'].dtype)
         return {'context': context, 'keys': keys, 'state': (zeros, zeros), 'action': p['action_embedding'][action],
                 'projected': np.concatenate([keys, p['end_key'].reshape(1, -1)]) @ p['score_k_w']+p['score_b']}
 
     def scores(self, unit):
-        import torch
         p, (h, c) = self.weights, unit['state']
         query = np.maximum(unit['context'], 0) @ p['query_w']+p['query_b']
         i, f, g, o = np.split(query @ p['lstm_input_w']+h @ p['lstm_hidden_w']+p['lstm_b'], 4)
         sigmoid = lambda x: 1/(1+np.exp(-x))
         c = sigmoid(f)*c+sigmoid(i)*np.tanh(g)
         h = sigmoid(o)*np.tanh(c)
-        logits = np.tanh(unit['projected']+h @ p['score_q_w']) @ unit['action']
-        return torch.from_numpy(logits), {**unit, 'state': (h, c)}
+        return np.tanh(unit['projected']+h @ p['score_q_w']) @ unit['action'], {**unit, 'state': (h, c)}
 
     def add(self, unit, index):
         p = self.weights
         return {**unit, 'context': unit['context']+(unit['keys'][index]/self.divisor) @ p['ar_w']+p['ar_b']}
 
 
+def array(tensor):
+    """A tensor in NumPy, in the model's own precision (single for a half-precision model)."""
+    return (tensor.float() if tensor.is_floating_point() and tensor.element_size() < 4 else tensor).cpu().numpy()
+
+
 class Batched:
-    """A TorchLivePolicy whose network body runs for many looks at once."""
+    """A TorchLivePolicy whose network runs for many looks at once: bodies, then the heads their orders need."""
 
     def __init__(self, live):
-        self.live = live
-        self.memories, self.next_token = {}, 1
-        self.units = UnitPointer(live.model)
+        from torch_inference import InferenceBody
+        self.live, self.body = live, InferenceBody(live.model)
 
-    def bodies(self, encoded, memories):
-        """Per look, what the policy's _trunk would return for it alone."""
+    def hello(self):
+        """What a game's process needs to prepare looks and draw orders itself."""
+        from torch_policy_v3 import SELECTED_UNIT_DIVISOR
+        weights = self.live.model.weights
+        delay = ('delay_action_embedding', 'delay_w', 'delay_b')
+        unit = UnitPointer.NAMES+(('head_w', 'head_b') if self.live.config.get('head_hidden') else ())
+        return {'config': self.live.config, 'snapshot_rate': self.live.snapshot_rate, 'unit_divisor': SELECTED_UNIT_DIVISOR,
+                'unit': {name: array(weights['unit_'+name].detach()) for name in unit},
+                'delay': {name: array(weights[name].detach()) for name in delay} if self.live.config.get('delay_bins') else None}
+
+    def bodies(self, rows, statics):
+        """Per look (its encode_values alone, and its game's terrain planes on the device): what its heads read, which stays
+        here, and what its game's process needs to choose an order."""
         import torch
-        live, rows = self.live, len(encoded)
-        model = live.model
-        counts = [entity_count(e) for e in encoded]
-        out = model.encode_batch(encoded)
-        states = [live.initial_state() if m is None else m for m in memories]
-        state = [tuple(torch.cat([s[layer][k] for s in states]) for k in range(2)) for layer in range(len(states[0]))]
-        core, state = model.core(out['core_input'][:, None], torch.zeros((rows, 1), dtype=torch.bool, device=model.device),
-                                 state)
-        core = core[:, 0]
-        bodies = []
-        for i, (n, first) in enumerate(zip(counts, live.first_heads(core))):
-            bodies.append({'core': core[i:i+1], **first,
-                           'state': [tuple(part[i:i+1] for part in layer) for layer in state],
-                           'keys': out['keys'][i:i+1, :n], 'features': out['features'][i:i+1, :n],
-                           'map': out['map'][i:i+1], 'pixels': out['pixels'][i:i+1, :n], 'real': out['real'][i:i+1, :n]})
-        return bodies
-
-    def decide(self, looks):
-        """decide() for many looks with their precomputed bodies, in lockstep: every round, each head call the looks
-        are waiting on runs once for all of them (head_batch). looks: (body, encoded, memory, rng_state, deterministic,
-        options, constant_pace, pace_bias) each. Per look: (True, (result with a memory token, rng state after)) or
-        (False, traceback)."""
-        live, runs = self.live, []
-        for body, encoded, memory, rng_state, deterministic, options, constant_pace, pace_bias in looks:
-            rng = np.random.Generator(getattr(np.random, rng_state['bit_generator'])())
-            rng.bit_generator.state = rng_state
-            # decide_steps reads these before its first yield, so each look sees its own.
-            live._trunk = lambda *args, body=body, **kwargs: body
-            live.constant_pace, live.pace_bias = constant_pace, pace_bias
-            run = {'rng': rng}
-            try:
-                run['steps'] = live.decide_steps(encoded, memory, rng=rng, deterministic=deterministic, **options)
-                self._advance(run, None)
-            finally:
-                del live._trunk
-            runs.append(run)
-        while True:
-            waiting = {}
-            for run in runs:
-                # Picking units one by one: small steps, here and now (UnitPointer), not a GPU round trip each.
-                while 'request' in run and run['request'][0] in ('_unit_scores', '_unit_add'):
-                    name, call = run.pop('request')
-                    try:
-                        answer = self.units.scores(call[1]) if name == '_unit_scores' else self.units.add(*call[1:])
-                    except Exception:
-                        run['error'] = traceback.format_exc()
-                    else:
-                        self._advance(run, answer)
-                if 'request' in run:
-                    waiting.setdefault(run['request'][0], []).append(run)
-            if not waiting:
-                break
-            for name, group in waiting.items():
-                calls = [run.pop('request')[1] for run in group]
-                try:
-                    replies = self.head_batch(name, calls)
-                except Exception:  # Find the bad look: one at a time, so the rest still get their answers.
-                    replies = []
-                    for call in calls:
-                        try:
-                            replies.append((True, self.head_batch(name, [call])[0]))
-                        except Exception:
-                            replies.append((False, traceback.format_exc()))
-                else:
-                    replies = [(True, answer) for answer in replies]
-                for run, (ok, answer) in zip(group, replies):
-                    if ok:
-                        self._advance(run, answer)
-                    else:
-                        run['error'] = answer
-        from nn_numpy import Tensor
-        results = []
-        for run in runs:
-            if 'error' in run:
-                results.append((False, run['error']))
-                continue
-            actions, trace, memory, value, logp, entropy = run['result']
-            token, self.next_token = self.next_token, self.next_token+1
-            self.memories[token] = memory
-            # The actors read float(x.data): an nn_numpy Tensor each.
-            value, logp, entropy = (Tensor(np.asarray(plain(x.data), dtype=float)) for x in (value, logp, entropy))
-            results.append((True, (plain((actions, trace, token, value, logp, entropy)), run['rng'].bit_generator.state)))
-        return results
+        from torch_inference import packing
+        from training_preparation import merge_values
+        model, values = self.live.model, merge_values(rows)
+        staged = model.stager.stage({**values, **packing(values)})
+        staged['map_statics'], staged['map_static_index'] = torch.stack(statics), torch.arange(len(rows), device=model.device)
+        core, features, keys, spatial = self.body(staged)
+        counts = [row['numeric'][0].shape[1] for row in rows]
+        trunks = [{'core': core[i:i+1], 'keys': keys[i:i+1, :n], 'features': features[i:i+1, :n], 'map': spatial[i:i+1]} for i, n in enumerate(counts)]
+        firsts = [{'value': float(first['value'].data), 'pace': first['pace'], 'action_logits': array(first['action_logits']),
+                   'delay': None if first['delay'] is None else array(first['delay']), 'core': one, 'keys': own}
+                  for first, one, own in zip(self.live.first_heads(core), array(core), self.split(keys, counts))]
+        return trunks, firsts
 
     @staticmethod
-    def _advance(run, answer):
-        """Send a look's decide_steps its last call's answer: next it waits on a call ('request'), or it is done."""
-        try:
-            run['request'] = run['steps'].send(answer)
-        except StopIteration as done:
-            run['result'] = done.value
-        except Exception:
-            run['error'] = traceback.format_exc()
+    def split(rows, counts):
+        """Each look's own rows of a padded batch, in one transfer."""
+        return [row[:n].copy() for row, n in zip(array(rows), counts)]
 
-    def head_batch(self, name, calls):
-        """TorchLivePolicy's head call `name` for every look in calls (its arguments each), as one batch: the answers
-        are what live.<name>(*call) returns for each, up to float rounding. Entity rows are padded to the longest
-        look; each look reads back only its own."""
+    def heads(self, name, calls):
+        """Head `name` for every (trunk, action, selected units, extra) in calls, as one batch: in NumPy, what
+        TorchLivePolicy's call returns for each alone, up to float rounding. Entity rows are padded to the longest look;
+        each look reads back only its own."""
         import torch
         live, model = self.live, self.live.model
-        trunks = [call[0] for call in calls]
-        cores = torch.cat([t['core'] for t in trunks])
+        trunks, looks = [call[0] for call in calls], range(len(calls))
+        cores, actions = torch.cat([t['core'] for t in trunks]), model.indices([call[1] for call in calls])
         counts = [t['keys'].shape[1] for t in trunks]
-        longest = max(counts)
 
         def padded(rows):
             """(looks, longest, width): each look's (1, count, width) rows, zeros after."""
-            out = rows[0].new_zeros((len(rows), longest, rows[0].shape[-1]))
+            out = rows[0].new_zeros((len(rows), max(counts), rows[0].shape[-1]))
             for i, (row, n) in enumerate(zip(rows, counts)):
                 out[i, :n] = row[0]
             return out
 
-        def actions(index=1):
-            return model.indices([call[index] for call in calls])
-        if name == '_unit_begin':
-            # What UnitPointer needs of each look, in one transfer.
-            context = model.unit_context(cores, actions())
-            flat = self.units.array(torch.cat([context.reshape(-1)]+[t['keys'][0].reshape(-1) for t in trunks]))
-            width, size = context.shape[1], trunks[0]['keys'].shape[-1]
-            keys = np.split(flat[len(calls)*width:].reshape(-1, size), np.cumsum(counts)[:-1])
-            return [self.units.begin(flat[i*width:(i+1)*width], keys[i], call[1]) for i, call in enumerate(calls)]
-        if name == '_selection_summary':
-            chosen = [call[1] or [0] for call in calls]
+        def summaries():
+            chosen = [call[2] or [0] for call in calls]
             width = max(len(c) for c in chosen)
-            summary = model.selection_summary(padded([t['features'] for t in trunks]), model.indices(list(range(len(calls)))),
-                                              model.indices([c+[0]*(width-len(c)) for c in chosen]),
-                                              model.indices([len(call[1]) for call in calls]))
-            return [summary[i:i+1] for i in range(len(calls))]
-        summaries = lambda: torch.cat([call[2] for call in calls])
+            return model.selection_summary(padded([t['features'] for t in trunks]), model.indices(list(looks)),
+                                           model.indices([c+[0]*(width-len(c)) for c in chosen]),
+                                           model.indices([len(call[2]) for call in calls]))
         if name == '_slot_logits':
-            logits = model.slot_logits(cores, actions(), summaries()).cpu()
-            return [logits[i] for i in range(len(calls))]
+            return list(array(model.slot_logits(cores, actions, summaries())))
         if name == '_target_logits':
-            logits = model.target_logits(cores, actions(), summaries(), padded([t['keys'] for t in trunks])).cpu()
+            logits = array(model.target_logits(cores, actions, summaries(), padded([t['keys'] for t in trunks])))
             return [logits[i, :n] for i, n in enumerate(counts)]
-        if name == '_angle_logits':  # construction bearings (TODO #7) as the call's third argument, when the config has them
-            bearings = (model.array(np.stack([np.asarray(call[2], dtype=np.float32) for call in calls]))
+        if name == '_angle_logits':  # construction bearings (TODO #7) as the call's extra, when the config has them
+            bearings = (model.array(np.stack([np.asarray(call[3], dtype=np.float32) for call in calls]))
                         if live.config.get('angle_bearings') else None)
-            logits = model.angle_logits(cores, actions(), bearings).cpu()
-            return [logits[i] for i in range(len(calls))]
+            return list(array(model.angle_logits(cores, actions, bearings)))
         if name == '_angle_logits_many':  # placement search: each call's K candidate sites, in one batch
-            sizes = [len(call[2]) for call in calls]
+            sizes = [len(call[3]) for call in calls]
             repeat = model.indices(sizes)
-            logits = model.angle_logits(torch.repeat_interleave(cores, repeat, dim=0),
-                                        torch.repeat_interleave(actions(), repeat, dim=0),
-                                        model.array(np.concatenate([np.asarray(call[2], dtype=np.float32) for call in calls]))).cpu()
-            return list(torch.split(logits, sizes))
-        if name == '_location' and live.config.get('network') != 'movement':
-            builds = [i for i, call in enumerate(calls) if call[3] is not None]
+            logits = array(model.angle_logits(torch.repeat_interleave(cores, repeat, dim=0),
+                                              torch.repeat_interleave(actions, repeat, dim=0),
+                                              model.array(np.concatenate([np.asarray(call[3], dtype=np.float32) for call in calls]))))
+            return np.split(logits, np.cumsum(sizes)[:-1])
+        if name == '_location':
+            builds = [i for i in looks if calls[i][3] is not None]
             build = (model.indices(builds), model.array(np.stack([calls[i][3] for i in builds]))) if builds else None
-            logits = model.location(torch.cat([t['map'] for t in trunks]), cores, actions(), summaries(), build).cpu()
-            return [logits[i] for i in range(len(calls))]
-        return [getattr(live, name)(*call) for call in calls]  # the movement network's location: one at a time
-
-
-def plain(value):
-    """value with every torch tensor turned into NumPy, also inside nn_numpy Tensors, so a torch-free client can
-    unpickle it."""
-    from nn_numpy import Tensor
-    if type(value).__module__.startswith('torch'):
-        return value.detach().cpu().numpy()
-    if isinstance(value, Tensor):
-        return Tensor(plain(value.data))
-    if isinstance(value, dict):
-        return {k: plain(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return type(value)(plain(v) for v in value)
-    return value
+            return list(array(model.location(torch.cat([t['map'] for t in trunks]), cores, actions, summaries(), build)))
+        raise ValueError(f'No head {name}')
 
 
 def serve(args):
@@ -284,76 +187,80 @@ def serve(args):
             arrivals.put(listener.accept())
     threading.Thread(target=accept, daemon=True).start()
     Path(args.ready).write_text(json.dumps({'port': listener.address[1], 'pid': os.getpid()}), encoding='utf-8')
-    connections, served, passes, statics = [], 0, 0, {}
-    # Where the server's time goes, logged every STATS_SECONDS: receive (unpickle), body pass, heads, idle.
+    # Per game connection: its terrain planes (sent with its first look), its latest look's trunk, both on the device.
+    connections, served, passes, statics, trunks = [], 0, 0, {}, {}
+    # Where the server's time goes, logged every STATS_SECONDS: receive (unpickle), body pass, heads, replies, idle.
     import time
-    seconds, received_bytes, last = {'receive': 0., 'bodies': 0., 'heads': 0., 'idle': 0.}, 0, time.perf_counter()
+    seconds, received_bytes, last = dict.fromkeys(('receive', 'bodies', 'heads', 'replies', 'idle'), 0.), 0, time.perf_counter()
+
+    @contextmanager
+    def timed(name):
+        mark = time.perf_counter()
+        yield
+        seconds[name] += time.perf_counter()-mark
+
+    def run(group, call):
+        """call(messages) for a batch, its answers sent; if it fails, one at a time, so one bad look ends only its game."""
+        try:
+            answers = [(True, value) for value in call(group)]
+        except Exception:
+            answers = [(False, traceback.format_exc())]
+            if len(group) > 1:
+                for item in group:
+                    run([item], call)
+                return
+        with timed('replies'):
+            for (connection, _), (ok, value) in zip(group, answers):
+                reply(connection, **({'value': value} if ok else {'error': value}))
+
+    def look(batched, group):
+        for connection, message in group:
+            if message[3] is not None:
+                statics[connection] = batched.live.model.array(message[3])
+        found, firsts = batched.bodies([m[2] for _, m in group], [statics[c] for c, _ in group])
+        trunks.update((connection, trunk) for (connection, _), trunk in zip(group, found))
+        return firsts
+
     with torch.inference_mode():
         while True:
             while not arrivals.empty():
                 connections.append(arrivals.get())
             if not connections:
                 connections.append(arrivals.get())
-            pending = []
-            mark = time.perf_counter()
-            ready = wait(connections, timeout=0.05)
-            seconds['idle'] += time.perf_counter()-mark
-            mark = time.perf_counter()
-            for connection in ready:
-                try:
-                    raw = connection.recv_bytes()
+            looks, heads = {}, {}
+            with timed('idle'):
+                ready = wait(connections, timeout=0.05)
+            with timed('receive'):
+                for connection in ready:
+                    try:
+                        raw = connection.recv_bytes()
+                    except (EOFError, OSError):
+                        connections.remove(connection)
+                        statics.pop(connection, None), trunks.pop(connection, None)
+                        continue
                     received_bytes += len(raw)
                     message = ForkingPickler.loads(zlib.decompress(raw))
-                except (EOFError, OSError):
-                    connections.remove(connection)
-                    statics.pop(connection, None)
-                    continue
-                if message[0] == 'decide':  # remote_policy sends a game's terrain with its first look only
-                    encoded = message[2]
-                    if 'map_static' in encoded:
-                        statics[connection] = encoded['map_static']
+                    if message[1] not in models:
+                        reply(connection, error=f'Not served here: {message[1]}')
+                    elif message[0] == 'hello':
+                        reply(connection, value=models[message[1]].hello())
+                    elif message[0] == 'look':
+                        looks.setdefault(message[1], []).append((connection, message))
                     else:
-                        encoded['map_static'] = statics[connection]
-                pending.append((connection, message))
-            seconds['receive'] += time.perf_counter()-mark
+                        heads.setdefault((message[1], message[2]), []).append((connection, message))
+            for (model, name), group in heads.items():  # first: they finish orders whose games are waiting
+                with timed('heads'):
+                    run(group, lambda items: models[model].heads(name, [(trunks[c], *m[3:]) for c, m in items]))
+            for model, group in looks.items():
+                with timed('bodies'):
+                    run(group, lambda items: look(models[model], items))
+                served, passes = served+len(group), passes+1
             if time.perf_counter()-last > STATS_SECONDS:
                 print(json.dumps({'looks': served, 'passes': passes, 'mean_batch': round(served/max(1, passes), 2),
-                                  'mean_kib_per_message': round(received_bytes/1024/max(1, served), 1),
-                                  **{k: round(v, 1) for k, v in seconds.items()}}), flush=True)
+                                  'mean_kib_per_look': round(received_bytes/1024/max(1, served), 1),
+                                  **{k: round(v, 1) for k, v in seconds.items()}}), flush=True)  # replies: inside bodies and heads
                 served = passes = received_bytes = 0
-                seconds = dict.fromkeys(seconds, 0.)
-                last = time.perf_counter()
-            looks = {}
-            for connection, message in pending:
-                if message[0] == 'hello':
-                    batched = models.get(message[1])
-                    if batched is None:
-                        reply(connection, error=f'Not served here: {message[1]}')
-                        continue
-                    reply(connection, value={'config': batched.live.config, 'snapshot_rate': batched.live.snapshot_rate})
-                elif message[0] == 'decide':
-                    looks.setdefault(message[1], []).append((connection, message))
-            for name, group in looks.items():
-                batched = models[name]
-                mark = time.perf_counter()
-                try:
-                    memories = [batched.memories.pop(m[3], None) if m[3] else None for _, m in group]
-                    bodies = batched.bodies([m[2] for _, m in group], memories)
-                except Exception:
-                    for connection, _ in group:  # One bad look must not end every game's server.
-                        reply(connection, error=traceback.format_exc())
-                    continue
-                seconds['bodies'] += time.perf_counter()-mark
-                mark = time.perf_counter()
-                try:
-                    answers = batched.decide([(body, m[2], memory, *m[4:]) for (_, m), body, memory
-                                              in zip(group, bodies, memories)])
-                except Exception:
-                    answers = [(False, traceback.format_exc())]*len(group)
-                for (connection, _), (ok, value) in zip(group, answers):
-                    reply(connection, **({'value': value} if ok else {'error': value}))
-                seconds['heads'] += time.perf_counter()-mark
-                served, passes = served+len(group), passes+1
+                seconds, last = dict.fromkeys(seconds, 0.), time.perf_counter()
 
 
 def reply(connection, *, value=None, error=None):
@@ -378,12 +285,19 @@ def send(connection, message):
 
 
 def remote_policy(address, checkpoint):
-    """A NeuralPolicy stand-in (no weights, no torch) whose decide runs on the inference server at address."""
+    """A NeuralPolicy stand-in (no torch, none of the network but the unit pointer) whose network runs on the inference
+    server at address. The rest of a look is done here, in parallel across the games: its preparation (encode_values),
+    legality masks, draws, unit picks and placement."""
     connection = Client(address, authkey=bytes.fromhex(os.environ[KEY_ENV]))
     model = checkpoint_id(checkpoint)
-    send(connection, ('hello', model))
-    info = answer(connection)
-    from generals_policy import NeuralPolicy
+
+    def ask(kind, *message):
+        send(connection, (kind, model, *message))
+        return answer(connection)
+    info = ask('hello')
+    from generals_policy import SCATTER_SCALE, NeuralPolicy
+    from nn_numpy import Tensor
+    from training_preparation import PreparationSpec, encode_values, static_planes
 
     class RemotePolicy(NeuralPolicy):
         mask_cache_rows = 2  # One look at a time.
@@ -392,19 +306,76 @@ def remote_policy(address, checkpoint):
             super().__init__(info['config'], parameters=False)
             self.snapshot_rate = info['snapshot_rate']
             self.constant_pace, self.pace_bias, self.checkpoint = False, 0., model
-            self.map_static = None
+            self.units = UnitPointer(info['unit'], info['unit_divisor'])
+            # As TorchLivePolicy: the actor applies the checkpoint's rating switch when it prepares the row.
+            self.spec = PreparationSpec({**self.config, 'rating_input': True}, None, reference=self)
+            self.terrain = None
 
-        def decide(self, encoded, memory=None, *, rng=None, deterministic=False, **options):
-            # The terrain (~0.9 MB, the same array all game) goes with the first look only; the server keeps it.
-            sent = encoded if encoded['map_static'] is not self.map_static else {
-                k: v for k, v in encoded.items() if k != 'map_static'}
-            self.map_static = encoded['map_static']
-            # The action mask is CPU work: done here, in parallel across the games, not in the server's loop.
-            options = dict(options, live_mask=self.live_mask(encoded))
-            send(connection, ('decide', self.checkpoint, sent, memory, rng.bit_generator.state, deterministic,
-                             options, self.constant_pace, self.pace_bias))
-            result, state = answer(connection)
-            rng.bit_generator.state = state
+        def _trunk(self, encoded, memory=None):
+            values, _ = encode_values(self.spec, [encoded])
+            # The terrain (~0.2 MB, the same all game) goes with the first look only; the server keeps it.
+            key, _ = static_planes(self.spec, encoded, self.config['map_side']*SCATTER_SCALE)
+            (planes, _), _ = values.pop('map_statics'), values.pop('map_static_index')
+            first = ask('look', values, None if key == self.terrain else planes[0])
+            self.terrain = key
+            self.latest = {**first, 'value': Tensor(first['value']), 'state': None}
+            return self.latest
+
+        def _sampling_logits(self, logits):
+            return logits if isinstance(logits, Tensor) else Tensor(logits)
+
+        def _action_logits(self, trunk):
+            return trunk['action_logits']
+
+        def _pace(self, trunk):
+            return None if trunk['pace'] is None else 0. if self.constant_pace else trunk['pace']+self.pace_bias
+
+        def _delay_odds(self, hidden, action):
+            p = info['delay']
+            logits = np.maximum(hidden+p['delay_action_embedding'][action], 0) @ p['delay_w']+p['delay_b']
+            odds = np.exp(logits-logits.max())
+            return (odds/odds.sum()).tolist()
+
+        def _unit_begin(self, trunk, action):
+            return self.units.begin(trunk['core'], trunk['keys'], action)
+
+        def _unit_scores(self, trunk, unit):
+            return self.units.scores(unit)
+
+        def _unit_add(self, trunk, unit, index):
+            return self.units.add(unit, index)
+
+        def _selection_summary(self, trunk, selected):
+            return list(selected)  # The server sums them up in the head that reads them.
+
+        def _slot_logits(self, trunk, action, selected):
+            return ask('head', '_slot_logits', action, selected, None)
+
+        def _target_logits(self, trunk, action, selected):
+            return ask('head', '_target_logits', action, selected, None)
+
+        def _angle_logits(self, trunk, action, bearings=None):
+            return ask('head', '_angle_logits', action, None, bearings)
+
+        def _angle_logits_many(self, trunk, action, bearings):
+            return ask('head', '_angle_logits_many', action, None, bearings)
+
+        def _location(self, trunk, action, selected, build_features=None):
+            return Tensor(ask('head', '_location', action, selected, build_features))
+
+        def decide_steps(self, *args, **kwargs):
+            """As TorchLivePolicy.decide_steps: the look's pace in the trace, and after an order the delay head's odds."""
+            result = yield from super().decide_steps(*args, **kwargs)
+            return self.annotated(result)
+
+        def annotated(self, result):
+            trunk, trace = self.latest, result[1]
+            pace = self._pace(trunk)
+            if pace is not None:
+                trace['pace'] = pace
+            if trunk['delay'] is not None and result[0]:
+                trace['delay_odds'] = self._delay_odds(trunk['delay'], self.action_choice(trace))
+                trace['delay_scale'] = math.exp(0. if self.constant_pace else trunk['pace'])
             return result
     return RemotePolicy()
 
