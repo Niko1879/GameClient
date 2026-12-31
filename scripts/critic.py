@@ -10,6 +10,8 @@ encoder and core copied whole, reading both players' own observations at the sam
 - A second head of the same form (29 Dec 2026) predicts the time-discounted result: win 1, loss -1, shrunk per minute
   still to play at each rate of DECAYS (one output a rate), so a win counts for more the sooner it comes and a loss for less the longer it is held off.
   Both are trained together; which one RL uses is RL's choice, and the win chance stays what it was.
+- Optional (critic_train --tallies): each side's army, losses and earnings in dollars (critic_tallies.py), added to its core
+  vector like who plays it.
 - No ratings and no APM in the input (UNRATED, unknown pace): the critic judges the board, not the ladder, and
   against the skirmish AI neither exists.
 
@@ -51,6 +53,7 @@ def critic_config(config):
     widened = copy.deepcopy(config)
     widened['sciences'] = list(config['sciences'])+sciences
     widened['commands'] = list(config['commands'])+commands
+    widened.pop('own_state', None)  # own_state.py: the player's own earlier orders. The critic judges single moments without them.
     return widened
 
 
@@ -109,9 +112,10 @@ def read_game(path, frames=None):
     return terrain, homes, {frame: views for frame, views in snapshots.items() if len(views) == 2}
 
 
-def encode_pair(encoder, terrain, homes, frame, views, us, who=None):
+def encode_pair(encoder, terrain, homes, frame, views, us, who=None, tallies=None):
     """Encoded rows (ours, theirs) for one snapshot: each in its own frame, the other's general as enemy identity,
-    unrated, unknown pace. who: {str(player): WHO code}, who plays each side; None: not told."""
+    unrated, unknown pace. who: {str(player): WHO code}, who plays each side; None: not told.
+    tallies: critic_tallies.read of the game, for a critic that takes them."""
     them = next(index for index in views if index != us)
     rows = []
     for me, other in ((us, them), (them, us)):
@@ -119,6 +123,8 @@ def encode_pair(encoder, terrain, homes, frame, views, us, who=None):
         row['enemy_identity'] = encoder.identity.player_identity(views[other]['player']['faction'])
         row['ratings'], row['apm'] = UNRATED, apm_inputs(None)
         row['who'] = (who or {}).get(str(me), 0)
+        if tallies is not None:
+            row['tallies'] = tallies[me][frame]
         rows.append(row)
     return rows
 
@@ -150,6 +156,9 @@ def critic_from_policy(reference, *, device='cpu', dtype=None):
     """The critic module over a loaded policy: its parameters widened in place (critic_config), then copied."""
     import torch
     config = reference.config
+    if config.pop('own_state', None):
+        for name in [name for name in reference.parameters if name.startswith('own_')]:
+            del reference.parameters[name]
     widened = critic_config(config)
     arrays = widen_parameters({name: p.data for name, p in reference.parameters.items()}, config, widened)
     for name, value in arrays.items():
@@ -171,26 +180,33 @@ def load_critic(path, *, device='cpu', init=None):
         head.load_state_dict({key[2:]: torch.as_tensor(arrays[key]) for key in arrays.files if key.startswith(prefix)})
     if 'w_weight' in arrays.files:  # Critics trained before 30 Dec 2026 were not told who plays: zeros, as built.
         model.who.load_state_dict({'weight': torch.as_tensor(arrays['w_weight'])})
+    if metadata.get('settings', {}).get('tallies'):
+        model.tallies.load_state_dict({key[2:]: torch.as_tensor(arrays[key]) for key in arrays.files if key.startswith('y_')})
     return model.eval(), reference, metadata
 
 
 class _Spec:
     """What training_preparation.encode_values needs of a model, without one (data-loader workers)."""
     def __init__(self, reference, dtype):
-        self.config, self.reference, self.float_dtype, self.legality_key = reference.config, reference, dtype, None
+        self.config = {name: value for name, value in reference.config.items() if name != 'own_state'}  # As critic_config.
+        self.reference, self.float_dtype, self.legality_key = reference, dtype, None
 
 
 def stage_rows(reference, rows, dtype=np.float32):
     """encode_values for a list of encoded rows (CPU, picklable output)."""
     from training_preparation import encode_values
     values, _ = encode_values(_Spec(reference, dtype), rows)
-    return dict(values, who=np.asarray([row.get('who', 0) for row in rows]))
+    values = dict(values, who=np.asarray([row.get('who', 0) for row in rows]))
+    if 'tallies' in rows[0]:
+        values['tallies'] = np.asarray([row['tallies'] for row in rows], np.float32)
+    return values
 
 
 def _module():
     import torch
     from torch import nn
     from torch.nn import functional as F
+    from critic_tallies import NAMES
     from torch_policy_v3 import torch_policy
 
     class Critic(nn.Module):
@@ -206,16 +222,23 @@ def _module():
             self.head, self.timed_head = head(1), head(len(DECAYS))
             self.who = nn.Embedding(WHO, core).to(device=device, dtype=dtype)
             nn.init.zeros_(self.who.weight)
+            self.tallies = nn.Linear(len(NAMES), core).to(device=device, dtype=dtype)
+            nn.init.zeros_(self.tallies.weight)
+            nn.init.zeros_(self.tallies.bias)
 
         def cores(self, values):
             """Core vectors (rows, core) of staged rows (stage_rows output)."""
             trunk, values = self.trunk, dict(values)
             who = torch.as_tensor(values.pop('who'), device=trunk.device)
+            tallies = values.pop('tallies', None)
             out = trunk.encode_inputs(trunk.stager.stage(values))
             rows = out['core_input'].shape[0]
             core, _ = trunk.core(out['core_input'][:, None],
                                  torch.zeros((rows, 1), dtype=torch.bool, device=trunk.device), trunk.initial_state(rows))
-            return core[:, 0]+self.who(who).to(core.dtype)
+            core = core[:, 0]+self.who(who).to(core.dtype)
+            if tallies is not None:
+                core = core+self.tallies(torch.as_tensor(tallies, device=trunk.device, dtype=self.tallies.weight.dtype)).to(core.dtype)
+            return core
 
         def outlooks(self, ours, theirs):
             """(rows, 1+len(DECAYS)) logits for us, each g(us, them) - g(them, us): the win, then the time-discounted

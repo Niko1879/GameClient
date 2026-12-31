@@ -100,6 +100,34 @@ class CriticTests(unittest.TestCase):
         self.assertTrue(.03 < len(validation)/len(keys) < .07)
         self.assertEqual(validation, [k for k in keys if cr.split_of(k) == 'validation'])
 
+    def test_a_policy_with_own_state_gives_the_same_critic_without_it(self):
+        from event_policy import with_own_state
+        policy = NeuralPolicy(copy.deepcopy(self.config), seed=5)
+        given = with_own_state(NeuralPolicy(copy.deepcopy(self.config), seed=5))
+        reader = with_own_state(NeuralPolicy(copy.deepcopy(self.config), seed=5))  # A data worker's: never made a critic.
+        plain, model = (cr.critic_from_policy(p, dtype=torch.float64) for p in (policy, given))
+        self.assertFalse([name for name in model.trunk.weights if name.startswith('own_')])
+        encoder = cr.any_faction_encoder(cr.critic_config(reader.config))
+        row = finish(encoder.encode(self.observation, self.terrain, 600), encoder=encoder)
+        with torch.no_grad():
+            self.assertTrue(torch.equal(plain.cores(cr.stage_rows(policy, [row], np.float64)),
+                                        model.cores(cr.stage_rows(reader, [row], np.float64))))
+
+    def test_tallies_start_silent_and_then_count_for_their_own_side(self):
+        policy = NeuralPolicy(copy.deepcopy(self.config), seed=5)
+        model = cr.critic_from_policy(policy, dtype=torch.float64).eval()
+        encoder = cr.any_faction_encoder(model.widened)
+        row = finish(encoder.encode(self.observation, self.terrain, 600), encoder=encoder)
+        plain = cr.stage_rows(policy, [row], np.float64)
+        rich, poor = (cr.stage_rows(policy, [dict(row, tallies=np.full(8, value))], np.float64) for value in (2., 1.))
+        with torch.no_grad():
+            self.assertTrue(torch.equal(model.cores(plain), model.cores(rich)))
+            torch.nn.init.normal_(model.tallies.weight)
+            torch.nn.init.normal_(model.head[-1].weight)
+            self.assertFalse(torch.equal(model.cores(plain), model.cores(rich)))
+            self.assertNotEqual(float(model(rich, poor)), 0.)
+            self.assertAlmostEqual(float(model(rich, poor)), -float(model(poor, rich)), places=9)
+
     def test_read_game_pairs_and_fixed_homes(self):
         later = copy.deepcopy(self.observation)
         later['own_entities'][0]['position'] = [900, 900, 0]

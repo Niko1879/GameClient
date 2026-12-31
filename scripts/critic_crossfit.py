@@ -124,7 +124,8 @@ def score(out, init, fold, device, workers, interval_ms, limit=None):
     trained = {json.loads(line)['match_key'] for line in (out/f'fold{fold}.jsonl').read_text(encoding='utf-8').splitlines()}
     if trained & {game['key'] for game in held}:
         raise SystemExit(f'fold {fold}: a held-out game was trained on')
-    model, reference, _ = cr.load_critic(out/f'critic{fold}'/'critic.npz', device=device, init=init)
+    model, reference, metadata = cr.load_critic(out/f'critic{fold}'/'critic.npz', device=device, init=init)
+    held = [dict(game, tallies=metadata['settings'].get('tallies', False)) for game in held]
     predictions = learned_predictions(model, reference.config, held, workers, interval_frames=interval_ms*FPS//1000,
                                       timed=True)
     arrays = {}

@@ -92,7 +92,9 @@ class Judge:
 
     def __init__(self, path, init, device):
         from critic import load_critic
-        self.model, self.reference, _ = load_critic(path, device=device, init=init)
+        self.model, self.reference, metadata = load_critic(path, device=device, init=init)
+        if metadata['settings'].get('tallies'):
+            raise SystemExit('This critic needs the earnings, which a live game does not report: judge with one trained without --tallies')
 
     def chances(self, pairs):
         import torch
