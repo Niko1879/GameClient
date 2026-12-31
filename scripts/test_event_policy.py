@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from event_policy import EventActor
-from event_schedule import native_deadline, step_ticks
+from event_schedule import coast_ticks, native_deadline, step_ticks
 from event_dataset import EventDataset
 from event_store import feature_identity, write_shard
 from generals_policy import KINDS, NeuralPolicy, Unrepresentable
@@ -138,6 +138,10 @@ class EventTests(unittest.TestCase):
         other = EventActor(self.policy)
         other.next_decision_frame = 5
         self.assertEqual(step_ticks([actor, other], 4, 6, 30), 1)
+        first, second = min(actor.next_deadline_native, other.next_deadline_native), 4
+        self.assertEqual(coast_ticks([actor, other], second), max(1, first-second))
+        self.assertEqual(coast_ticks([actor], actor.next_deadline_native), 1)  # overdue: the next tick
+        self.assertEqual(coast_ticks([actor], actor.next_deadline_native-5000), 600)
 
     def test_uncapped_events_retain_fast_commands_and_causal_history(self):
         stop = [{'kind': 'stop', 'units': [10]}]

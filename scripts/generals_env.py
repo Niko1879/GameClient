@@ -298,7 +298,7 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
     veto(actions) -> actions: drops orders before they reach the engine (a curriculum's rules); counts in
     summary['vetoed'].
     """
-    from event_schedule import step_ticks
+    from event_schedule import coast_ticks, step_ticks
     from generals_policy import OBSERVATION_VERSION
     if env.metadata['observation_policy']['version'] != OBSERVATION_VERSION:
         raise EnvironmentError('Runtime observation version differs from the policy')
@@ -347,6 +347,9 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
                     warm_up(policy, state['observations'][str(p)], map_features, state['frame'])
         sides = ThreadPoolExecutor(len(policies)) if concurrent_sides and len(policies) > 1 else None
         ended, vetoed = None, 0
+        # Steps shorter than the actors need are for a trajectory file, a window, or rules checked as the game runs.
+        coasts = not (stream or stop or veto or getattr(env, 'headed', False)) and all(
+            hasattr(policy, 'next_deadline_native') for policy in policies)
         while not env.done:
             actions = {}
             if ended:
@@ -366,7 +369,8 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
                 kept = veto(actions)
                 vetoed += sum(len(v or ()) for v in actions.values())-sum(len(v or ()) for v in kept.values())
                 actions = kept
-            advance = 1 if ended else step_ticks(policies, state['frame'], ticks, env.metadata['ticks_per_second'])
+            advance = (1 if ended else coast_ticks(policies, state['frame']) if coasts else
+                       step_ticks(policies, state['frame'], ticks, env.metadata['ticks_per_second']))
             try:
                 successor = env.step(actions, ticks=advance, placement=placement, end_episode=bool(ended))
             except EngineClosed:

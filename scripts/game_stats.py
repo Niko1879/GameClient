@@ -10,7 +10,8 @@ FPS = 60  # Stored frames are canonical 60 Hz.
 
 
 class SideStats:
-    """One player's running totals over transitions (observation before and after a step)."""
+    """One player's running totals over transitions (observation before and after a step). A step may be seconds long
+    (event_schedule.coast_ticks): income_proxy misses what was spent within one, and times are the step's end."""
 
     def __init__(self, player):
         self.player = str(player)
