@@ -146,7 +146,7 @@ class ModelTests(unittest.TestCase):
             row['delay'] = 30, True
         learner.batch(rows, train=True)
         moved = {name for name, value in learner.model.weights.items() if not torch.equal(value, before[name])}
-        self.assertTrue(moved)
+        self.assertLessEqual({'own_out_w', 'own_map_w'}, moved)
         self.assertTrue(all(name.startswith('own_') for name in moved), moved)
         with tempfile.TemporaryDirectory() as folder:
             learner.save(Path(folder)/'a.npz', {})
