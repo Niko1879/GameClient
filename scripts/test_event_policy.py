@@ -15,9 +15,10 @@ from types import SimpleNamespace
 import numpy as np
 
 from event_policy import EventActor
-from event_schedule import coast_ticks, native_deadline, step_ticks
+from event_schedule import native_deadline, step_ticks
 from event_dataset import EventDataset
 from event_store import feature_identity, write_shard
+from generals_env import coast_ticks
 from generals_policy import KINDS, NeuralPolicy, Unrepresentable
 from nn_numpy import Tensor
 from prepared_io import _write_json
