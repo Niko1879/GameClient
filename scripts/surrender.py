@@ -59,12 +59,14 @@ class Referee:
         views = {player: state['observations'][str(player)] for player in (self.us, self.them)}
         rows = [stage_rows(self.reference, [row]) for row in
                 encode_pair(self.encoder, terrain, self.homes, frame, views, self.us, self.who)]
-        chance = self.ask(rows)
+        chance, *timed = self.ask(rows)
         self.series.append([frame, round(chance, 4)])
         loser = self.rule.look(frame/self.rate, chance)
         if loser is None:
             return None
-        self.verdict = dict(player=loser, frame=frame)
+        # The critic's time-discounted result here, for `us` at each of critic.DECAYS: what a game that stops now is worth. Calling it
+        # won on the spot would count the time it still takes to finish as saved.
+        self.verdict = dict(player=loser, frame=frame, us=self.us, timed=[round(value, 5) for value in timed])
         return None if self.play_on else 'surrendered'
 
     def result(self):

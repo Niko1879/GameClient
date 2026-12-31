@@ -87,7 +87,8 @@ def array(tensor):
 
 
 class Judge:
-    """The RL critic beside the models: the chance of the first player of each pair of views (surrender.py)."""
+    """The RL critic beside the models: per pair of views, for the first player, [the chance to win, the time-discounted
+    result's share at each of critic.DECAYS] (surrender.py)."""
 
     def __init__(self, path, init, device):
         from critic import load_critic
@@ -102,9 +103,9 @@ class Judge:
         values['map_static_index'] = np.arange(len(rows)), rows[0]['map_static_index'][1]
         cores = self.model.cores(dict(values, who=np.concatenate([row['who'] for pair in pairs for row in pair])))
         ours, theirs = cores[::2], cores[1::2]
-        head = self.model.head
-        logits = head(torch.cat([ours, theirs], dim=1))-head(torch.cat([theirs, ours], dim=1))
-        return torch.sigmoid(logits[:, 0].float()).cpu().tolist()
+        ab, ba = torch.cat([ours, theirs], dim=1), torch.cat([theirs, ours], dim=1)
+        logits = torch.cat([head(ab)-head(ba) for head in (self.model.head, self.model.timed_head)], dim=1)
+        return torch.sigmoid(logits.float()).cpu().tolist()
 
 
 class Batched:
@@ -326,7 +327,7 @@ def send(connection, message):
 
 
 def remote_critic(address, critic):
-    """(its policy's config, ask(pair of staged rows) -> the first player's chance) for a critic, named by its sha256."""
+    """(its policy's config, ask(pair of staged rows) -> Judge.chances of it) for a critic, named by its sha256."""
     connection = Client(address, authkey=bytes.fromhex(os.environ[KEY_ENV]))
 
     def ask(kind, *message):
