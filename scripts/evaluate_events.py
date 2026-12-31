@@ -168,9 +168,8 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
             from surrender import Referee
             host, port = args.referee.rsplit(':', 1)
             config, ask = remote_critic((host, int(port)), args.referee_critic)
-            us, them = (env.controlled_players[side] for side in (args.learning_side, 1-args.learning_side))
-            referee = Referee(ask, config, us, them, {str(us): 1, str(them): args.referee_opponent},
-                              env.metadata['ticks_per_second'], args.plays_on)
+            referee = Referee(ask, config, lambda: [env.controlled_players[side] for side in (args.learning_side, 1-args.learning_side)],
+                              args.referee_opponent, env.metadata['ticks_per_second'], args.plays_on)
         summary = run_episode(env, actors, args.map, seed=args.seed, max_frames=args.max_frames,
                               ticks=args.ticks, trajectory=output/'episode.jsonl' if keep else None,
                               opponent_kind=args.opponent_kind,

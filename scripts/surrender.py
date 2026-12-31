@@ -36,18 +36,21 @@ class Referee:
     """generals_env.run_episode's `stop` hook."""
     coasts = True  # It needs no steps of its own: the engine still runs straight to the next decision.
 
-    def __init__(self, ask, config, us, them, who, ticks_per_second, play_on):
+    def __init__(self, ask, config, players, opponent, ticks_per_second, play_on):
+        """players(): (us, them), known once the match has started. opponent: critic.WHO code of the other side."""
         from critic import any_faction_encoder, critic_config
         from generals_policy import NeuralPolicy
         self.ask, self.reference = ask, NeuralPolicy(config, parameters=False)
         self.encoder = any_faction_encoder(critic_config(config))
-        self.us, self.them, self.who, self.rate, self.play_on = us, them, who, ticks_per_second, play_on
-        self.rule, self.homes, self.due, self.series, self.verdict = Rule(us, them), {}, 0, [], None
+        self.players, self.opponent, self.rate, self.play_on = players, opponent, ticks_per_second, play_on
+        self.homes, self.due, self.series, self.verdict = {}, 0, [], None
 
     def __call__(self, state, terrain):
         from critic import encode_pair, stage_rows
         from generals_policy import initial_home
         if not self.homes:
+            self.us, self.them = self.players()
+            self.rule, self.who = Rule(self.us, self.them), {str(self.us): 1, str(self.them): self.opponent}
             self.homes = {player: initial_home(state['observations'][str(player)]) for player in (self.us, self.them)}
         frame = state['frame']
         if self.verdict or frame < self.due:
