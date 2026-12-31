@@ -178,7 +178,7 @@ def serve(args):
     on_gpu = str(args.device).startswith('cuda')
     if on_gpu and args.memory_gib:  # at the limit PyTorch frees its spare blocks and tries again
         total = torch.cuda.get_device_properties(args.device).total_memory
-        torch.cuda.set_per_process_memory_fraction(min(1., args.memory_gib*2**30/total), args.device)
+        torch.cuda.set_per_process_memory_fraction(min(1., args.memory_gib*2**30/total), torch.empty(0, device=args.device).device)
     models = {}
     for path in args.checkpoint:
         reference, _, _ = load_policy(path, optimizer=False)
