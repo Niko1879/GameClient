@@ -79,9 +79,11 @@ class PackTests(unittest.TestCase):
                     player: [] for player in (('2',) if run.name != 'self-0' else ('2', '3'))}), None) for name in sorted(names)]
             (root/'header.json').write_text(json.dumps(dict(entries=[1], kind='k', order_cleaning='old')))
             with mock.patch.object(rl_generation, 'entries_of', entries), mock.patch('generals_policy.NeuralPolicy'), \
-                    mock.patch('policy_checkpoints.read_document', return_value=dict(config={})):
+                    mock.patch('policy_checkpoints.read_document', return_value=dict(config={})), \
+                    mock.patch('event_dataset.EventDataset') as opened:
                 report = rl_generation.pack(root/'out', [root/'ai-0', root/'self-0', root/'past-0'], critic, .02, .95, dict(
                     policy='p', header=root/'header.json', weights=dict(human_weight=0., weighting='ppo', ppo_old='old')), held_out=.2)
+            opened.assert_called_once_with(root/'out'/'dataset.json')  # Packing opens it as training will.
             data, weights = (json.loads((root/'out'/name).read_text()) for name in ('dataset.json', 'weights.json'))
             self.assertNotIn('order_cleaning', data)
             split = {entry['match_key']: entry['split'] for entry in data['entries']}

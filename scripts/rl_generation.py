@@ -90,6 +90,7 @@ def pack(out, runs, critic, decay, gae_lambda, settings, held_out=.02):
     """OUT's files (module docstring); held_out: the share of games kept as validation, a measure of drift only."""
     from critic import DECAYS
     from critic_crossfit import fold_of
+    from event_dataset import EventDataset
     from generals_policy import NeuralPolicy
     from policy_checkpoints import read_document
     out, critic = Path(out), Path(critic)
@@ -141,6 +142,7 @@ def pack(out, runs, critic, decay, gae_lambda, settings, held_out=.02):
     header = {k: v for k, v in json.loads(Path(settings['header']).read_text(encoding='utf-8')).items()
               if k not in ('entries', 'order_cleaning', 'order_cleaning_counts')}
     (out/'dataset.json').write_text(json.dumps({**header, 'config': config, 'entries': entries}), encoding='utf-8')
+    EventDataset(out/'dataset.json')  # Opens it as training will: here, not on a rented machine (31 Dec 2026: 669 games had another feature key).
     trained = {entry['match_key'] for entry in entries if entry['split'] == 'train'}
     (out/'weights.json').write_text(json.dumps({**settings['weights'], 'games': {
         key: side for key, side in sides.items() if key in trained}}), encoding='utf-8')
