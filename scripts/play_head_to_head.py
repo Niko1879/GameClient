@@ -188,6 +188,8 @@ def start_inference_server(args, output, checkpoints, index):
                '--ready', str(ready)]
     for checkpoint in checkpoints:
         command += ['--checkpoint', str(checkpoint)]
+    if getattr(args, 'surrender_critic', None) and index.startswith('a'):
+        command += ['--critic', str(Path(args.surrender_critic).resolve()), '--critic-init', str(Path(args.surrender_init).resolve())]
     process = subprocess.Popen(command, cwd=scripts.parent, stdout=log, stderr=subprocess.STDOUT,
                                creationflags=subprocess.CREATE_NO_WINDOW)
     disable_power_throttling(int(process._handle))

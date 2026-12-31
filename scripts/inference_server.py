@@ -86,6 +86,27 @@ def array(tensor):
     return (tensor.float() if tensor.is_floating_point() and tensor.element_size() < 4 else tensor).cpu().numpy()
 
 
+class Judge:
+    """The RL critic beside the models: the chance of the first player of each pair of views (surrender.py)."""
+
+    def __init__(self, path, init, device):
+        from critic import load_critic
+        self.model, self.reference, _ = load_critic(path, device=device, init=init)
+
+    def chances(self, pairs):
+        import torch
+        from training_preparation import merge_values
+        rows = [{name: value for name, value in row.items() if name != 'who'} for pair in pairs for row in pair]
+        values = merge_values(rows)
+        values['map_statics'] = np.concatenate([row['map_statics'][0] for row in rows]), rows[0]['map_statics'][1]
+        values['map_static_index'] = np.arange(len(rows)), rows[0]['map_static_index'][1]
+        cores = self.model.cores(dict(values, who=np.concatenate([row['who'] for pair in pairs for row in pair])))
+        ours, theirs = cores[::2], cores[1::2]
+        head = self.model.head
+        logits = head(torch.cat([ours, theirs], dim=1))-head(torch.cat([theirs, ours], dim=1))
+        return torch.sigmoid(logits[:, 0].float()).cpu().tolist()
+
+
 class Batched:
     """A TorchLivePolicy whose network runs for many looks at once: bodies, then the heads their orders need."""
 
@@ -186,6 +207,7 @@ def serve(args):
         live = live_policy(reference, device=args.device)
         models[checkpoint_id(path)] = Batched(live, getattr(args, 'half', False))
         del reference
+    judges = {checkpoint_id(args.critic): Judge(args.critic, args.critic_init, args.device)} if getattr(args, 'critic', None) else {}
     key = bytes.fromhex(os.environ[KEY_ENV])
     listener = Listener(('127.0.0.1', args.port), authkey=key)
     arrivals = queue.Queue()
@@ -199,7 +221,7 @@ def serve(args):
     connections, served, passes, statics, trunks = [], 0, 0, {}, {}
     # Where the server's time goes, logged every STATS_SECONDS: receive (unpickle), body pass, heads, replies, idle.
     import time
-    seconds, received_bytes, last = dict.fromkeys(('receive', 'bodies', 'heads', 'replies', 'idle'), 0.), 0, time.perf_counter()
+    seconds, received_bytes, last = dict.fromkeys(('receive', 'bodies', 'heads', 'replies', 'idle', 'judge'), 0.), 0, time.perf_counter()
 
     @contextmanager
     def timed(name):
@@ -236,7 +258,7 @@ def serve(args):
                 connections.append(arrivals.get())
             if not connections:
                 connections.append(arrivals.get())
-            looks, heads = {}, {}
+            looks, heads, judged = {}, {}, {}
             with timed('idle'):
                 ready = wait(connections, timeout=0.05)
             with timed('receive'):
@@ -249,7 +271,12 @@ def serve(args):
                         continue
                     received_bytes += len(raw)
                     message = ForkingPickler.loads(zlib.decompress(raw))
-                    if message[1] not in models:
+                    if message[1] in judges:
+                        if message[0] == 'judge':
+                            judged.setdefault(message[1], []).append((connection, message))
+                        else:
+                            reply(connection, value={'config': judges[message[1]].reference.config})
+                    elif message[1] not in models:
                         reply(connection, error=f'Not served here: {message[1]}')
                     elif message[0] == 'hello':
                         reply(connection, value=models[message[1]].hello())
@@ -264,6 +291,9 @@ def serve(args):
                 with timed('bodies'):
                     run(group, lambda items: look(models[model], items))
                 served, passes = served+len(group), passes+1
+            for critic, group in judged.items():
+                with timed('judge'):
+                    run(group, lambda items: judges[critic].chances([m[2] for _, m in items]))
             if time.perf_counter()-last > STATS_SECONDS:
                 print(json.dumps({'looks': served, 'passes': passes, 'mean_batch': round(served/max(1, passes), 2),
                                   'mean_kib_per_look': round(received_bytes/1024/max(1, served), 1),
@@ -293,6 +323,16 @@ def send(connection, message):
     """A game's message to the server, compressed: a look pickles to ~90-160 KB and zlib level 1 takes it ~10x
     smaller in ~0.1 ms (6 Dec), which matters to a server across a network (a cloud GPU through an SSH tunnel)."""
     connection.send_bytes(zlib.compress(ForkingPickler.dumps(message), 1))
+
+
+def remote_critic(address, critic):
+    """(its policy's config, ask(pair of staged rows) -> the first player's chance) for a critic, named by its sha256."""
+    connection = Client(address, authkey=bytes.fromhex(os.environ[KEY_ENV]))
+
+    def ask(kind, *message):
+        send(connection, (kind, critic, *message))
+        return answer(connection)
+    return ask('hello')['config'], lambda pair: ask('judge', pair)
 
 
 def remote_policy(address, checkpoint):
@@ -394,6 +434,8 @@ def remote_policy(address, checkpoint):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--checkpoint', action='append', required=True)
+    parser.add_argument('--critic', help='An RL critic (critic_train.py) to judge self-play games with (surrender.py)')
+    parser.add_argument('--critic-init', help='The policy checkpoint that critic was copied from')
     parser.add_argument('--device', default='cpu', help='cpu, or cuda (the ROCm/CUDA GPU; needs that torch build)')
     parser.add_argument('--half', action='store_true', help='The transformer and core in half precision')
     parser.add_argument('--memory-gib', type=float, default=MEMORY_GIB, help='Most graphics memory to take (0: no limit)')

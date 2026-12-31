@@ -59,6 +59,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'scripts'))
 import rl_engine
+from surrender import plays_on
 for name in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
     os.environ[name] = '1'
 
@@ -357,6 +358,8 @@ def outcome(folder, game):
     reward = summary['rewards'][str(our_player(game, summary))]
     if summary.get('ended') == 'hunted':  # the dozer curriculum's stop rule (evaluate_events --end-on-hunt)
         return summary, 'hunted'
+    if summary.get('ended') == 'surrendered':
+        return summary, 'loss' if summary['referee']['surrender']['player'] == our_player(game, summary) else 'win'
     if summary['truncated']:
         return summary, 'time limit'
     return summary, 'win' if reward > 0 else 'loss' if reward < 0 else 'draw'
@@ -476,6 +479,10 @@ def main():
     parser.add_argument('--pace-bias', type=float, default=0.85)
     parser.add_argument('--look-ms', type=float, default=500)
     parser.add_argument('--inference-device', choices=('cpu', 'cuda'), default='cuda')
+    parser.add_argument('--surrender-critic', help='Self-play: end a game once this critic has given a side under 2%% for a minute (surrender.py)')
+    parser.add_argument('--surrender-init', help='The policy checkpoint that critic was copied from')
+    parser.add_argument('--play-on-share', type=float, default=.25, help='The share of games played to the end all the same')
+    parser.add_argument('--opponent-age', type=int, default=2, choices=(2, 3), help='--opponent: 2 the generation before, 3 older')
     parser.add_argument('--limit', type=int, help='Play only the first N games of the set (smoke tests)')
     parser.add_argument('--observation-format', choices=('binary', 'json', 'both'), default='binary',
                         help='binary/both: games on the run\'s copy of the local build (a LIVE_ENGINES entry); '
@@ -594,6 +601,8 @@ def main():
             todo = [g for g in todo if g['name'] != folder.name]
     frames = str(round(args.minutes*60*FPS))
     servers, rivals = [], []
+    if args.surrender_critic and (not args.self_play or not args.surrender_init or args.inference_address):
+        raise SystemExit('--surrender-critic needs --self-play, --surrender-init and local servers')
     if args.opponent and args.inference_address:
         raise SystemExit('--opponent needs local inference servers')
     if args.inference_address:
@@ -633,12 +642,14 @@ def main():
                                      minutes=round(summary['frame']/FPS/60, 2),
                                      **({'critic': {k: v for k, v in judgement.items() if k != 'series'}}
                                         if judgement else {}),
+                                     **({'referee': {k: v for k, v in summary['referee'].items() if k != 'chances'}} if summary.get('referee') else {}),
                                      side_stats=summary.get('side_stats'))
         cycle.save(results_path, sorted(results.values(), key=lambda r: r['game']['name']))
         print(json.dumps({'event': 'finished', 'game': game['name'], 'outcome': engine_outcome, 'verdict': verdict,
                           **({'p_ours': judgement['p_ours']} if judgement and 'p_ours' in judgement else {}),
                           'minutes': results[game['name']]['minutes']}), flush=True)
 
+    referee_sha = args.surrender_critic and cycle.digest(args.surrender_critic)
     wanted, ceiling = read_parallel(parallel_file, args.parallel), float('inf')  # ceiling: what RAM allowed, for the rest of this run
     try:
         while todo or running or posting or waiting:
@@ -700,6 +711,10 @@ def main():
                            *(['--no-cc-before', str(args.no_cc_before)] if args.no_cc_before else [])]
                 if args.rating_input:
                     command += ['--rating-input']
+                if args.surrender_critic:
+                    command += ['--referee', addresses[slot % len(addresses)], '--referee-critic', referee_sha,
+                                '--referee-opponent', str(args.opponent_age if rival else 1),
+                                *(['--plays-on'] if plays_on(game['seed'], args.play_on_share) else [])]
                 os.environ[PROFILE_ENV] = str(profile.resolve())
                 os.environ['GENERALS_AI_MONEY_SCALE'] = str(game.get('money_scale', 1.0))  # the engine reads it at start
                 log = (output/'logs'/(game['name']+'.log')).open('w', encoding='utf-8')

@@ -302,7 +302,7 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
 
     Reward is terminal win/loss only; timeout is truncation with zero reward. on_transition(observations,
     next_observations, next_frame, feedback, actions) sees every step, also without a trajectory file.
-    stop(): checked after each transition; a reason string ends the episode with one more 1-tick step, no actions
+    stop(state, map_features): checked after each transition; a reason string ends the episode with one more 1-tick step, no actions
     (the engine's end_episode: a truncation); summary['ended'] keeps the reason.
     veto(actions) -> actions: drops orders before they reach the engine (a curriculum's rules); counts in
     summary['vetoed'].
@@ -357,7 +357,7 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
         sides = ThreadPoolExecutor(len(policies)) if concurrent_sides and len(policies) > 1 else None
         ended, vetoed = None, 0
         # Steps shorter than the actors need are for a trajectory file, a window, or rules checked as the game runs.
-        coasts = not (stream or stop or veto or getattr(env, 'headed', False)) and all(
+        coasts = not (stream or (stop and not getattr(stop, 'coasts', False)) or veto or getattr(env, 'headed', False)) and all(
             hasattr(policy, 'next_deadline_native') for policy in policies)
         while not env.done:
             actions = {}
@@ -401,7 +401,7 @@ def run_episode(env, policies, map_path, *, seed=1, max_frames=36000, ticks=6, t
             state = successor
             steps += 1
             if stop and not env.done and not ended:
-                ended = stop()
+                ended = stop(state, map_features)
         summary = {k: state[k] for k in ('frame', 'rewards', 'terminated', 'truncated')}
         if ended and not state['terminated']:
             summary['ended'] = ended

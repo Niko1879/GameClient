@@ -133,7 +133,7 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
             frames[0] = next_frame
         frames = [0]
 
-        def hunted():  # locked out: no dozer and no Command Center (one rebuilt can make dozers again)
+        def hunted(state, terrain):  # locked out: no dozer and no Command Center (one rebuilt can make dozers again)
             if frames[0] < args.end_on_hunt*60*60 and any(s.locked_out for s in stats.values()):
                 return 'hunted'
 
@@ -162,6 +162,15 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                     out.append(action)
                 kept[player] = out
             return kept
+        referee = None
+        if args.referee:
+            from inference_server import remote_critic
+            from surrender import Referee
+            host, port = args.referee.rsplit(':', 1)
+            config, ask = remote_critic((host, int(port)), args.referee_critic)
+            us, them = (env.controlled_players[side] for side in (args.learning_side, 1-args.learning_side))
+            referee = Referee(ask, config, us, them, {str(us): 1, str(them): args.referee_opponent},
+                              env.metadata['ticks_per_second'], args.plays_on)
         summary = run_episode(env, actors, args.map, seed=args.seed, max_frames=args.max_frames,
                               ticks=args.ticks, trajectory=output/'episode.jsonl' if keep else None,
                               opponent_kind=args.opponent_kind,
@@ -169,7 +178,7 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                               record_replay=args.record_replay, policy_factions=policy_factions,
                               export=output/'episode.rep.training.bin' if args.export else None,
                               critic_export=output/'episode.rep.critic.bin' if args.critic_export else None,
-                              on_transition=on_transition, stop=hunted if args.end_on_hunt > 0 else None,
+                              on_transition=on_transition, stop=referee or (hunted if args.end_on_hunt > 0 else None),
                               veto=veto if args.max_dozers or args.no_cc_before or no_cc_sell else None,
                               critic_interval_ms=args.critic_interval_ms if args.critic_export else None,
                               # Both sides wait on the inference server at once (one network round trip per look).
@@ -177,6 +186,8 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
         if foreign:
             foreign.close()
             summary['opponent_code'] = str(args.opponent_code)
+        if referee:
+            summary['referee'] = referee.result()
         summary['side_stats'] = {player: s.result() for player, s in stats.items()}
         if getattr(env, 'compared', 0):  # --observation-format both: each one equal to its JSON observation
             summary['binary_observations_checked'] = env.compared
@@ -299,6 +310,10 @@ def make_parser():
     parser.add_argument('--export', action='store_true',
                         help="With --record-replay: the engine writes the replay's export live (OUTPUT/"
                              "episode.rep.training.bin, as a playback export names it), so no export playback is needed")
+    parser.add_argument('--referee', metavar='HOST:PORT', help='Self-play: the inference server whose critic says when a side has lost (surrender.py)')
+    parser.add_argument('--referee-critic', help="That critic's sha256")
+    parser.add_argument('--referee-opponent', type=int, default=1, help='critic.WHO code of the other side: 1 the same model, 2 the one before, 3 older')
+    parser.add_argument('--plays-on', action='store_true', help='Play to the end all the same, noting who would have surrendered and when')
     parser.add_argument('--end-on-hunt', type=float, default=0.0, metavar='MINUTES',
                         help="RL dozer curriculum: end the episode (summary 'ended': 'hunted') when a controlled player "
                              "is locked out (no dozer, no Command Center) before this game minute; 0: never")
