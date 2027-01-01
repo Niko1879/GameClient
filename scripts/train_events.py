@@ -381,7 +381,7 @@ def event_losses(model, rows, output):
 
 class EventLearner:
     def __init__(self, reference, optimizer=None, *, device='cpu', threads=1, pair_budget=8_000_000,
-                 precision='fp32', compile_encoder=False, ranks=None, only=None):
+                 precision='fp32', compile_encoder=False, ranks=None, only=None, lr_factors=None):
         # fp32: strict IEEE matmul/convolution. tf32: NVIDIA TensorFloat-32 for
         # FP32 matmul/convolution. fp16/bf16: autocast of the encoder with FP32
         # master weights; fp16 adds dynamic loss scaling. The core LSTM and the heads stay FP32.
@@ -437,9 +437,18 @@ class EventLearner:
         # AdamW (user, 28 Nov): decoupled WEIGHT_DECAY on the reference's weight matrices and conv kernels only
         # (NeuralPolicy.decayed). Adam's state is unchanged, so checkpoints are too.
         decayed = getattr(reference, 'decayed', set())
-        groups = [{'params': [p for name, p in self.model.weights.items() if name in decayed and p.requires_grad], 'weight_decay': WEIGHT_DECAY},
-                  {'params': [p for name, p in self.model.weights.items() if name not in decayed and p.requires_grad], 'weight_decay': 0.}]
-        self.optimizer = torch.optim.AdamW([group for group in groups if group['params']], lr=self.mirror.lr, foreach=True)
+        # lr_factors {weight: factor}: weights that start at zero in a trained model learn faster than the rest (1 Jan 2027: at RL's
+        # 3e-5 own_state's were still 15-33 times smaller after two updates than trained on people's games).
+        factors = dict(lr_factors or {})
+        if unknown := set(factors)-{name for name, p in self.model.weights.items() if p.requires_grad}:
+            raise ValueError(f'No trained weights {sorted(unknown)}')
+        groups = {}
+        for name, p in self.model.weights.items():
+            if p.requires_grad:
+                groups.setdefault((factors.get(name, 1.), name not in decayed), []).append(p)
+        self.optimizer = torch.optim.AdamW(
+            [{'params': params, 'lr': factor*self.mirror.lr, 'factor': factor, 'weight_decay': 0. if plain else WEIGHT_DECAY}
+             for (factor, plain), params in sorted(groups.items(), key=lambda item: item[0])], lr=self.mirror.lr, foreach=True)
         self.delay_weights = [p for name, p in self.model.weights.items() if name.startswith('delay_')]
         self.other_weights = [p for name, p in self.model.weights.items() if not name.startswith('delay_')]
         self.step_count = self.mirror.step_count
@@ -883,7 +892,7 @@ class EventLearner:
         # The mirror's rate is what checkpoints save and resumes restore.
         self.mirror.lr = lr
         for group in self.optimizer.param_groups:
-            group['lr'] = lr
+            group['lr'] = group['factor']*lr
 
     def lane_arrays(self):
         """This process's training lanes' LSTM state: {'lane_h0': (lanes, W), 'lane_c0': ..., ...}."""
@@ -1322,6 +1331,9 @@ def train(args, ranks=None):
     if validate_only and not init:raise ValueError('--validate-only scores an --init checkpoint')
     if init:settings['init_sha256']=_digest(Path(init))
     if getattr(args,'only',None):settings['only']=args.only
+    lr_factors={name:float(factor) for name,_,factor in (item.partition('=') for item in getattr(args,'lr_factor',None) or ())}
+    if any(not 0<factor<=100 for factor in lr_factors.values()):raise ValueError('Invalid --lr-factor')
+    if lr_factors:settings['lr_factors']=lr_factors
     stopper=EarlyStopping(patience,min_delta)
     if (args.epochs<0 or (args.epochs==0 and patience==0)
             or min(args.checkpoint_seconds, args.cache_mib, args.lanes, args.unroll, args.part_lanes, args.threads,
@@ -1373,7 +1385,8 @@ def train(args, ranks=None):
     # The no-op rows' rate after thinning, as live play reads it from the checkpoint (the pace report needs it).
     reference.snapshot_rate = dataset.snapshot_rate
     learner = EventLearner(reference, optimizer, device=args.device, threads=args.threads, pair_budget=args.pair_budget,
-                           precision=settings['precision'], compile_encoder=settings['compile'], ranks=ranks, only=getattr(args, 'only', None))
+                           precision=settings['precision'], compile_encoder=settings['compile'], ranks=ranks, only=getattr(args, 'only', None),
+                           lr_factors=lr_factors)
     if getattr(args, 'advantages', None):
         learner.row_weights = RowWeights(args.advantages)
         if learner.row_weights.kl_weight > 0:
@@ -1746,6 +1759,7 @@ def main():
     run.add_argument('--accept-code-change', nargs='+', metavar='FILE',
                      help='With --resume: source files that may differ from the checkpoint\'s, because their change computes the same')
     run.add_argument('--init', help='Start from this checkpoint\'s weights (fine-tuning): fresh optimizer, --lr and schedule')
+    run.add_argument('--lr-factor', nargs='+', metavar='WEIGHT=F', help='These weights learn at F times the rate (new ones that start at zero)')
     run.add_argument('--only', metavar='PREFIX', help='Train only the weights whose names start so (own_: own_state.py); the rest stay')
     run.add_argument('--advantages', help='RL: per-row loss weights (RowWeights), e.g. self-play advantages with a '
                                           'human-data anchor weight')

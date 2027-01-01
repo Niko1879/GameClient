@@ -154,6 +154,24 @@ class ModelTests(unittest.TestCase):
         for name, value in learner.model.weights.items():
             np.testing.assert_array_equal(saved.parameters[name].data, value.detach().numpy())
 
+    def test_chosen_weights_learn_faster(self):
+        moved = {}
+        for factor in (1, 10):
+            learner = EventLearner(self.added, lr_factors={'own_out_w': factor})
+            learner.set_lr(1e-5)
+            before = {name: value.detach().clone() for name, value in learner.model.weights.items()}
+            rows = rows_for(self.policy, self.observation, self.terrain)
+            for row in rows:
+                row['encoded']['own_state'], row['delay'] = self.encoded()['own_state'], (30, True)
+            learner.batch(rows, train=True)
+            moved[factor] = {name: float((value-before[name]).abs().max()) for name, value in learner.model.weights.items()}
+        self.assertGreater(moved[1]['own_out_w'], 0)
+        self.assertAlmostEqual(moved[10]['own_out_w']/moved[1]['own_out_w'], 10, places=2)
+        self.assertEqual({name: value for name, value in moved[1].items() if name != 'own_out_w'},
+                         {name: value for name, value in moved[10].items() if name != 'own_out_w'})
+        with self.assertRaises(ValueError):
+            EventLearner(self.added, lr_factors={'own_out': 10})
+
 
 if __name__ == '__main__':
     unittest.main()
