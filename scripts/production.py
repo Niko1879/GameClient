@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from event_policy import EARLIER
 from generals_policy import KINDS, SAMPLING_TEMPERATURE
 from nn_numpy import Tensor
 
@@ -30,7 +31,6 @@ def production_groups(policy, names=tuple(GROUPS)):
 
 def comparable(config, other):
     """Whether two models differ only in what they know of earlier moments: the same orders, and the same inputs for the rest."""
-    from critic import EARLIER
     plain = lambda c: {name: value for name, value in c.items() if name not in EARLIER}
     return plain(config) == plain(other)
 

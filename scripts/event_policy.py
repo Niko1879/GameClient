@@ -115,6 +115,10 @@ OPTIONAL_SETTINGS = ('network', 'effects', 'core_width', 'entity_width', 'entity
                      'memory')
 
 
+# What a policy knows of earlier moments (own_state.py, policy_memory.py) and its weights' prefix.
+EARLIER = {'own_state': 'own_', 'memory': 'memory_'}
+
+
 def with_own_state(policy, seed=0):
     """The policy with own_state.py's inputs added: their output weights are zero, everything else is the checkpoint's."""
     from generals_policy import NeuralPolicy

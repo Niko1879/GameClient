@@ -28,6 +28,7 @@ import re
 
 import numpy as np
 
+from event_policy import EARLIER
 from generals_identity import PLAYER_FACTIONS
 from generals_policy import UNRATED, apm_inputs, scalar_input_slices
 
@@ -42,10 +43,6 @@ _SAMPLE = re.compile(r'"record":"sample","frame":(\d+),"player_index":(\d+)')
 WHO = 5
 
 
-# What a policy knows of earlier moments (own_state.py, policy_memory.py) and its weights' prefix: the critic judges single moments without.
-EARLIER = {'own_state': 'own_', 'memory': 'memory_'}
-
-
 def critic_config(config):
     """The policy config with sciences and commands widened to every faction, appended after China's own."""
     sciences = sorted({name for faction in PLAYER_FACTIONS for name in config['promotions'].get(faction, ())}
@@ -57,7 +54,7 @@ def critic_config(config):
     widened = copy.deepcopy(config)
     widened['sciences'] = list(config['sciences'])+sciences
     widened['commands'] = list(config['commands'])+commands
-    for name in EARLIER:
+    for name in EARLIER:  # The critic judges single moments without.
         widened.pop(name, None)
     return widened
 

@@ -194,6 +194,19 @@ def categorical(logits, mask, choices, *, details=True, predict=True, capped=Tru
             probabilities.argmax(dim=1) if predict else None)
 
 
+def production_kl(reference, logits, mask, groups, count):
+    """(rows, count+1): the exact KL(reference || current) of the order head, with every production order (production.production_groups
+    above 0) by itself and all others as one lump, which alone is free inside. Its parts by group, the lump's first: each order adds
+    q log(q/p) - q + p, never below zero; over a row the last two cancel. A row needs a legal order."""
+    made = mask & (groups > 0)
+    log_q, log_p = (cap_logits(x.float(), mask).masked_fill(~mask, -torch.inf).log_softmax(dim=1) for x in (reference, logits))
+    q, p = log_q.exp(), log_p.exp()
+    lump_q, lump_p = ((x*~made).sum(dim=1) for x in (q, p))
+    lump = lump_q*(lump_q.clamp(min=1e-30).log()-lump_p.clamp(min=1e-30).log())-lump_q+lump_p
+    each = torch.where(made, q*torch.where(made, log_q-log_p, 0)-q+p, 0)
+    return lump.new_zeros((len(lump), count+1)).index_add(1, groups, each).index_add(1, groups.new_zeros(1), lump[:, None])
+
+
 def position_errors(logits, cell_mask, cell_choices, offset_choices, config):
     """(expected, mode) pixel distance from the predicted position distribution to the teacher pixel.
 
@@ -290,7 +303,7 @@ def teacher_heads(model, core, bundle, plan, *, loss_only=False, position_metric
         timing, entropy, decision = draw('decision', logits)
     from training_preparation import head_counts
     outputs = {'by_head': {'decision': timing}, 'head_counts': head_counts(plan),
-               'predictions': [('decision', np.arange(batch), model.action_kinds[decision])]}
+               'predictions': [('decision', np.arange(batch), model.action_kinds[decision])], 'action_logits': logits}
     if paced and len(plan['values']['pace_rows'][0]):
         outputs['by_head']['pace'] = pace_loglikelihood(model, core, inputs, batch)
         if config.get('delay_bins'):

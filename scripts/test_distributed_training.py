@@ -91,6 +91,31 @@ class DistributedTrainingTests(unittest.TestCase):
         self.assert_close_runs(self.single('one-11', self.data, lanes=2, unroll=11, epochs=1),
                                self.ranks('two-11', 2, self.data, lanes=2, unroll=11, epochs=1))
 
+    def test_ranks_match_one_process_under_rl_with_what_is_made_held_to_an_original(self):
+        path, games = self.root/'deep.json', self.root/'six'/'deep.json'
+        document = json.loads((self.root/'six'/'dataset.json').read_text())
+        document['config'].update(network='deep')
+        games.write_text(json.dumps(document))
+        data = EventDataset(games)
+        for name, seed in (('original', 1), ('start', 2)):
+            policy = NeuralPolicy(data.config, seed)
+            policy.snapshot_rate = data.snapshot_rate
+            policy.save(self.root/f'{name}.npz', None)
+        original, start = (str(self.root/f'{name}.npz') for name in ('original', 'start'))
+        side = {'reward': 1., 'frames': [0, 60], 'values': [.6, .9]}
+        path.write_text(json.dumps(dict(human_weight=0., weighting='ppo', ppo_old=start, kl_weight=.15, kl_reference=start, production_weight=1.,
+                                        production_reference=original, games={entry['match_key']: {str(player): side for player in range(8)}
+                                                                              for entry in document['entries']})))
+        options = dict(data=data, init=start, advantages=str(path), epochs=1)
+        one, two = self.single('held-one', **options), self.ranks('held-two', 2, **options)
+        self.assert_close_runs(one, two)
+        sizes = [report[0]['history'][0]['train'] for report in (one, two)]
+        self.assertGreater(sizes[0]['production_kl'], 0)
+        self.assertEqual(sizes[0]['production_rows'], sizes[1]['production_rows'])
+        for name in sizes[0]:
+            if name.startswith('production_kl'):
+                self.assertAlmostEqual(sizes[0][name], sizes[1][name], places=3)
+
     def test_ranked_resume_matches_an_uninterrupted_ranked_run(self):
         full = self.ranks('full', 2)
         partial = self.ranks('resumed', 2, max_updates=2)
