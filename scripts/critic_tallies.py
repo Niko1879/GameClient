@@ -70,6 +70,22 @@ class Tally:
         return [*totals.values(), observation['player']['cash'], self.lost, self.lost-lost, earned, earned-before]
 
 
+_HEAD = re.compile(r'\{"record":"sample","frame":(\d+),"player_index":(\d+),.*?"money_earned":(-?\d+),.*?"cash":(-?\d+)')
+_OWN = re.compile(r'\{"id":(\d+),"type":"([^"]+)","owner":')
+_BUILT = re.compile(r'"construction_percent":(-?[\d.eE+-]+)')
+
+
+def parse(line):
+    """What Tally.add reads of a sample's line, without decoding the rest (a game is ~70 MB of JSON, and that was nearly all the time)."""
+    frame, player, earned, cash = map(int, _HEAD.match(line).groups())
+    own = line[line.index('"own_entities":['):line.index('"known_nonowned_entities":')]
+    units, built = _OWN.findall(own), _BUILT.findall(own)
+    if len(units) != len(built):
+        raise ValueError('The snapshot format changed: one construction_percent per own entity expected')
+    return frame, player, earned, dict(player=dict(cash=cash), own_entities=[
+        dict(id=int(i), type=kind, construction_percent=float(done)) for (i, kind), done in zip(units, built)])
+
+
 def tallies_path(game):
     return Path(str(game).removesuffix('.jsonl.gz')+'.tallies.npz')
 
@@ -81,10 +97,10 @@ def write(game):
         for line in stream:
             if not line.startswith('{"record":"sample"'):
                 continue
-            sample = json.loads(line)
-            tally, frames, rows = players.setdefault(sample['player_index'], (Tally(), [], []))
-            frames.append(sample['frame'])
-            rows.append(tally.add(sample['frame'], sample['observation'], sample['money_earned']))
+            frame, player, earned, observation = parse(line)
+            tally, frames, rows = players.setdefault(player, (Tally(), [], []))
+            frames.append(frame)
+            rows.append(tally.add(frame, observation, earned))
     arrays = {}
     for player, (_, frames, rows) in players.items():
         arrays[f'frames{player}'], arrays[f'tallies{player}'] = np.asarray(frames), np.asarray(rows, np.float32)

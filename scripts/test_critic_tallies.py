@@ -11,7 +11,7 @@ import critic_tallies as ct
 
 
 def entity(number, template, built=-1.):
-    return dict(id=number, type=template, construction_percent=built)
+    return dict(id=number, type=template, owner=2, construction_percent=built)
 
 
 def seen(cash, *entities):
@@ -42,7 +42,8 @@ class TalliesTests(unittest.TestCase):
                 stream.write('{"record":"map"}\n')
                 for frame, player in ((0, 2), (0, 3), (120, 2), (120, 3)):
                     stream.write('{"record":"sample",'+json.dumps(dict(frame=frame, player_index=player, money_earned=frame*10,
-                                                                      observation=seen(1000*player, HUMVEE)))[1:]+'\n')
+                                                                      observation={**seen(1000*player, HUMVEE), 'known_nonowned_entities': []}),
+                                                                 separators=(',', ':'))[1:]+'\n')
             ct.write(game)
             rows = ct.read(game)
             self.assertEqual({player: sorted(frames) for player, frames in rows.items()}, {2: [0, 120], 3: [0, 120]})
