@@ -143,7 +143,7 @@ def training_games(start, count=100_000, weights=None, ranked=False):
     return out
 
 
-def matchup_games(rounds, seed=0, self_play=False, opponent=None):
+def matchup_games(rounds, seed=0, self_play=False, opponent=None, weights=None):
     """Every one of our 12 armies against every AI army, `rounds` times (user, 28 Dec 2026: 144 matchups, one deck, no
     random draw): any prefix is balanced, each 12 games in a row holding every army once on each side. Start positions
     alternate between rounds, maps are dealt from shuffled ROOMY_MAPS. The same seed is the same list, and more rounds
@@ -153,21 +153,39 @@ def matchup_games(rounds, seed=0, self_play=False, opponent=None):
     all RANKED_MAPS and with match IDs and seeds of their own.
 
     opponent: a name for the other checkpoint of --opponent, kept in the game ('own' is still ours); self-play's rules,
-    another deal, match IDs and seeds of their own."""
+    another deal, match IDs and seeds of their own.
+
+    weights: {'FactionOurs v FactionTheirs': how often} (matchup_weights.py). The first round stays even; each later one holds
+    144 games, a matchup about its weight times."""
     rng, out, deck = random.Random(f"{'opponent ' if opponent else 'self-play ' if self_play else ''}matchups {seed}"), [], []
     maps, base = (RANKED_MAPS, 70_000_000 if opponent else 50_000_000) if self_play else (ROOMY_MAPS, 0)
     first = {(own, ai): rng.randrange(2) for own in range(12) for ai in range(12)}
+    owed, dealt = dict.fromkeys(first, 0.), dict.fromkeys(first, 0)
     for k in range(rounds):
-        for shift in rng.sample(range(12), 12):
-            for own in rng.sample(range(12), 12):
-                ai, i = (own+shift) % 12, len(out)
-                if not deck:
-                    deck = rng.sample(maps, len(maps))
-                side = (first[own, ai]+k) % 2
-                out.append(dict(name=f'{FACTIONS[own][7:]}-v-{FACTIONS[ai][7:]}-g{k}', map=deck.pop(), side=side,
-                                faction=FACTIONS[ai], own=FACTIONS[own], seed=MATCHUP_SEED+base+100_000*seed+i,
-                                match_id=TRAINING_MATCH_ID+500_000_000+base+100_000*seed+i,
-                                **({'self_play': True} if self_play else {}), **({'opponent': opponent} if opponent else {})))
+        # Drawn as they are dealt, between the maps' draws: an even list must never change under a run.
+        pairs = ((own, (own+shift) % 12) for shift in rng.sample(range(12), 12) for own in rng.sample(range(12), 12))
+        if weights and k:
+            pairs = list(pairs)
+            share = {(a, b): weights[f'{FACTIONS[a]} v {FACTIONS[b]}'] for a, b in pairs}
+            mean = sum(share.values())/144
+            for pair in pairs:
+                owed[pair] += share[pair]/mean
+            round_ = []
+            for _ in range(144):
+                pair = max(pairs, key=owed.get)
+                owed[pair] -= 1
+                round_.append(pair)
+            pairs = rng.sample(round_, 144)
+        for own, ai in pairs:
+            i, turn = len(out), dealt[own, ai]
+            dealt[own, ai] += 1
+            if not deck:
+                deck = rng.sample(maps, len(maps))
+            side = (first[own, ai]+turn) % 2
+            out.append(dict(name=f'{FACTIONS[own][7:]}-v-{FACTIONS[ai][7:]}-g{turn}', map=deck.pop(), side=side,
+                            faction=FACTIONS[ai], own=FACTIONS[own], seed=MATCHUP_SEED+base+100_000*seed+i,
+                            match_id=TRAINING_MATCH_ID+500_000_000+base+100_000*seed+i,
+                            **({'self_play': True} if self_play else {}), **({'opponent': opponent} if opponent else {})))
     return out
 
 
@@ -435,6 +453,8 @@ def main():
                         help='With --matchups: the checkpoint plays both sides (same settings, no script AI), on every ranked map')
     parser.add_argument('--opponent', metavar='CHECKPOINT', help='With --self-play: this older checkpoint plays the other '
                         'side (same settings); RL trains on our side only (rl_generation)')
+    parser.add_argument('--matchup-weights', metavar='JSON', help='With --matchups: after an even first round, how often each '
+                        'matchup is played (matchup_weights.py). Fixed for a run: kept in its meta.json')
     parser.add_argument('--matchups-seed', type=int, default=0, help='Another deal of maps, order and game seeds')
     parser.add_argument('--faction-apm', action='store_true',
                         help="The APM input of the army we play (play_head_to_head.FACTION_APM) instead of --apm")
@@ -527,6 +547,7 @@ def main():
                 **({'mod_ini_sha256': {p.relative_to(mod).as_posix(): cycle.digest(p) for p in mod_files}} if mod else {}),
                 **({'training': args.training, 'export': args.export} if args.training is not None else {}),
                 **({'matchups_seed': args.matchups_seed, 'export': args.export} if args.matchups is not None else {}),
+                **({'matchup_weights': json.loads(Path(args.matchup_weights).read_text(encoding='utf-8'))} if args.matchup_weights else {}),
                 **({'self_play': True} if args.self_play else {}),
                 **({'opponent_sha256': cycle.digest(rival)} if rival else {}),
                 **({'faction_apm': True} if args.faction_apm else {}),
@@ -585,7 +606,7 @@ def main():
     results_path = output/'results.json'
     results = {r['game']['name']: r for r in (cycle.load(results_path) or [])}
     weights = json.loads(Path(args.faction_weights).read_text(encoding='utf-8')) if args.faction_weights else None
-    pool = (matchup_games(args.matchups, args.matchups_seed, args.self_play, rival and meta['opponent_sha256'][:12]) if args.matchups is not None else
+    pool = (matchup_games(args.matchups, args.matchups_seed, args.self_play, rival and meta['opponent_sha256'][:12], meta.get('matchup_weights')) if args.matchups is not None else
             training_games(args.training, weights=weights, ranked=args.ranked_maps) if args.training is not None else games())
     if args.money_scales:  # fixed per collection, so a restarted collector draws the same scales
         scales = json.loads(Path(args.money_scales).read_text(encoding='utf-8'))

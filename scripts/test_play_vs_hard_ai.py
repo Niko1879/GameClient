@@ -6,6 +6,11 @@ from play_vs_hard_ai import FACTIONS, RANKED_MAPS, ROOMY_MAPS, matchup_games, ne
 
 
 class MatchupTests(unittest.TestCase):
+    def test_the_even_deal_never_changes(self):
+        import hashlib, json
+        deal = json.dumps(matchup_games(3, 3, True), sort_keys=True).encode()
+        self.assertEqual(hashlib.sha256(deal).hexdigest()[:16], '7e88b0c042216af7')  # A run goes on from its list after a restart.
+
     def test_short_ram_stops_the_game_that_has_played_least(self):
         self.assertEqual(newest({0: ('a', None, None, None, 50.), 7: ('b', None, None, None, 90.), 3: ('c', None, None, None, 70.)}), 7)
 
