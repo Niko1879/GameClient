@@ -99,10 +99,18 @@ class RowWeights:
 
     "production_weight" w > 0 with "production_reference" (a checkpoint without a memory: the original, never the update before, whose
     drift would add up; 1 Jan 2027, China had stopped building Helixes): every game row also adds w x the exact
-    KL(reference || current) of the order head, every order of production.GROUPS by itself and all others as one lump.
-    So what is made, and how often, stays near the reference's; which order controls the units, and every order's
-    arguments, are free. In this direction an order the reference gives cannot be dropped.
-    "production_groups": only these of the groups; the others join the lump."""
+    KL(reference || current) of the order head, every order of production.GROUPS by itself and all others as one lump, and where the
+    row's order is one of production the exact KL of its argument heads (place, angle, builder, building, queue slot).
+    So what is made, how often and where stays near the reference's; which order controls the units, and with what arguments, is free.
+    In this direction an order the reference gives cannot be dropped. The KL term then holds unit control alone: the order among the
+    control orders and their arguments, and every order's wait. "production_groups": only these of the groups; the others join the lump.
+    "ppo_control_only" true: PPO too learns from those alone (production.py: the games were played by a model whose production is being
+    undone): no term for a production order and its arguments, a control order's ratio taken among the control orders.
+
+    "weighting": "merge": no advantages, no human loss: one model is taught to play as the live mix of two (production.mix_orders),
+    on any games ("games": {}, every row counts). production_weight x the production term above + kl_weight x the exact KL from
+    "kl_reference" of unit control: the order among the control orders, times their share in production_reference, a control order's
+    arguments, and the wait after any order. Both weights 1: the KL from the mix itself. Validation reports both distances."""
 
     KL_HUBER = 4.0
 
@@ -111,7 +119,7 @@ class RowWeights:
         self.human = float(document['human_weight'])
         self.gae_lambda = float(document.get('gae_lambda', 1.0))
         self.weighting = document.get('weighting', 'pg')
-        if self.weighting not in ('pg', 'awr', 'outcome', 'uniform', 'ppo'):
+        if self.weighting not in ('pg', 'awr', 'outcome', 'uniform', 'ppo', 'merge'):
             raise ValueError(f'Unknown weighting {self.weighting}')
         self.awr_beta = float(document.get('awr_beta', 0.25))
         self.awr_max = float(document.get('awr_max', 3.0))
@@ -133,6 +141,12 @@ class RowWeights:
         self.production_groups = tuple(document.get('production_groups', GROUPS))
         if unknown := set(self.production_groups)-set(GROUPS):
             raise ValueError(f'Unknown production groups {sorted(unknown)}')
+        self.merge = self.weighting == 'merge'
+        if self.merge and not (self.production_weight > 0 and self.kl_weight > 0):
+            raise ValueError('merge needs production_weight and kl_weight')
+        self.ppo_control_only = bool(document.get('ppo_control_only', False))
+        if self.ppo_control_only and not (self.weighting == 'ppo' and self.production_weight > 0):
+            raise ValueError('ppo_control_only needs ppo and production_weight')
         if self.weighting == 'ppo' and not self.ppo_old:
             raise ValueError('ppo needs ppo_old')
         self.games = {key: {str(player): (np.asarray(side['frames'], dtype=np.int64),
@@ -165,7 +179,9 @@ class RowWeights:
         return np.asarray(frames, dtype=np.int64), a
 
     def game_rows(self, rows):
-        """1 for a row of an RL game, 0 for a human row: the rows the KL term covers."""
+        """1 for a row of an RL game, 0 for a human row: the rows the KL terms cover. In a merge every row."""
+        if self.merge:
+            return np.ones(len(rows), dtype=np.float32)
         return np.array([row.get('match_key') in self.games for row in rows], dtype=np.float32)
 
     def __call__(self, rows):
@@ -529,48 +545,57 @@ class EventLearner:
         if not self.production_model.memory_free:
             raise ValueError(f'{path} has a memory')
         self.production_groups = self.torch.as_tensor(production_groups(self.reference, groups), device=self.model.device)
-        self.production_names = ('control', *groups)
+        self.production_names = ('control', *groups, 'arguments')
 
     def _encode_frozen(self, reference, staged, selection):
         torch = self.torch
         with torch.autocast('cuda', dtype=self.autocast or torch.float16, enabled=self.autocast is not None):
             return reference.encode_inputs(staged, selection)
 
-    def production_logits(self, staged_parts, selections):
-        """Per microbatch: the production reference's order logits."""
-        reference = self.production_model
-        with self.torch.no_grad():
-            return [reference.action_logits(reference.rows_core(self._encode_frozen(reference, staged, selection)['core_input']))
-                    for staged, selection in zip(staged_parts, selections)]
-
-    def production_loss(self, rows, plan, logits, reference, sums):
-        """Per row: the production KL (torch_training_inputs.production_kl) of a game row's order, 0 elsewhere."""
-        from torch_training_inputs import production_kl
-        order = plan['staged']['order_rows']
-        mask = plan['staged']['decision_mask'] & (self.model.action_kinds != 0)[None]
+    def production_loss(self, rows, plan, output, original, sums):
+        """Per row: a game row's production KL from `original`, the reference's outputs (RowWeights production_weight), 0 elsewhere."""
+        from torch_training_inputs import argument_kl, production_kl
+        inputs, logits = plan['staged'], output['action_logits']
+        order = inputs['order_rows']
+        mask = (inputs['decision_mask'] & (self.model.action_kinds != 0)[None])[order]
         games = self.model.stager.stage({'g': (self.row_weights.game_rows(rows), 'float')})['g']
-        parts = production_kl(reference[order], logits[order], mask[order], self.production_groups, len(self.production_names)-1)*games[order, None]
-        sums.append(self.torch.cat([parts.detach(), games[order, None]], dim=1).sum(dim=0))
-        return logits.new_zeros(len(rows)).index_add(0, order, parts.sum(dim=1).to(logits.dtype))
+        orders = production_kl(original['action_logits'][order], logits[order], mask, self.production_groups, len(self.production_names)-2)*games[order, None]
+        made = games*(self.production_groups[inputs['actions']] > 0)
+        arguments = argument_kl(original['distributions'], output['distributions'], self.torch.zeros_like(games))*made
+        sums.append(self.torch.cat([orders.detach().sum(dim=0), arguments.detach().sum()[None], games[order].sum()[None]]))
+        return arguments.index_add(0, order, orders.sum(dim=1))
 
-    def reference_logp(self, parts, staged_parts, selections, positions, prepared, which='kl', split=None,
-                       heads=False):
-        """Per microbatch: a frozen policy's teacher-forced log-probability of each row's action (every head summed;
-        heads: {head: log-probability}). Its LSTM state is carried per split as the model's is, so a frozen copy of
-        the model's own weights gives the model's own log-probabilities (PPO's ratio starts at 1)."""
+    def control_loss(self, rows, plan, output, reference, original, sums):
+        """Per row of a merge: the KL of unit control from `reference`, the kl_reference's outputs (RowWeights 'merge')."""
+        from torch_training_inputs import argument_kl, control_kl, wait_kl
+        inputs = plan['staged']
+        order = inputs['order_rows']
+        mask = (inputs['decision_mask'] & (self.model.action_kinds != 0)[None])[order]
+        nothing = self.torch.zeros(len(rows), device=self.model.device)
+        orders = nothing.index_add(0, order, control_kl(reference['action_logits'][order], original['action_logits'][order],
+                                                        output['action_logits'][order], mask, self.production_groups))
+        arguments = argument_kl(reference['distributions'], output['distributions'], nothing)*(self.production_groups[inputs['actions']] == 0)
+        waits = wait_kl(reference['distributions'], output['distributions'], nothing)
+        sums.append(self.torch.cat([self.torch.stack([orders, arguments, waits]).detach().sum(dim=1), nothing.new_tensor([float(plan['order_count'])])]))
+        return orders+arguments+waits
+
+    def control_heads(self, output, plan):
+        """The log-probabilities of a policy's outputs by head, of unit control alone (torch_training_inputs.control_heads)."""
+        from torch_training_inputs import control_heads
+        return control_heads(output['by_head'], output['action_logits'], plan['staged'], self.model.action_kinds, self.production_groups)
+
+    def reference_outputs(self, parts, staged_parts, selections, positions, prepared, reference, state_key=None, distributions=False):
+        """Per microbatch: a frozen policy's teacher-forced outputs (teacher_heads), 'by_head' {head: log-probability} among them.
+        Its LSTM state is carried under state_key (name, split) as the model's is, so a frozen copy of the model's own
+        weights gives the model's own log-probabilities (PPO's ratio starts at 1)."""
         torch = self.torch
-        reference = self.kl_model if which == 'kl' else self.old_model
-        if which == 'kl':
-            self.reference_waits = []  # Per microbatch: the mean waits the reference expects (rate_weight).
         from torch_training_inputs import teacher_heads
 
         def score(core, out, part, position):
             output = teacher_heads(reference, core, {'keys': out['keys'], 'summary': out['summary'], 'map': out['map'],
-                                                      **position}, part['plan'], loss_only=True)
-            by_head = output['by_head']
-            if which == 'kl':
-                self.reference_waits.append(output.get('expected_waits'))
-            return ({name: value.float() for name, value in by_head.items()} if heads else sum(by_head.values()).float())
+                                                      **position}, part['plan'], loss_only=True, distributions=distributions)
+            output['by_head'] = {name: value.float() for name, value in output['by_head'].items()}
+            return output
         with torch.no_grad():
             if reference.memory_free:
                 result = []
@@ -586,12 +611,12 @@ class EventLearner:
             inputs = torch.cat([out['core_input'] for out in encoded]).to(reference.dtype)
             grid = inputs.new_zeros((prepared['lanes'], prepared['steps'], inputs.shape[-1])).index_put(
                 (lane_index, step_index), inputs)
-            state = self.frozen_states.get((which, split)) if split is not None else None
+            state = self.frozen_states.get(state_key) if state_key is not None else None
             if state is None or state[0][0].shape[0] != prepared['lanes']:
                 state = reference.initial_state(prepared['lanes'])
             core, state = reference.core(grid, reference.indices(prepared['resets']).bool(), state)
-            if split is not None:
-                self.frozen_states[(which, split)] = state
+            if state_key is not None:
+                self.frozen_states[state_key] = state
             return [score(core[lane, step], out, part, position)
                     for part, (lane, step), out, position in zip(parts, places, encoded, positions)]
 
@@ -687,16 +712,17 @@ class EventLearner:
                 core_values = core.detach()
             if split is not None and not memory_free:
                 self.states[split] = [(h.detach(), c.detach()) for h, c in state]
-            kl = train and parts and self.kl_model is not None and self.row_weights is not None
-            reference_logp = self.reference_logp(parts, staged_parts, selections, positions, prepared,
-                                                 split=split, heads=True) if kl else None
+            merge = bool(parts) and self.row_weights is not None and self.row_weights.merge  # In validation too.
+            kl = train and parts and self.kl_model is not None and self.row_weights is not None and not merge
+            frozen = lambda which, reference, **options: self.reference_outputs(
+                parts, staged_parts, selections, positions, prepared, reference, None if split is None else (which, split), **options)
+            references = frozen('kl', self.kl_model, distributions=merge) if kl or merge else None
             ppo = train and parts and self.old_model is not None and self.row_weights is not None
             # An update from its own anchor: one frozen policy, one pass.
-            old_logp = None if not ppo else reference_logp if kl and self.old_model is self.kl_model else \
-                self.reference_logp(parts, staged_parts, selections, positions, prepared, which='old', split=split, heads=True)
-            production = train and parts and self.production_model is not None and self.row_weights is not None
-            production_logits = self.production_logits(staged_parts, selections) if production else None
-            kl_sums, ppo_sums, kl_rows_by_part, rate_sums, production_sums = [], [], [], [], []
+            olds = None if not ppo else references if kl and self.old_model is self.kl_model else frozen('old', self.old_model)
+            production = merge or train and parts and self.production_model is not None and self.row_weights is not None
+            originals = frozen('production', self.production_model, distributions=True) if production else None
+            kl_sums, ppo_sums, kl_rows_by_part, rate_sums, production_sums, control_sums = [], [], [], [], [], []
             for index, (part, position) in enumerate(zip(parts, positions)):
                 rows, plan = part['rows'], part['plan']
                 if memory_free:
@@ -713,13 +739,18 @@ class EventLearner:
                 factors = model.stager.stage(loss_factors(model.config, rows, counts, names))
                 if train:
                     output = teacher_heads(model, rows_core, {'keys': keys, 'summary': summary, 'map': spatial, **position}, plan,
-                                           loss_only=True)
+                                           loss_only=True, distributions=production)
                     losses = head_losses(model, rows, output['by_head'], None, factors)
                     decision = output['predictions'][0][2]
                     by_head = {name: output['by_head'][name] for name in names}
                     weighted = losses
-                    if ppo:
-                        weighted = self.ppo_loss(rows, losses, output['by_head'], old_logp[index], factors, ppo_sums)
+                    if merge:
+                        weighted = self.row_weights.kl_weight*self.control_loss(rows, plan, output, references[index], originals[index], control_sums)
+                    elif ppo:
+                        policies = output, olds[index]
+                        mine, old = ((self.control_heads(policy, plan) for policy in policies) if self.row_weights.ppo_control_only
+                                     else (policy['by_head'] for policy in policies))
+                        weighted = self.ppo_loss(rows, losses, mine, old, factors, ppo_sums)
                     elif self.row_weights is not None:
                         row_weights = self.row_weights(rows)
                         totals['weighted_rows'] += int((row_weights != self.row_weights.human).sum())
@@ -727,8 +758,11 @@ class EventLearner:
                         weighted = losses*model.stager.stage({'w': (row_weights, 'float')})['w']
                     if kl:
                         games = model.stager.stage({'g': (self.row_weights.game_rows(rows), 'float')})['g']
-                        logp = sum(output['by_head'].values()).float()
-                        reference = reference_logp[index]
+                        # What is made is held by the production term alone, not to the update before.
+                        policies = output, references[index]
+                        mine, reference = ((self.control_heads(policy, plan) for policy in policies) if production
+                                           else (policy['by_head'] for policy in policies))
+                        logp = sum(mine.values()).float()
                         r = sum(reference.values())-logp
                         penalty = torch.nn.functional.huber_loss(r, torch.zeros_like(r), reduction='none',
                                                                  delta=RowWeights.KL_HUBER)*games
@@ -736,16 +770,16 @@ class EventLearner:
                         kl_sums.append(torch.stack([penalty.detach().sum(), games.sum()]))
                         # Diagnostic only (16 Dec): where the anchor's distance sits, by head, command kind and
                         # minute. Per row: the penalty, then each head's log ratio (reference - current).
-                        heads = [name for name in output['by_head'] if name in reference]
+                        heads = [name for name in mine if name in reference]
                         kl_rows_by_part.append((rows, heads, torch.stack(
-                            [penalty.detach(), games]+[(reference[name]-output['by_head'][name].detach().float())*games
+                            [penalty.detach(), games]+[(reference[name]-mine[name].detach().float())*games
                                                        for name in heads])))
                     if production:
                         weighted = weighted+self.row_weights.production_weight*self.production_loss(
-                            rows, plan, output['action_logits'], production_logits[index], production_sums)
+                            rows, plan, output, originals[index], production_sums)
                     objective = weighted.sum()
                     if kl and output.get('expected_waits') is not None:
-                        waits, usual = output['expected_waits'], self.reference_waits[index]
+                        waits, usual = output['expected_waits'], references[index]['expected_waits']
                         drift = (waits.mean()/usual.mean()).log()
                         objective = objective+self.row_weights.rate_weight*len(waits)*drift**2
                         rate_sums.append(torch.stack([waits.detach().sum(), usual.sum()]))
@@ -754,8 +788,11 @@ class EventLearner:
                         pieces.append(rows_core.grad)
                 else:
                     output = teacher_heads(model, rows_core, {'keys': keys, 'summary': summary, 'map': spatial, **position}, plan,
-                                           loss_only=True, position_metrics=True)
+                                           loss_only=True, position_metrics=True, distributions=merge)
                     by_head = output['by_head']
+                    if merge:  # The held-out distances from the mix.
+                        self.production_loss(rows, plan, output, originals[index], production_sums)
+                        self.control_loss(rows, plan, output, references[index], originals[index], control_sums)
                     losses = head_losses(model, rows, by_head, None, factors)
                     decision = output['predictions'][0][2]
                     if 'position_errors' in output:
@@ -813,12 +850,15 @@ class EventLearner:
             totals['kl_rows'] += int(kl_rows)
         if train and kl_rows_by_part:
             self._kl_breakdown(totals, kl_rows_by_part)
-        if train and production_sums:  # One transfer: the production KL (unweighted) summed over the game rows, by group, and their count.
-            *by_group, rows_ = torch.stack(production_sums).sum(dim=0).cpu().tolist()
-            totals['production_rows'] += int(rows_)
-            totals['production_kl'] += sum(by_group)
-            for name, value in zip(self.production_names, by_group):
-                totals['production_kl:'+name] += value
+        # One transfer each: the production KL (unweighted) summed over the game rows, by part, and their count; a merge's KL of control.
+        for term, names, sums in (('production', getattr(self, 'production_names', ()), production_sums),
+                                  ('control', ('orders', 'arguments', 'waits'), control_sums)):
+            if sums:
+                *by_part, rows_ = torch.stack(sums).sum(dim=0).cpu().tolist()
+                totals[term+'_rows'] += int(rows_)
+                totals[term+'_kl'] += sum(by_part)
+                for name, value in zip(names, by_part):
+                    totals[term+'_kl:'+name] += value
         if train and rate_sums:  # Mean expected wait, here and the reference's: their ratio is the order rate's drift.
             totals['expected_wait'], totals['reference_wait'] = torch.stack(rate_sums).sum(dim=0).cpu().tolist()
         if train and ppo_sums:  # One transfer: game rows, rows any head clipped, decision |log ratio|, objective.
@@ -1097,7 +1137,14 @@ def summarize(counts):
             **({'wait_share': counts['defers']/max(1, counts['decisions']),
                 'expected_wait_share': counts['expected_defers']/max(1, counts['decisions'])}
                if 'expected_defers' in counts else {}),
+            **({'distances': distances(counts)} if 'production_rows' in counts else {}),
             'command_accuracy': counts['commands_correct']/max(1, counts['commands'])}
+
+
+def distances(counts):
+    """RowWeights' production KL and a merge's KL of control, unweighted: a game row's mean, and its parts."""
+    return {name: value/max(1, counts[name.split('_')[0]+'_rows']) for name, value in counts.items()
+            if name.startswith(('production_kl', 'control_kl'))}
 
 
 class Progress:
@@ -1113,7 +1160,7 @@ class Progress:
 
     def add(self, update, step, rate):
         self.totals.update({name: update.get(name, 0) for name in ('loss_sum', 'decisions', 'updates', 'skipped_updates')})
-        self.totals.update({name: value for name, value in update.items() if name.startswith('production_')})
+        self.totals.update({name: value for name, value in update.items() if name.startswith(('production_', 'control_'))})
         if 'gradient_norm' in update:
             self.norms.append(update['gradient_norm'])
         seconds = self.clock()-self.began
@@ -1123,8 +1170,7 @@ class Progress:
                 'gradient_norm': sum(self.norms)/len(self.norms) if self.norms else None,
                 'gradient_norm_max': max(self.norms, default=None), 'skipped_updates': self.totals['skipped_updates'],
                 'decisions_per_second': self.totals['decisions']/seconds, 'updates': self.totals['updates'],
-                # RowWeights' production KL, unweighted: a game row's mean, and its parts.
-                **{name: value/max(1, self.totals['production_rows']) for name, value in self.totals.items() if name.startswith('production_kl')}}
+                **distances(self.totals)}
         line = json.dumps({k: float(f'{v:.5g}') if isinstance(v, float) else v for k, v in line.items()})
         print(line, flush=True)
         with open(self.path, 'a') as stream:

@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
-"""How hard the production term (train_events.RowWeights: production_weight) pulls beside the PPO term, on real rows of an RL update: gradient sizes
-at weight 1, its size by group for each model given, and the time it adds. Changes no model. On a rented machine, beside train.sh:
-    .venv/bin/python -B code/production_gradients.py data/dataset.json data/weights.json CURRENT.npz ORIGINAL.npz --models u1.npz u2.npz"""
+"""How hard the production term (train_events.RowWeights: production_weight) pulls beside the PPO term, on real rows of an RL update that starts
+from CURRENT: gradient sizes at weight 1, the distance from what the original makes, and the time it adds. Changes no model. The weight to
+choose: where weight x the term's gradient stays well below PPO's (Adam divides both by their common size). Beside train.sh, after a merge:
+    .venv/bin/python -B code/production_gradients.py data/dataset.json data/weights.json CURRENT.npz"""
 import argparse, collections, json, random, time
 
 import numpy as np
-import torch
 
 from event_dataset import EventDataset, descriptor_of
 from generals_policy import NeuralPolicy
-from production import GROUPS, comparable
-from torch_training_inputs import production_kl
-from train_events import EventLearner, RowWeights
+from train_events import EventLearner, RowWeights, distances
 from training_preparation import prepare_update
 
 
@@ -20,8 +18,6 @@ def main():
     parser.add_argument('dataset')
     parser.add_argument('weights')
     parser.add_argument('current')
-    parser.add_argument('original')
-    parser.add_argument('--models', nargs='*', default=[], help='Further models to measure from the original')
     parser.add_argument('--games', type=int, default=150)
     parser.add_argument('--batches', type=int, default=8)
     parser.add_argument('--rows', type=int, default=4096, help='Of a batch')
@@ -33,8 +29,8 @@ def main():
     learner = EventLearner(NeuralPolicy.load(args.current, optimizer=False)[0], device=args.device, precision='bf16' if args.device == 'cuda' else 'fp32')
     learner.set_lr(0.)
     learner.row_weights = weights
-    learner.old_model = learner.frozen(args.current)  # Ratio 1, as at an update's start.
-    learner.set_production_reference(args.original)
+    learner.old_model = learner.frozen(weights.ppo_old)
+    learner.set_production_reference(weights.production_reference, weights.production_groups)
     original = learner.production_model
     with open(args.dataset) as file:
         data = EventDataset.of_document(args.dataset, {**json.load(file), 'config': learner.reference.config})
@@ -70,27 +66,18 @@ def main():
             RowWeights.__call__ = call
         return {name: value.cpu() for name, value in total.items()}, sums
 
-    runs = {name: [gradient(batch, *settings)[0] for batch in pieces] for name, settings in (('PPO', (True, 0.)), ('production', (False, 1.)))}
+    runs, sums = {}, collections.Counter()
+    for name, settings in (('PPO', (True, 0.)), ('production', (False, 1.))):
+        found = [gradient(batch, *settings) for batch in pieces]
+        runs[name] = [gradients for gradients, _ in found]
+        sums.update(sum((counts for _, counts in found), collections.Counter()))
+    print('KL a row from the original', {name: round(value, 5) for name, value in distances(sums).items()}, flush=True)
     for part, pick in (('all', lambda name: True), ('order head', lambda name: name.startswith('action_'))):
         dot = lambda a, b: sum(float(a[name] @ b[name]) for name in a if name in b and pick(name))
         size = {name: float(np.mean([dot(g, g) for g in found])**.5) for name, found in runs.items()}
         steady = {name: float(max(np.mean([dot(a, b) for i, a in enumerate(found) for j, b in enumerate(found) if i != j]), 0)**.5)
                   for name, found in runs.items()}  # What the batches share: the rest is noise.
         print(part, 'of a batch', size, 'shared by all batches', steady, flush=True)
-    for path in (args.current, *args.models):
-        model, sums, rest = learner.frozen(path, comparable), collections.Counter(), 0
-        with torch.no_grad():
-            for piece in (piece for batch in pieces for piece in batch):
-                for part in piece['microbatches']:
-                    staged, plan = learner.model.stager.stage(part['values']), learner.model.stager.stage(part['plan']['values'])
-                    selection = tuple(plan[name] for name in ('command_rows', 'selected_indices', 'selected_lengths'))
-                    index = plan['order_rows']
-                    mask = (plan['decision_mask'] & (learner.model.action_kinds != 0)[None])[index]
-                    q, p = (one.action_logits(one.rows_core(learner._encode_frozen(one, staged, selection)['core_input']))[index]
-                            for one in (original, model))
-                    sums.update(dict(zip(('control', *GROUPS), production_kl(q, p, mask, learner.production_groups, len(GROUPS)).sum(dim=0).tolist())))
-                    rest += len(index)
-        print(path, 'KL a row from the original', round(sum(sums.values())/rest, 5), {name: round(value/rest, 5) for name, value in sums.items()}, flush=True)
     seconds = {}
     for weight in (0., 1.)*3:
         start = time.perf_counter()

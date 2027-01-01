@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from generals_policy import LOGIT_CAP, SELECTED_UNIT_DIVISOR
+from generals_policy import LOGIT_CAP, SAMPLING_TEMPERATURE, SELECTED_UNIT_DIVISOR
 
 
 class TensorStager:
@@ -181,17 +181,78 @@ def cap_logits(logits, mask):
     return torch.tanh((logits-logits.gather(1, best))/LOGIT_CAP)*LOGIT_CAP
 
 
-def categorical(logits, mask, choices, *, details=True, predict=True, capped=True):
+def categorical(logits, mask, choices, *, details=True, predict=True, capped=True, keep=None):
     """The complete CPU plan checked these masks/choices before device staging.
 
-    capped=False for the position terms, whose joint map _location already capped."""
+    capped=False for the position terms, whose joint map _location already capped. keep: a list that gets every option's
+    log-probability (rows, options)."""
     if capped:
         logits = cap_logits(logits, mask)
     probabilities = logits.masked_fill(~mask, -torch.inf).log_softmax(dim=1)
+    if keep is not None:
+        keep.append(probabilities)
     entropy = (-(probabilities.exp()*torch.where(mask, probabilities, torch.zeros_like(probabilities))).sum(dim=1)
                if details else None)
     return (probabilities.gather(1, choices[:, None]).squeeze(1), entropy,
             probabilities.argmax(dim=1) if predict else None)
+
+
+def order_odds(logits, mask):
+    """Log-odds of the legal orders as live play draws them (SAMPLING_TEMPERATURE), -inf for the others. At another temperature
+    the share of one lump of orders would not carry over to play."""
+    return (cap_logits(logits.float(), mask)/SAMPLING_TEMPERATURE).masked_fill(~mask, -torch.inf).log_softmax(dim=1)
+
+
+def distribution_kl(log_q, log_p):
+    """(rows,): KL(q || p) from log-probabilities, -inf for the options neither has."""
+    legal = log_q > -torch.inf
+    log_q, log_p = log_q.masked_fill(~legal, 0), log_p.masked_fill(~legal, 0)
+    return (log_q.exp()*legal*(log_q-log_p)).sum(dim=1)
+
+
+def control_kl(reference, original, logits, mask, groups):
+    """(rows,): the exact KL(reference || current) among the orders that control units (production.production_groups 0), times the share
+    `original` gives them all. With production_kl(original, ...) it adds up to the KL of the order head from the live mix
+    (production.mix_orders): what is made from `original`, the rest as `reference` shares it out."""
+    control = mask & (groups == 0)
+    some = control.any(dim=1)
+    within = control | ~some[:, None]  # A row without any: 0 below.
+    share = (order_odds(original, mask).exp()*control).sum(dim=1)
+    log_q, log_p = (order_odds(x, mask).masked_fill(~within, -torch.inf).log_softmax(dim=1) for x in (reference, logits))
+    return distribution_kl(log_q, log_p)*share*some
+
+
+def control_heads(by_head, logits, inputs, action_kinds, groups):
+    """teacher_heads' by_head of unit control alone: an order's log-probability among the orders that control units, and its
+    arguments'; 0 for a production order and its arguments. The waits stay: the wait after any order is unit control."""
+    order = inputs['order_rows']
+    mask = (inputs['decision_mask'] & (action_kinds != 0)[None])[order]
+    chosen = inputs['actions'][order]
+    controls = groups[chosen] == 0
+    odds = cap_logits(logits[order], mask).masked_fill(~mask, -torch.inf).log_softmax(dim=1)
+    lump = odds.masked_fill((groups > 0)[None] & controls[:, None], -torch.inf).logsumexp(dim=1)
+    within = torch.where(controls, odds.gather(1, chosen[:, None])[:, 0]-lump, 0)
+    rows = (groups[inputs['actions']] == 0)
+    return {name: torch.zeros_like(value).index_add(0, order, within.to(value.dtype)) if name == 'decision'
+            else value if name in ('pace', 'delay') else value*rows for name, value in by_head.items()}
+
+
+def argument_kl(reference, current, total):
+    """total (rows,) plus the exact KL(reference || current) of every argument head, each at the played order's earlier arguments;
+    the two are teacher_heads' 'distributions'."""
+    for name, (rows, log_p) in current.items():
+        if name not in ('delay', 'pace'):
+            total = total.index_add(0, rows, distribution_kl(reference[name][1].float(), log_p.float()))
+    return total
+
+
+def wait_kl(reference, current, total):
+    """total (rows,) plus the exact KL(reference || current) of the wait drawn after the order, and of the pace head's exponential."""
+    for name in ('delay', 'pace'):
+        if name in current:
+            (rows, mine), theirs = current[name], reference[name][1]
+            total = total.index_add(0, rows, distribution_kl(theirs, mine) if name == 'delay' else theirs-mine+(mine-theirs).exp()-1)
+    return total
 
 
 def production_kl(reference, logits, mask, groups, count):
@@ -199,7 +260,7 @@ def production_kl(reference, logits, mask, groups, count):
     above 0) by itself and all others as one lump, which alone is free inside. Its parts by group, the lump's first: each order adds
     q log(q/p) - q + p, never below zero; over a row the last two cancel. A row needs a legal order."""
     made = mask & (groups > 0)
-    log_q, log_p = (cap_logits(x.float(), mask).masked_fill(~mask, -torch.inf).log_softmax(dim=1) for x in (reference, logits))
+    log_q, log_p = order_odds(reference, mask), order_odds(logits, mask)
     q, p = log_q.exp(), log_p.exp()
     lump_q, lump_p = ((x*~made).sum(dim=1) for x in (q, p))
     lump = lump_q*(lump_q.clamp(min=1e-30).log()-lump_p.clamp(min=1e-30).log())-lump_q+lump_p
@@ -274,13 +335,15 @@ def direction_errors(logits, cell_mask, cell_choices, offset_choices, centres, c
     return torch.cat(out)
 
 
-def teacher_heads(model, core, bundle, plan, *, loss_only=False, position_metrics=False):
+def teacher_heads(model, core, bundle, plan, *, loss_only=False, position_metrics=False, distributions=False):
     """Every head's teacher-forced log-probabilities for one microbatch.
 
     core: (rows, W) core outputs; bundle: the encoder's keys, [Mean, Max] summary and 1x1 map
     for the same rows. The heads are independent given the selected action (SCC), so each
     reads the teacher's action, units and arguments. position_metrics adds
-    outputs['position_errors'] (position_errors) and outputs['wait_probability'] (p(wait) per row).
+    outputs['position_errors'] (position_errors) and outputs['wait_probability'] (p(wait) per row). distributions adds
+    outputs['distributions']: {head: (its rows, every option's log-probability)} of the arguments and, over the orders, of the
+    wait ('pace': the log-rate); not of the orders themselves ('action_logits').
     """
     inputs = plan['staged'] if 'staged' in plan else model.stager.stage(plan['values'])
     p, config = model.weights, model.config
@@ -289,9 +352,13 @@ def teacher_heads(model, core, bundle, plan, *, loss_only=False, position_metric
 
     def draw(name, logits):
         mask, choices = inputs[name+'_mask'], inputs[name+'_choices']
-        return categorical(logits, mask, choices, details=not loss_only,
-                           predict=not loss_only or name == 'decision',
-                           capped=name not in ('cell', 'offset'))
+        every = [] if distributions and name != 'decision' else None
+        values = categorical(logits, mask, choices, details=not loss_only,
+                             predict=not loss_only or name == 'decision',
+                             capped=name not in ('cell', 'offset'), keep=every)
+        if every:
+            outputs['distributions'][name] = inputs[name+'_global'], every[0]
+        return values
 
     actions = inputs['actions']
     logits = model.action_logits(core)
@@ -304,6 +371,12 @@ def teacher_heads(model, core, bundle, plan, *, loss_only=False, position_metric
     from training_preparation import head_counts
     outputs = {'by_head': {'decision': timing}, 'head_counts': head_counts(plan),
                'predictions': [('decision', np.arange(batch), model.action_kinds[decision])], 'action_logits': logits}
+    if distributions:
+        order, outputs['distributions'] = inputs['order_rows'], {}
+        if paced:
+            outputs['distributions']['pace'] = order, model.pace(core[order]).float()
+            if config.get('delay_bins'):
+                outputs['distributions']['delay'] = order, model.delay_logits(core[order], actions[order]).float().log_softmax(dim=1)
     if paced and len(plan['values']['pace_rows'][0]):
         outputs['by_head']['pace'] = pace_loglikelihood(model, core, inputs, batch)
         if config.get('delay_bins'):

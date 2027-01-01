@@ -5,8 +5,8 @@ Production is GROUPS: what is trained, built, upgraded and bought with a general
 Unit control is the rest: moving, attacking, guarding, stopping, loading and evacuating, gathering, repairing, capturing, and every ability,
 general's powers, superweapons and battle plans included: buying them is production, using them is not.
 
-Here: which orders those are, and a live mix of two models (inference_server.remote_policy's `production`). In training:
-train_events.RowWeights' production_weight."""
+Here: which orders those are, and a live mix of two models (inference_server.remote_policy's `production`). In training, train_events.RowWeights:
+"merge" teaches one model to play as that mix; production_weight and ppo_control_only then keep RL to unit control."""
 from __future__ import annotations
 
 import numpy as np

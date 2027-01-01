@@ -116,6 +116,28 @@ class DistributedTrainingTests(unittest.TestCase):
             if name.startswith('production_kl'):
                 self.assertAlmostEqual(sizes[0][name], sizes[1][name], places=3)
 
+    def test_ranks_match_one_process_in_a_merge_of_two_models(self):
+        path, games = self.root/'merge.json', self.root/'six'/'merge.json'
+        document = json.loads((self.root/'six'/'dataset.json').read_text())
+        document['config'].update(network='deep')
+        games.write_text(json.dumps(document))
+        data = EventDataset(games)
+        for name, seed in (('made', 1), ('controls', 2)):
+            policy = NeuralPolicy(data.config, seed)
+            policy.snapshot_rate = data.snapshot_rate
+            policy.save(self.root/f'{name}.npz', None)
+        made, controls = (str(self.root/f'{name}.npz') for name in ('made', 'controls'))
+        path.write_text(json.dumps(dict(human_weight=0., weighting='merge', production_weight=4., production_reference=made, kl_weight=1.,
+                                        kl_reference=controls, games={})))
+        options = dict(data=data, init=controls, advantages=str(path), epochs=1)
+        one, two = self.single('merge-one', **options), self.ranks('merge-two', 2, **options)
+        self.assert_close_runs(one, two)
+        for split in ('train', 'validation'):
+            sizes = [report[0]['history'][0][split]['distances'] for report in (one, two)]
+            self.assertGreater(sizes[0]['production_kl'], 0)
+            for name, value in sizes[0].items():
+                self.assertAlmostEqual(value, sizes[1][name], places=4)
+
     def test_ranked_resume_matches_an_uninterrupted_ranked_run(self):
         full = self.ranks('full', 2)
         partial = self.ranks('resumed', 2, max_updates=2)
