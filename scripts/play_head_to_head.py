@@ -80,15 +80,17 @@ def games(seeds, maps=DEFAULT_MAPS):
     return out
 
 
-def random_army_games(matchups, armies, maps, seed=0, base=None):
+def random_army_games(matchups, armies, maps, seed=0, base=None, against=None):
     """Random armies with a reverse game (user, 26 Dec): A's X against B's Y, then B's X against A's Y, the armies
     keeping their player slots, map and game seed, so neither model gains from an army, matchup or slot.
     Every 12 matchups deal each army twice; maps are drawn the same way. More matchups only add to the list.
 
     base ('USA', 'China', 'GLA'): A always plays that faction's armies and B the others', each matchup once from each
-    player slot. Two runs with the same seed play the same games, to compare two settings of A."""
+    player slot. Two runs with the same seed play the same games, to compare two settings of A.
+    against: with base, B plays only this faction's armies, and every pair of armies comes up equally often."""
     from generals_identity import base_players
     own = armies if base is None else base_players(base)
+    pairs = against and [(x, y) for x in own for y in base_players(against)]
     rng, out, decks = random.Random(seed), [], {}
 
     def draw(kind, values):
@@ -97,8 +99,11 @@ def random_army_games(matchups, armies, maps, seed=0, base=None):
         return decks[kind].pop()
 
     for k in range(matchups):
-        x = draw('x', own)
-        y = draw('y', [f for f in armies if base is None or f not in own])
+        if pairs:
+            x, y = draw('pair', pairs)
+        else:
+            x = draw('x', own)
+            y = draw('y', [f for f in armies if base is None or f not in own])
         name = draw('map', maps)
         for side in (0, 1):
             out.append(dict(name=f'r{k:03}-a{side}', map=name, side=side, seed=950000+1000*seed+k, matchup=k,
@@ -172,8 +177,15 @@ def start_inference_servers(args, output, frozen):
         # a's file). A server is one CPU thread for each look's heads and unpickling (6 Dec: ~170 looks/s at batch 7,
         # idle 0.3%), so --servers N runs N of them and deals games out by worker slot.
         frozen['b'] = frozen['a']
-        return {'pool': [start_inference_server(args, output, [frozen['a']], f'a{i}') for i in range(args.servers)]}
-    return {key: start_inference_server(args, output, [frozen[key]], key) for key in ('a', 'b')}
+        servers = {'pool': [start_inference_server(args, output, [frozen['a']], f'a{i}') for i in range(args.servers)]}
+    else:
+        servers = {key: start_inference_server(args, output, [frozen[key]], key) for key in ('a', 'b')}
+    if 'production' in frozen:  # A mix (--a-production) whose other half plays B asks B's server.
+        shared = 'b' in servers and not args.b_code and cycle.digest(frozen['production']) == cycle.digest(frozen['b'])
+        if shared:
+            frozen['production'] = frozen['b']
+        servers['production'] = servers['b'] if shared else start_inference_server(args, output, [frozen['production']], 'production')
+    return servers
 
 
 def start_inference_server(args, output, checkpoints, index):
@@ -209,6 +221,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--a', required=True)
     parser.add_argument('--b', required=True)
+    parser.add_argument('--a-production', metavar='CHECKPOINT', help='A is a mix: this model decides all but unit control, which is --a\'s '
+                        '(production.py); with --inference-device or --inference-address')
+    from production import GROUPS
+    parser.add_argument('--a-production-groups', nargs='+', choices=tuple(GROUPS), help='Only these from --a-production (default: all)')
     parser.add_argument('--b-code', metavar='DIR', help="B plays on this older checkout's scripts folder (foreign_player.py)")
     parser.add_argument('--output', required=True)
     parser.add_argument('--seeds', type=int, default=5, help='Seeds per map; each seed is played from both sides')
@@ -224,6 +240,8 @@ def main():
     parser.add_argument('--random-armies-seed', type=int, default=0, help='Another draw of armies and maps')
     parser.add_argument('--a-base-faction', choices=('China', 'USA', 'GLA'), help="With --random-armies: A plays only this "
                         "faction's armies and B only the others', without the swap")
+    parser.add_argument('--b-base-faction', choices=('China', 'USA', 'GLA'), help="With --a-base-faction: B plays only this one's armies, "
+                        'every pair of armies equally often (exactly so at a multiple of 16)')
     parser.add_argument('--minutes', type=float, default=20)
     parser.add_argument('--stagger', type=float, default=20,
                         help='Seconds between game starts: loading two checkpoints peaks well above a running game, '
@@ -265,6 +283,8 @@ def main():
     parser.add_argument('--no-replays', dest='record_replays', action='store_false',
                         help='Skip the viewable games/<name>/episode.rep (~30 KB) each game keeps by default '
                              '(evaluate_events --record-replay); a replay can be watched or re-exported later')
+    parser.add_argument('--critic-snapshots', action='store_true', help="Keep every player's view each 2 s, as the RL games do "
+                        '(critic/<name>.jsonl.gz, ~4 MB a game): what was made, where it was and how long it lived')
     parser.add_argument('--inference-device', choices=('cpu', 'cuda'),
                         help='One batched inference server (inference_server.py) for every game, on this device (cuda = '
                              'the ROCm GPU): games load no weights or torch, so more fit; --device is then unused')
@@ -281,31 +301,43 @@ def main():
         raise SystemExit('--random-armies needs a positive count and no --a-faction or --b-faction')
     if args.a_base_faction and not args.random_armies:
         raise SystemExit('--a-base-faction needs --random-armies')
+    if args.b_base_faction and not args.a_base_faction:
+        raise SystemExit('--b-base-faction needs --a-base-faction')
+    if args.critic_snapshots and not (args.record_replays and args.observation_format == 'binary'):
+        raise SystemExit('--critic-snapshots needs replays and --observation-format binary')
     if not args.maps:
         args.maps = list(MAPS if args.random_armies else DEFAULT_MAPS)
+    if args.a_production and not (args.inference_device or args.inference_address):
+        raise SystemExit('--a-production needs --inference-device or --inference-address')
+    if args.a_production_groups and not args.a_production:
+        raise SystemExit('--a-production-groups needs --a-production')
     disable_power_throttling()
-    for key in ('a', 'b'):
-        marked = (Path(getattr(args, key)).parent/'RATING_INPUT').exists()
-        if marked != getattr(args, key+'_rating_input'):
-            raise SystemExit(f'--{key}: RATING_INPUT marker {"present" if marked else "absent"}; '
-                             f'pass --{key}-rating-input exactly when the model was trained with the rating input')
+    models = {'a': args.a, 'b': args.b, **({'production': args.a_production} if args.a_production else {})}
+    for key, model in models.items():
+        side = 'b' if key == 'b' else 'a'
+        marked = (Path(model).parent/'RATING_INPUT').exists()
+        if marked != getattr(args, side+'_rating_input'):
+            raise SystemExit(f'{model}: RATING_INPUT marker {"present" if marked else "absent"}; '
+                             f'pass --{side}-rating-input exactly when the model was trained with the rating input')
     engine_path = rl_engine.ENGINE
     output = Path(args.output).resolve()
     (output/'logs').mkdir(parents=True, exist_ok=True)
     frozen = {}
-    for key in ('a', 'b'):
+    for key, model in models.items():
         frozen[key] = output/f'{key}.npz'
         if not frozen[key].exists():
-            shutil.copy2(getattr(args, key), frozen[key])
+            shutil.copy2(model, frozen[key])
     meta = dict(a=str(Path(args.a).resolve()), b=str(Path(args.b).resolve()),
                 a_sha256=cycle.digest(frozen['a']), b_sha256=cycle.digest(frozen['b']),
                 **({'b_code': str(Path(args.b_code).resolve())} if args.b_code else {}),
+                **({'a_production': dict(sha256=cycle.digest(frozen['production']), groups=args.a_production_groups)} if args.a_production else {}),
                 engine=str(engine_path), engine_sha256=cycle.digest(engine_path), minutes=args.minutes,
                 **({'maps': list(args.maps)} if tuple(args.maps) != DEFAULT_MAPS else {}),
                 **({'factions': dict(a=args.a_faction, b=args.b_faction)}
                    if (args.a_faction, args.b_faction) != ('FactionChina', 'FactionChina') else {}),
                 **({'random_armies_seed': args.random_armies_seed} if args.random_armies else {}),
                 **({'a_base_faction': args.a_base_faction} if args.a_base_faction else {}),
+                **({'b_base_faction': args.b_base_faction} if args.b_base_faction else {}),
                 ratings=dict(a=args.a_rating, b=args.b_rating, view=args.rating_view,
                              **({'a_input': True} if args.a_rating_input else {}),
                              **({'b_input': True} if args.b_rating_input else {})),
@@ -325,7 +357,7 @@ def main():
                 **({'pace_bias': dict(a=args.a_pace_bias, b=args.b_pace_bias)}
                    if args.a_pace_bias or args.b_pace_bias else {}))
     previous = cycle.load(output/'meta.json')
-    if previous and (any(previous.get(k) != meta.get(k) for k in ('a_sha256', 'b_sha256', 'b_code', 'engine_sha256', 'minutes', 'maps', 'random_armies_seed', 'a_base_faction', 'apm', 'faction_apm', 'a_lag_ms', 'look_ms', 'looks', 'delay_cap_ms', 'delay_steadiness', 'constant_pace', 'pace_bias', 'a_choices'))
+    if previous and (any(previous.get(k) != meta.get(k) for k in ('a_sha256', 'b_sha256', 'b_code', 'engine_sha256', 'minutes', 'maps', 'random_armies_seed', 'a_base_faction', 'b_base_faction', 'apm', 'faction_apm', 'a_lag_ms', 'look_ms', 'looks', 'delay_cap_ms', 'delay_steadiness', 'constant_pace', 'pace_bias', 'a_choices', 'a_production'))
                      or previous.get('ratings', dict(a=None, b=None, view='true')) != meta['ratings']):
         raise SystemExit('Output directory holds a different matchup; use a new --output')
     cycle.save(output/'meta.json', meta)
@@ -358,7 +390,8 @@ def main():
 
     results_path = output/'results.json'
     results = {r['game']['name']: r for r in (cycle.load(results_path) or [])}
-    planned = (random_army_games(args.random_armies, PLAYER_FACTIONS, args.maps, args.random_armies_seed, args.a_base_faction)
+    planned = (random_army_games(args.random_armies, PLAYER_FACTIONS, args.maps, args.random_armies_seed, args.a_base_faction,
+                                 args.b_base_faction)
                if args.random_armies else games(args.seeds, args.maps))
     todo = [g for g in planned if g['name'] not in results]
     failures = {}  # game name -> failed attempts; a failed game is retried later, not fatal for the others
@@ -441,12 +474,19 @@ def main():
                     command += ['--opponent-pace-bias', str(args.b_pace_bias)]
                 if args.record_replays:
                     command += ['--record-replay']
+                if args.critic_snapshots:
+                    command += ['--critic-export', '--critic-interval-ms', '2000',
+                                '--critic-snapshots', str(output/'critic'/(game['name']+'.jsonl.gz'))]
                 if not args.trajectories:
                     command += ['--no-trajectory']
                 if servers:
                     a, b = ((servers['pool'][slot % len(servers['pool'])],)*2 if 'pool' in servers
                             else (servers['a'], servers['b']))
                     command += ['--inference-server', a[2], '--opponent-inference-server', b[2]]
+                    if args.a_production:
+                        command += ['--production', str(frozen['production']), '--production-server', servers.get('production', a)[2]]
+                        if args.a_production_groups:
+                            command += ['--production-groups', *args.a_production_groups]
                 if args.device:
                     command += ['--device', args.device]
                 if args.a_rating_input:
@@ -492,7 +532,7 @@ def main():
             if process.poll() is None:
                 process.kill()
             log.close()
-        for process, log, _ in servers.get('pool') or servers.values():
+        for process, log, _ in [*servers.pop('pool', ()), *servers.values()]:
             if process is not None:  # not the --inference-address servers, which this run did not start
                 process.kill(); process.wait(); log.close()
     tally = {}

@@ -48,12 +48,12 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
     from policy_checkpoints import actor_class, live_policy, load_policy, read_document
     device = getattr(args, 'device', None) or ('cuda' if args.headed else None)
 
-    def load(path, rating_input, server):
+    def load(path, rating_input, server, **mix):
         """The playing policy: on the inference server (batched, no weights here), or loaded in this process."""
         if server:
             from inference_server import remote_policy
             host, port = server.rsplit(':', 1)
-            policy = remote_policy((host, int(port)), path)
+            policy = remote_policy((host, int(port)), path, **mix)
         else:
             policy, _, _ = load_policy(path, optimizer=False)
         policy.rating_input = rating_input
@@ -69,7 +69,9 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
     deployment = read_document(args.checkpoint)['metadata']['deployment']
     if args.mod_ini_crc is not None:  # a script AI mod's rules, declared by the caller (play_vs_hard_ai --mod)
         deployment = {**deployment, 'engine_ini_crc': args.mod_ini_crc}
-    policy = load(args.checkpoint, args.rating_input, getattr(args, 'inference_server', None))
+    mix = {} if not args.production else dict(groups=args.production_groups, production=load(
+        args.production, args.rating_input, args.production_server or args.inference_server))
+    policy = load(args.checkpoint, args.rating_input, getattr(args, 'inference_server', None), **mix)
     keep = write_trajectory and not args.no_trajectory
     observation_format = getattr(args, 'observation_format', 'json')
     # Without a trajectory file only our players' observations are decoded, each when the policy looks.
@@ -201,6 +203,12 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
         if len(written) != 1:
             raise RuntimeError('Expected exactly one replay in the private profile')
         os.replace(written[0], output/'episode.rep')
+        if args.critic_snapshots:
+            from critic_export import live_snapshots
+            from harvest_china_replays import parse_replay
+            export = output/'episode.rep.critic.bin'
+            live_snapshots(export, Path(args.critic_snapshots), parse_replay((output/'episode.rep').read_bytes(), allow_ai=True)['exe_crc'])
+            export.unlink()
     summary.update(checkpoint_sha256=_digest(args.checkpoint), engine_sha256=engine_sha256,
                    map_sha256=_digest(args.map), seed=args.seed, ticks=args.ticks, deterministic=args.deterministic,
                    factions=dict(checkpoint=args.faction, opponent=args.opponent_policy_faction),
@@ -219,6 +227,8 @@ def evaluate(args, *, profile_source=None, write_trajectory=True):
                    **({'choices': dict(floor=args.choice_floor, place_top_p=args.place_top_p)} if args.choice_floor or args.place_top_p else {}),
                    constant_pace=dict(checkpoint=args.constant_pace, opponent=args.opponent_constant_pace),
                    pace_bias=dict(checkpoint=args.pace_bias, opponent=args.opponent_pace_bias))
+    if args.production:
+        summary['production'] = dict(sha256=_digest(args.production), groups=args.production_groups)
     # The waits the delay heads drew, by engine player: the behaviour policy's record for RL (event_policy._delay).
     if any(getattr(actor, 'delays', None) for actor in actors):
         _write_json(output/'delays.json', {str(player): actor.delays for player, actor in
@@ -253,6 +263,11 @@ def make_parser():
                              'process only encodes, and loads no weights or torch')
     parser.add_argument('--opponent-inference-server', metavar='HOST:PORT',
                         help='The --opponent side\'s server (default: --inference-server), so each model batches alone')
+    parser.add_argument('--production', metavar='CHECKPOINT', help='This model decides all of the --checkpoint side but unit control: '
+                        'training, building, upgrades, sciences, sales, rally points (production.py); needs --inference-server')
+    parser.add_argument('--production-server', metavar='HOST:PORT', help="The --production model's server (default: --inference-server)")
+    from production import GROUPS
+    parser.add_argument('--production-groups', nargs='+', choices=tuple(GROUPS), help='Only these from --production (default: all)')
     parser.add_argument('--no-trajectory', action='store_true',
                         help='Write no episode.jsonl (~0.5 GB per 2 game minutes); summary.json still has the side stats')
     parser.add_argument('--opponent-kind', choices=('policy', 'hard_ai', 'human'), default='hard_ai')
@@ -312,6 +327,8 @@ def make_parser():
     parser.add_argument('--critic-export', action='store_true',
                         help="With --record-replay: the engine also writes the critic's export live (OUTPUT/"
                              "episode.rep.critic.bin: every player, 10 s), so no critic playback is needed")
+    parser.add_argument('--critic-snapshots', metavar='FILE', help='With --critic-export: keep its snapshots here (critic_export.snapshots) '
+                        'instead of the export')
     parser.add_argument('--export', action='store_true',
                         help="With --record-replay: the engine writes the replay's export live (OUTPUT/"
                              "episode.rep.training.bin, as a playback export names it), so no export playback is needed")
@@ -336,12 +353,16 @@ def validate_args(parser, args):
         parser.error('--export needs --record-replay, binary observations and a headless engine')
     if args.record_replay and not os.environ.get(PROFILE_ENV):
         parser.error(f'--record-replay needs {PROFILE_ENV} so the user profile Last Replay is untouched')
+    if args.critic_snapshots and not args.critic_export:
+        parser.error('--critic-snapshots needs --critic-export')
     if not 1 <= args.ticks <= 600 or args.max_frames < 1:
         parser.error('ticks must be 1..600 and max-frames positive')
     if (args.headed and args.opponent_kind == 'policy') or (not args.headed and args.opponent_kind == 'human'):
         parser.error('Headed games support human or Hard AI opponents. Headless games support policy or Hard AI.')
     if args.opponent_code and (args.opponent_kind != 'policy' or not args.opponent):
         parser.error('--opponent-code needs --opponent-kind policy and an --opponent')
+    if args.production and not args.inference_server:
+        parser.error('--production needs --inference-server')
     if args.opponent_policy_faction != 'FactionChina' and args.opponent_kind != 'policy':
         parser.error('--opponent-policy-faction requires --opponent-kind policy')
 

@@ -1,9 +1,27 @@
 """The random-army schedule of play_head_to_head.py."""
 from collections import Counter
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from generals_identity import PLAYER_FACTIONS
-from play_head_to_head import MAPS, game_apm, random_army_games, random_army_summary
+from play_head_to_head import MAPS, game_apm, random_army_games, random_army_summary, start_inference_servers
+
+
+class ServerTests(unittest.TestCase):
+    def test_a_mix_adds_a_server_only_for_a_model_b_does_not_play(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch('play_head_to_head.start_inference_server',
+                                                                 side_effect=lambda args, output, models, index: index):
+            files = {name: Path(folder)/name for name in ('original', 'learned', 'same')}
+            for name, path in files.items():
+                path.write_text('learned' if name == 'same' else name)
+            args = SimpleNamespace(servers=1, b_code=None)
+            start = lambda **models: start_inference_servers(args, None, {name: files[model] for name, model in models.items()})
+            self.assertEqual(start(a='learned', b='original', production='original'), dict(a='a', b='b', production='b'))
+            self.assertEqual(start(a='learned', b='same', production='original'), dict(pool=['a0'], production='production'))
+            self.assertEqual(start(a='learned', b='same'), dict(pool=['a0']))
 
 
 class RandomArmyTests(unittest.TestCase):
@@ -27,6 +45,14 @@ class RandomArmyTests(unittest.TestCase):
         self.assertEqual({PLAYER_FACTIONS[g['b_faction']][0] for g in games}, {'China', 'GLA'})
         self.assertEqual(set(Counter(g['a_faction'] for g in games).values()), {8})
         for first, second in zip(games[::2], games[1::2]):  # The same matchup from the other player slot.
+            self.assertEqual({k for k in first if first[k] != second[k]}, {'name', 'side'})
+
+    def test_one_factions_armies_against_anothers_deal_every_pair_evenly(self):
+        games = random_army_games(32, PLAYER_FACTIONS, MAPS, base='China', against='GLA')
+        pairs = Counter((g['a_faction'], g['b_faction']) for g in games)
+        self.assertEqual(({PLAYER_FACTIONS[a][0] for a, _ in pairs}, {PLAYER_FACTIONS[b][0] for _, b in pairs}), ({'China'}, {'GLA'}))
+        self.assertEqual((len(pairs), set(pairs.values())), (16, {4}))
+        for first, second in zip(games[::2], games[1::2]):
             self.assertEqual({k for k in first if first[k] != second[k]}, {'name', 'side'})
 
     def test_each_army_plays_at_its_factions_pace_unless_one_is_given(self):

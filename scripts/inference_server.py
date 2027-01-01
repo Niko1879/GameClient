@@ -345,10 +345,13 @@ def remote_critic(address, critic):
     return ask('hello')['config'], lambda pair: ask('judge', pair)
 
 
-def remote_policy(address, checkpoint):
+def remote_policy(address, checkpoint, production=None, groups=None):
     """A NeuralPolicy stand-in (no torch, none of the network but the unit pointer) whose network runs on the inference
     server at address. The rest of a look is done here, in parallel across the games: its preparation (encode_values),
-    legality masks, draws, unit picks and placement."""
+    legality masks, draws, unit picks and placement.
+
+    production: another remote policy, which decides all but unit control (production.py; groups: only these of its GROUPS): those orders
+    are as likely as it has them, and it fills in their builder, place and so on. Unit control, and when to order, is this one's."""
     connection = Client(address, authkey=bytes.fromhex(os.environ[KEY_ENV]))
     model = checkpoint_id(checkpoint)
 
@@ -359,6 +362,10 @@ def remote_policy(address, checkpoint):
     from generals_policy import SCATTER_SCALE, NeuralPolicy
     from nn_numpy import Tensor
     from training_preparation import PreparationSpec, encode_values, static_planes
+    if production is not None:
+        from production import GROUPS, comparable, mix_orders, production_groups
+        if production.config.get('memory') or not comparable(production.config, info['config']):
+            raise ValueError('The production model must be one without a memory, with the same orders and inputs')
 
     class RemotePolicy(NeuralPolicy):
         mask_cache_rows = 2  # One look at a time.
@@ -371,14 +378,27 @@ def remote_policy(address, checkpoint):
             # As TorchLivePolicy: the actor applies the checkpoint's rating switch when it prepares the row.
             self.spec = PreparationSpec({**self.config, 'rating_input': True}, None, reference=self)
             self.terrain = None
+            if production is not None:
+                self.produces = production_groups(self, groups or tuple(GROUPS)) > 0
 
         def _trunk(self, encoded, memory=None):
+            if production is not None:  # Both bodies at once.
+                production.send_look(encoded)
+            self.send_look(encoded, memory)
+            if production is not None:
+                production.take_look()
+            return self.take_look()
+
+        def send_look(self, encoded, memory=None):
             values, _ = encode_values(self.spec, [encoded])
             # The terrain (~0.2 MB, the same all game) goes with the first look only; the server keeps it.
             key, _ = static_planes(self.spec, encoded, self.config['map_side']*SCATTER_SCALE)
             (planes, _), _ = values.pop('map_statics'), values.pop('map_static_index')
-            first = ask('look', values, None if key == self.terrain else planes[0], memory)
+            send(connection, ('look', model, values, None if key == self.terrain else planes[0], memory))
             self.terrain = key
+
+        def take_look(self):
+            first = answer(connection)
             self.latest = {**first, 'value': Tensor(first['value'])}
             return self.latest
 
@@ -387,6 +407,22 @@ def remote_policy(address, checkpoint):
 
         def _action_logits(self, trunk):
             return trunk['action_logits']
+
+        def _order_logits(self, trunk, mask):
+            logits = super()._order_logits(trunk, mask)
+            if production is None:
+                return logits
+            legal = mask.copy()
+            legal[self.action_index[(0, -1)]] = False  # When to order is the pace's.
+            return mix_orders(production._order_logits(production.latest, mask).data, logits.data, legal, self.produces) if legal.any() else logits
+
+        def _head(self, name, call):
+            if production is not None:
+                if name == '_unit_begin':  # An order's first head: its others follow the same model.
+                    self.produced = self.produces[call[1]]
+                if self.produced:
+                    return getattr(production, name)(production.latest, *call[1:])
+            return super()._head(name, call)
 
         def _pace(self, trunk):
             return None if trunk['pace'] is None else 0. if self.constant_pace else trunk['pace']+self.pace_bias

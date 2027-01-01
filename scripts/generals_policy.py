@@ -1963,6 +1963,10 @@ class NeuralPolicy:
         """log(order rate / own mean) for networks with a pace head (paced_network), else None."""
         return None
 
+    def _order_logits(self, trunk, mask):
+        """The order head's capped logits, to draw an order from in live play."""
+        return cap_logits(self._sampling_logits(self._action_logits(trunk)), mask)
+
     def _action_logits(self, trunk):
         p = self.parameters
         return self._head_input(trunk['core'], 'action') @ p['action_w']+p['action_b']
@@ -2079,7 +2083,10 @@ class NeuralPolicy:
                 name, call = steps.send(reply)
             except StopIteration as done:
                 return done.value
-            reply = getattr(self, name)(*call)
+            reply = self._head(name, call)
+
+    def _head(self, name, call):
+        return getattr(self, name)(*call)
 
     # Live play (evaluate_events --choice-floor, --place-top-p; user, 31 Dec 2026): do unlikely choices cost games? None: every choice as
     # often as its odds say. choice_floor: never one less than this share as likely as the likeliest; place_top_p: PLACED_KINDS' places from
@@ -2123,7 +2130,7 @@ class NeuralPolicy:
             action = draw('decision', self._action_logits(trunk), mask, self.action_choice(teacher))
         else:
             # Act or not at temperature 1 (the training calibration), then what at SAMPLING_TEMPERATURE.
-            logits = cap_logits(self._sampling_logits(self._action_logits(trunk)), mask)
+            logits = self._order_logits(trunk, mask)
             orders, action = mask.copy(), noop
             orders[noop] = False
             pace = self._pace(trunk)
