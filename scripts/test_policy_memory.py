@@ -139,7 +139,7 @@ class TrainingTests(unittest.TestCase):
             report = train(folder, Path(folder)/'memory.out', 'cpu', epochs=25)
             with np.load(Path(folder)/'memory.out') as arrays:
                 self.assertEqual(arrays['memory_in_w'].shape, (8, MEMORY_INPUT))
-        self.assertGreater(report['correlation'], .95)
+        self.assertGreater(report['self-play']['correlation'], .95)
 
 
 class ServerTests(unittest.TestCase):

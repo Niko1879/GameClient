@@ -4,7 +4,8 @@ core's output at every order and adds what it remembers to what the heads read.
 Trained first on whole recorded games to tell what one player cannot see, the enemy's army now and a minute on, with the policy
 frozen; then given to the policy with a zero output, so it plays as before, and RL learns what to do with it.
 
-policy_memory.py rows POLICY OUT GAMES RUN...    the frozen policy's core at every order of a run's self-play games, and the truth
+policy_memory.py rows POLICY OUT GAMES RUN...    the frozen policy's core at every order of self-play games, and the truth; a RUN
+    may also be a dataset.json of human games, its shards beside it: our own games alone teach only what we build
 policy_memory.py train ROWS OUT.npz              the memory's weights, judged on games it has not seen
 policy_memory.py add POLICY MEMORY.npz OUT.npz   the policy with that memory, playing as before
 
@@ -121,6 +122,8 @@ def collect(policy_path, out, games, runs, workers=8, device='cuda'):
     out.mkdir(parents=True, exist_ok=True)
     policy, _, _ = NeuralPolicy.load(policy_path, optimizer=False)
     header = {'schema': 1, 'kind': 'generals_event_dataset', 'complete': True, 'config': policy.config}
+    human = [run for run in runs if str(run).endswith('.json')]
+    runs = [run for run in runs if run not in human]
     names = [(run, result['game']['name']) for run in runs for result in json.loads((Path(run)/'results.json').read_text())
              if not result['game'].get('opponent')]
     random.Random(7).shuffle(names)
@@ -130,6 +133,12 @@ def collect(policy_path, out, games, runs, workers=8, device='cuda'):
             wanted.setdefault(run, set()).add(name)
     jobs = [(f"{Path(run).name}~{result['game']['name']}", str(Path(run).resolve()/'shards'), {**header, 'entries': [entry]})
             for run, chosen in wanted.items() for result, entry, _ in entries_of(run, policy.encoder.identity, chosen)]
+    for path in human:
+        entries = [entry for entry in json.loads(Path(path).read_text(encoding='utf-8'))['entries'] if len(entry['episodes']) == 2]
+        for entry in random.Random(7).sample(entries, min(games, len(entries))):
+            name = f"human~{Path(entry['path']).stem}"
+            if len(list(out.glob(f'{name}~*.npz'))) < 2:
+                jobs.append((name, str(Path(path).resolve().parent), {**header, 'entries': [entry]}))
     model = torch_policy(policy, device=device, dtype=torch.float32).eval()
     done, orders, started, waiting, todo = 0, 0, time.time(), [], iter(jobs)
     print(len(jobs), 'games', flush=True)
@@ -195,7 +204,7 @@ def train(rows, out, device='cuda', epochs=EPOCHS, seed=0):
         draw = int(hashlib.sha256(path.stem.rsplit('~', 1)[0].encode()).hexdigest(), 16) % 100
         with np.load(path) as arrays:
             sets['test' if draw < 15 else 'validation' if draw < 25 else 'train'].append(
-                {name: arrays[name][:LENGTH] for name in ('core', 'truth')})
+                {'human': path.stem.startswith('human~'), **{name: arrays[name][:LENGTH] for name in ('core', 'truth')}})
     print({name: len(views) for name, views in sets.items()}, dict(size=SIZE, lr=LR, batch=BATCH, epochs=epochs, length=LENGTH,
           bins=BINS, dropout=.1, weight_decay=.01, seed=seed), flush=True)
     torch.manual_seed(seed)
@@ -244,10 +253,14 @@ def train(rows, out, device='cuda', epochs=EPOCHS, seed=0):
         if validation < best[0]:
             best = validation, {name: value.detach().clone() for name, value in net.state_dict().items()}
     net.load_state_dict(best[1])
-    found, guessed, true = scores(sets['test'])
-    report = dict(loss=float(found.mean()), **dict(zip(TARGETS, found.mean(0).round(4).tolist())),
-                  correlation=float(np.corrcoef(guessed, true)[0, 1]), typical_miss=float(np.median(abs(guessed-true))))
-    print('unseen games:', json.dumps(report), flush=True)
+    report = {}
+    for kind, views in (('self-play', [view for view in sets['test'] if not view['human']]),
+                        ('human', [view for view in sets['test'] if view['human']])):
+        if views:
+            found, guessed, true = scores(views)
+            report[kind] = dict(views=len(views), loss=float(found.mean()), **dict(zip(TARGETS, found.mean(0).round(4).tolist())),
+                                correlation=float(np.corrcoef(guessed, true)[0, 1]), typical_miss=float(np.median(abs(guessed-true))))
+            print('unseen', kind, 'games:', json.dumps(report[kind]), flush=True)
     with open(out, 'wb') as stream:
         np.savez(stream, **net.weights())
     return report
