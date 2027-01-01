@@ -2,10 +2,12 @@
 still loses, and fewer where it nearly always wins. A matchup alone has ~30 games a generation (+-9 points, mostly noise), so its
 odds are smoothed: side against side, then army, then a little of the matchup itself, newer generations counting more.
 
-    matchup_weights.py OUT.json RESULTS.json[:AGE] ... [--gap GAIN] [--both]
+    matchup_weights.py OUT.json RESULTS.json[:AGE] ... [--gap GAIN] [--both] [--human FILE]
         RESULTS: self-play results.json files, AGE generations old (each halves its say).
         --gap: how much better the learning model is than this opponent, as its win rate in an even game (0.5: itself).
         --both: self-play, where both sides learn.
+        --human: matchups of strong players ({'1500': {'USA v GLA': [games, wins, losses]}}, Strata's page): more of the
+        matchups where we do worse than they do, so none are spent on closing a gap the game itself has.
     matchup_weights.py even RESULTS.json   the win rate as if every matchup had been played equally often"""
 import argparse
 import collections
@@ -16,6 +18,10 @@ from pathlib import Path
 import numpy as np
 
 LOW, HIGH = .5, 2.
+PEOPLE = {'USA': 'America', 'China': 'China', 'GLA': 'GLA', 'USA Super Weapon': 'AmericaSuperWeaponGeneral',
+          'USA Laser': 'AmericaLaserGeneral', 'USA Airforce': 'AmericaAirForceGeneral', 'China Tank': 'ChinaTankGeneral',
+          'China Infantry': 'ChinaInfantryGeneral', 'China Nuke': 'ChinaNukeGeneral', 'GLA Toxin': 'GLAToxinGeneral',
+          'GLA Demo': 'GLADemolitionGeneral', 'GLA Stealth': 'GLAStealthGeneral'}
 
 
 def side(army):
@@ -65,14 +71,28 @@ def matchup_odds(games, armies):
     return {(a, b): sum(theta[j]*v for j, v in wanted[a, b]) if a != b else 0. for a in armies for b in armies}
 
 
-def weights(odds, gap=.5, both=False):
+def human_odds(rows):
+    """{(a, b): log-odds that a beats b} between strong players, both ways round; mirrors 0."""
+    out = {('Faction'+a, 'Faction'+a): 0. for a in PEOPLE.values()}
+    for pair, (_, won, lost) in rows.items():
+        a, b = ('Faction'+PEOPLE[name] for name in pair.split(' v '))
+        if a != b:
+            out[a, b] = math.log((won+1)/(lost+1))
+            out[b, a] = -out[a, b]
+    return out
+
+
+def weights(odds, gap=.5, both=False, human=None):
     """{(own, foe): weight}, mean 1, LOW to HIGH. What a game teaches goes with p(1-p), largest at an even game. One side
-    learning: squared, which leans further towards the matchups it loses. Both learning: mirrors count half."""
+    learning: squared, which leans further towards the matchups it loses; with human odds instead times
+    sqrt(their odds / ours), which leans to the matchups it plays worse than people do. Both learning: mirrors count half."""
     lead = math.log(gap/(1-gap))
     raw = {}
     for (a, b), z in odds.items():
         p = 1/(1+math.exp(-z-lead))
-        raw[a, b] = (4*p*(1-p))**(1 if both else 2)*(.5 if both and a == b else 1)
+        raw[a, b] = 4*p*(1-p)*(.5 if both and a == b else 1)
+        if not both:
+            raw[a, b] *= 4*p*(1-p) if human is None else math.exp((human[a, b]-z)/2)
     low, high = 1e-3, 1e3
     for _ in range(60):  # the scale at which the clipped weights average 1
         scale = math.sqrt(low*high)
@@ -98,6 +118,8 @@ def main():
     parser.add_argument('results', nargs='+')
     parser.add_argument('--gap', type=float, default=.5)
     parser.add_argument('--both', action='store_true')
+    parser.add_argument('--human', metavar='JSON')
+    parser.add_argument('--human-rating', default='1500')
     args = parser.parse_args()
     if args.out == 'even':
         rate, error = even_rate(r for path in args.results for r in decided(path))
@@ -108,11 +130,14 @@ def main():
     for item in args.results:
         path, _, age = item.rpartition(':') if item.rpartition(':')[2].isdigit() else (item, '', '0')
         games += [(a, b, won, .5**int(age)) for a, b, won in decided(path)]
-    found = weights(matchup_odds(games, FACTIONS), args.gap, args.both)
+    human = human_odds(json.loads(Path(args.human).read_text(encoding='utf-8'))[args.human_rating]) if args.human else None
+    found = weights(matchup_odds(games, FACTIONS), args.gap, args.both, human)
     Path(args.out).write_text(json.dumps({f'{a} v {b}': round(w, 4) for (a, b), w in found.items()}, indent=1)+'\n', encoding='utf-8')
     groups = collections.defaultdict(list)
     for (a, b), w in found.items():
         groups[side(a), side(b)].append(w)
+    for pair, w in sorted(found.items(), key=lambda item: -item[1])[:6]+sorted(found.items(), key=lambda item: item[1])[:3]:
+        print(f'  {pair[0][7:]} v {pair[1][7:]}: {w:.2f}')
     print('ours v theirs:', '  '.join(f'{a} v {b} {sum(v)/len(v):.2f}' for (a, b), v in sorted(groups.items())))
 
 

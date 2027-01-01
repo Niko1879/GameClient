@@ -46,6 +46,20 @@ class MatchupWeightsTests(unittest.TestCase):
         for pair, w in found.items():
             self.assertAlmostEqual(count[pair], 1+8*w, delta=1.01)
 
+    def test_human_odds_move_games_to_what_we_play_worse_than_people(self):
+        names = {v: k for k, v in mw.PEOPLE.items()}
+        rows = {f'{names[a[7:]]} v {names[b[7:]]}': [1000, 300, 700] if (mw.side(a), mw.side(b)) == ('USA', 'GLA') else
+                [1000, 700, 300] if (mw.side(a), mw.side(b)) == ('GLA', 'USA') else [1000, 500, 500]
+                for i, a in enumerate(FACTIONS) for b in FACTIONS[i:]}
+        human = mw.human_odds(rows)
+        self.assertEqual(len(human), 144)
+        self.assertAlmostEqual(human[USA, GLA], -human[GLA, USA])
+        same = mw.weights(human, .6, human=human)  # As good as people everywhere: only how open the game is counts.
+        self.assertAlmostEqual(same[USA, USA], same[CHINA, CHINA])
+        worse = mw.weights({**human, (USA, CHINA): human[USA, CHINA]-1, (CHINA, USA): human[CHINA, USA]+1}, .6, human=human)
+        self.assertGreater(worse[USA, CHINA], same[USA, CHINA])
+        self.assertLess(worse[CHINA, USA], same[CHINA, USA])
+
     def test_even_rate_counts_every_matchup_the_same(self):
         rate, error = mw.even_rate([(USA, GLA, False)]*30+[(GLA, USA, True)]*10)
         self.assertEqual(rate, .5)
