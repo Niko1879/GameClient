@@ -42,6 +42,10 @@ _SAMPLE = re.compile(r'"record":"sample","frame":(\d+),"player_index":(\d+)')
 WHO = 5
 
 
+# What a policy knows of earlier moments (own_state.py, policy_memory.py) and its weights' prefix: the critic judges single moments without.
+EARLIER = {'own_state': 'own_', 'memory': 'memory_'}
+
+
 def critic_config(config):
     """The policy config with sciences and commands widened to every faction, appended after China's own."""
     sciences = sorted({name for faction in PLAYER_FACTIONS for name in config['promotions'].get(faction, ())}
@@ -53,7 +57,8 @@ def critic_config(config):
     widened = copy.deepcopy(config)
     widened['sciences'] = list(config['sciences'])+sciences
     widened['commands'] = list(config['commands'])+commands
-    widened.pop('own_state', None)  # own_state.py: the player's own earlier orders. The critic judges single moments without them.
+    for name in EARLIER:
+        widened.pop(name, None)
     return widened
 
 
@@ -156,9 +161,10 @@ def critic_from_policy(reference, *, device='cpu', dtype=None):
     """The critic module over a loaded policy: its parameters widened in place (critic_config), then copied."""
     import torch
     config = reference.config
-    if config.pop('own_state', None):
-        for name in [name for name in reference.parameters if name.startswith('own_')]:
-            del reference.parameters[name]
+    for setting, prefix in EARLIER.items():
+        if config.pop(setting, None):
+            for name in [name for name in reference.parameters if name.startswith(prefix)]:
+                del reference.parameters[name]
     widened = critic_config(config)
     arrays = widen_parameters({name: p.data for name, p in reference.parameters.items()}, config, widened)
     for name, value in arrays.items():
@@ -188,7 +194,7 @@ def load_critic(path, *, device='cpu', init=None):
 class _Spec:
     """What training_preparation.encode_values needs of a model, without one (data-loader workers)."""
     def __init__(self, reference, dtype):
-        self.config = {name: value for name, value in reference.config.items() if name != 'own_state'}  # As critic_config.
+        self.config = {name: value for name, value in reference.config.items() if name not in EARLIER}  # As critic_config.
         self.reference, self.float_dtype, self.legality_key = reference, dtype, None
 
 

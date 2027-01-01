@@ -111,7 +111,8 @@ def training_config(policy, base=None):
 
 # Model settings default_config leaves out because absence means something; a listing must name them.
 OPTIONAL_SETTINGS = ('network', 'effects', 'core_width', 'entity_width', 'entity_heads',
-                     'entity_head_width', 'head_hidden', 'argument_loss_weights', 'order_cleaning', 'delay_bins', 'own_state')
+                     'entity_head_width', 'head_hidden', 'argument_loss_weights', 'order_cleaning', 'delay_bins', 'own_state',
+                     'memory')
 
 
 def with_own_state(policy, seed=0):
@@ -392,7 +393,8 @@ class EventActor:
                                             min(self.look_ticks << min(self.waits, 6), self.longest_look_ticks))
         if fresh and 'delay_bin' in trace:
             self.delays.append([frame, trace['delay_bin'], round(trace['delay_probability'], 6)])
-        if actions or self.rng.random() < expected:
+        # A memory steps at orders only: the rows it trains on.
+        if actions or not self.policy.config.get('memory') and self.rng.random() < expected:
             self.memory = memory
             self.counters['memory_commits'] += 1
         self._decided(encoded, trace, frame, actions, value, logp, entropy)

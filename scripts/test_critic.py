@@ -100,13 +100,17 @@ class CriticTests(unittest.TestCase):
         self.assertTrue(.03 < len(validation)/len(keys) < .07)
         self.assertEqual(validation, [k for k in keys if cr.split_of(k) == 'validation'])
 
-    def test_a_policy_with_own_state_gives_the_same_critic_without_it(self):
+    def test_a_policy_with_own_state_and_a_memory_gives_the_same_critic_without_them(self):
         from event_policy import with_own_state
-        policy = NeuralPolicy(copy.deepcopy(self.config), seed=5)
-        given = with_own_state(NeuralPolicy(copy.deepcopy(self.config), seed=5))
-        reader = with_own_state(NeuralPolicy(copy.deepcopy(self.config), seed=5))  # A data worker's: never made a critic.
+        from policy_memory import with_memory
+        from test_policy_memory import trained
+        config = {**self.config, 'network': 'deep'}
+        policy = NeuralPolicy(copy.deepcopy(config), seed=5)
+        both = lambda: with_memory(with_own_state(NeuralPolicy(copy.deepcopy(config), seed=5)),
+                                   trained(policy.parameters['value_w'].data.shape[0]))
+        given, reader = both(), both()  # reader: a data worker's: never made a critic.
         plain, model = (cr.critic_from_policy(p, dtype=torch.float64) for p in (policy, given))
-        self.assertFalse([name for name in model.trunk.weights if name.startswith('own_')])
+        self.assertFalse([name for name in model.trunk.weights if name.startswith(('own_', 'memory_'))])
         encoder = cr.any_faction_encoder(cr.critic_config(reader.config))
         row = finish(encoder.encode(self.observation, self.terrain, 600), encoder=encoder)
         with torch.no_grad():

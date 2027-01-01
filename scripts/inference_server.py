@@ -127,21 +127,28 @@ class Batched:
                 'unit': {name: array(weights['unit_'+name].detach()) for name in unit},
                 'delay': {name: array(weights[name].detach()) for name in delay} if self.live.config.get('delay_bins') else None}
 
-    def bodies(self, rows, statics):
+    def bodies(self, rows, statics, memories=None):
         """Per look (its encode_values alone, and its game's terrain planes on the device): what its heads read, which stays
         here, and what its game's process needs to choose an order."""
         import torch
         from torch_inference import packing
         from training_preparation import merge_values
-        model, values = self.live.model, merge_values(rows)
+        live, model, values = self.live, self.live.model, merge_values(rows)
         staged = model.stager.stage({**values, **packing(values)})
         staged['map_statics'], staged['map_static_index'] = torch.stack(statics), torch.arange(len(rows), device=model.device)
         core, features, keys, spatial = self.body(staged)
+        states = [None]*len(rows)
+        if live.config.get('memory'):  # Each game's process holds its memory: what it was after its last order comes with the look.
+            size = live.config['memory']
+            held = np.stack([np.zeros((2, size), np.float32) if m is None else m for m in memories or states])
+            held = torch.as_tensor(held, device=core.device, dtype=core.dtype)
+            core, ((h, c),) = model.remember(core[:, None], None, [(held[:, 0], held[:, 1])])
+            core, states = core[:, 0], array(torch.stack([h, c], dim=1))
         counts = [row['numeric'][0].shape[1] for row in rows]
         trunks = [{'core': core[i:i+1], 'keys': keys[i:i+1, :n], 'features': features[i:i+1, :n], 'map': spatial[i:i+1]} for i, n in enumerate(counts)]
         firsts = [{'value': float(first['value'].data), 'pace': first['pace'], 'action_logits': array(first['action_logits']),
-                   'delay': None if first['delay'] is None else array(first['delay']), 'core': one, 'keys': own}
-                  for first, one, own in zip(self.live.first_heads(core), array(core), self.split(keys, counts))]
+                   'delay': None if first['delay'] is None else array(first['delay']), 'core': one, 'keys': own, 'state': state}
+                  for first, one, own, state in zip(self.live.first_heads(core), array(core), self.split(keys, counts), states)]
         return trunks, firsts
 
     @staticmethod
@@ -251,7 +258,7 @@ def serve(args):
         for connection, message in group:
             if message[3] is not None:
                 statics[connection] = batched.live.model.array(message[3])
-        found, firsts = batched.bodies([m[2] for _, m in group], [statics[c] for c, _ in group])
+        found, firsts = batched.bodies([m[2] for _, m in group], [statics[c] for c, _ in group], [m[4] for _, m in group])
         trunks.update((connection, trunk) for (connection, _), trunk in zip(group, found))
         return firsts
 
@@ -370,9 +377,9 @@ def remote_policy(address, checkpoint):
             # The terrain (~0.2 MB, the same all game) goes with the first look only; the server keeps it.
             key, _ = static_planes(self.spec, encoded, self.config['map_side']*SCATTER_SCALE)
             (planes, _), _ = values.pop('map_statics'), values.pop('map_static_index')
-            first = ask('look', values, None if key == self.terrain else planes[0])
+            first = ask('look', values, None if key == self.terrain else planes[0], memory)
             self.terrain = key
-            self.latest = {**first, 'value': Tensor(first['value']), 'state': None}
+            self.latest = {**first, 'value': Tensor(first['value'])}
             return self.latest
 
         def _sampling_logits(self, logits):

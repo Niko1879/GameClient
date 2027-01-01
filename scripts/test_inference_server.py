@@ -34,6 +34,8 @@ SEEDS = range(40)
 
 
 class BatchedInferenceTests(unittest.TestCase):
+    memories = [None]*3  # Per game: what its player remembers (test_policy_memory).
+
     def setUp(self):
         config, self.observation, self.terrain = variant_config('deep', effects='map')
         self.policy = NeuralPolicy(config, 6)
@@ -95,7 +97,7 @@ class BatchedInferenceTests(unittest.TestCase):
                 for seed in SEEDS:
                     rng = np.random.default_rng(seed)
                     look = self.encoded[(index+seed) % len(self.encoded)]
-                    results[index, seed] = remote.decide(look, None, rng=rng, snapshots=100), rng.bit_generator.state
+                    results[index, seed] = remote.decide(look, self.memories[index], rng=rng, snapshots=100), rng.bit_generator.state
             games = [threading.Thread(target=play, args=(index,)) for index in range(len(self.encoded))]
             for game in games:
                 game.start()
@@ -105,7 +107,9 @@ class BatchedInferenceTests(unittest.TestCase):
             kinds = set()
             for (index, seed), ((actions, trace, _, value, logp, entropy), state) in results.items():
                 rng = np.random.default_rng(seed)
-                alone = live.decide(self.encoded[(index+seed) % len(self.encoded)], None, rng=rng, snapshots=100)
+                held = self.memories[index]
+                held = None if held is None else [tuple(torch.as_tensor(part)[None] for part in held)]
+                alone = live.decide(self.encoded[(index+seed) % len(self.encoded)], held, rng=rng, snapshots=100)
                 kinds.add(alone[1]['kind'])
                 # The search's ranked sites: rounding may swap two that score alike, so as a set.
                 got, want = ([{**action, 'candidates': sorted(action.get('candidates') or ())} for action in found]

@@ -70,6 +70,8 @@ def variant_widths(config):
         result['head_width'] = config['entity_head_width']
     return result
 ACTION_BLOCKS, ACTION_WIDTH = 16, 256
+# Memory: the width of what an LSTM reads of the core's output (config 'memory': the LSTM's own width).
+MEMORY_INPUT = 320
 SKIP = 32
 # Pace: the hidden width of its own small network.
 PACE_HIDDEN = 256
@@ -113,6 +115,13 @@ def add_parameters(w, b, c, W, config, actions):
         w('own_out_w', (HIDDEN, W['entity']), 0)
         w('own_scalar_w', (SCALAR_VALUES, W['scalar']), 0)
         w('own_map_w', (MAP_VALUES, W['scatter']), 0)
+    if config.get('memory'):
+        # A small LSTM after the core (user, 1 Jan 2027): it reads the core's output at every order and adds what it remembers to
+        # what the heads read. Zero start: the model plays as before. policy_memory.py trains it first.
+        size = config['memory']
+        w('memory_in_w', (core, MEMORY_INPUT)); b('memory_in_b', MEMORY_INPUT)
+        w('memory_x_w', (MEMORY_INPUT, 4*size)); w('memory_h_w', (size, 4*size)); b('memory_gate_b', 4*size)
+        w('memory_out_w', (size, core), 0)
     if config['network'] == DEEP:
         # Pre-norm residual blocks after core_in (FC-ReLU): x + B relu(A norm(x)); B starts small.
         for block in range(CORE_BLOCKS):
@@ -165,15 +174,17 @@ class AlphaStarTorchPolicy(TorchPolicyV3):
     """TorchPolicyV3 with the 70M's core, action head and location skips; 'map' holds [1x1 map ‖ skips].
     For 'memoryfree' only the core: the head, map and location are TorchPolicyV3's."""
 
-    memory_free = True
+    @property
+    def memory_free(self):
+        return not self.config.get('memory')
 
     def rows_core(self, core_input):
         """The core's outputs for (rows, inputs), whatever games they come from."""
         return self.core(core_input[:, None], None, None)[0][:, 0]
 
     def initial_state(self, lanes):
-        # A one-wide placeholder keeps the lane-state plumbing of the LSTM network; the core never reads it.
-        zeros = torch.zeros((lanes, 1), dtype=self.dtype, device=self.device)
+        # Without a memory a one-wide placeholder keeps the lane-state plumbing of the LSTM network; the core never reads it.
+        zeros = torch.zeros((lanes, self.config.get('memory') or 1), dtype=self.dtype, device=self.device)
         return [(zeros, zeros)]
 
     def core(self, core_input, resets, state):
@@ -185,9 +196,25 @@ class AlphaStarTorchPolicy(TorchPolicyV3):
                 for block in range(CORE_BLOCKS):
                     h = F.layer_norm(x, (x.shape[-1],), p[f'core_res{block}_norm_g'], p[f'core_res{block}_norm_b'], eps=1e-5)
                     x = x+F.relu(h @ p[f'core_res{block}_a']+p[f'core_res{block}_a_b']) @ p[f'core_res{block}_b']+p[f'core_res{block}_b_b']
-                return self.normalize(x), state
+                x = self.normalize(x)
+                return self.remember(x, resets, state) if self.config.get('memory') else (x, state)
             hidden = torch.tanh(core_input.to(self.dtype) @ p['core_in_w']+p['core_in_b'])
             return torch.tanh(hidden @ p['core_hidden_w']+p['core_hidden_b']), state
+
+    def remember(self, core, resets, state):
+        """(core + what the memory adds, state after the last step): core (lanes, steps, W); resets (lanes, steps) empty the
+        memory before that step (None: no game starts here); state None: empty."""
+        p, ((h, c),) = self.weights, self.initial_state(core.shape[0]) if state is None else state
+        inputs, outputs = self.normalize(core @ p['memory_in_w']+p['memory_in_b']), []
+        for step in range(core.shape[1]):
+            if resets is not None:
+                keep = (~resets[:, step]).to(h.dtype)[:, None]
+                h, c = h*keep, c*keep
+            i, f, g, o = (inputs[:, step] @ p['memory_x_w']+h @ p['memory_h_w']+p['memory_gate_b']).chunk(4, dim=-1)
+            c = f.sigmoid()*c+i.sigmoid()*g.tanh()
+            h = o.sigmoid()*c.tanh()
+            outputs.append(h)
+        return core+torch.stack(outputs, dim=1) @ p['memory_out_w'], [(h, c)]
 
     def pace(self, core):
         """Predicted log(order rate here / the player's own game mean), per row, trained on the delay to the next
