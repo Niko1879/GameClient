@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import random
 
-LIMIT, HOLD_SECONDS, LOOK_SECONDS = .02, 60, 10
+LIMIT, HOLD_SECONDS, LOOK_SECONDS = .003, 60, 10  # Was .02: a judge that has not seen the builds of the day is wrong more often there.
 
 
 def plays_on(seed, share):

@@ -499,7 +499,7 @@ def main():
     parser.add_argument('--pace-bias', type=float, default=0.85)
     parser.add_argument('--look-ms', type=float, default=500)
     parser.add_argument('--inference-device', choices=('cpu', 'cuda'), default='cuda')
-    parser.add_argument('--surrender-critic', help='Self-play: end a game once this critic has given a side under 2%% for a minute (surrender.py)')
+    parser.add_argument('--surrender-critic', help='Self-play: end a game once this critic has given a side almost no chance for a minute (surrender.py)')
     parser.add_argument('--surrender-init', help='The policy checkpoint that critic was copied from')
     parser.add_argument('--play-on-share', type=float, default=.25, help='The share of games played to the end all the same')
     parser.add_argument('--opponent-age', type=int, default=2, choices=(2, 3), help='--opponent: 2 the generation before, 3 older')
